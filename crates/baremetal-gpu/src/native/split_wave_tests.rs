@@ -4396,6 +4396,60 @@ fn a_loop_can_overwrite_its_shared_trip_count_after_the_first_barrier() {
 }
 
 #[test]
+fn a_barrier_behind_a_mask_branch_on_a_user_sgpr_runs_as_the_group_takes_it_on_the_gpu() {
+    // Two console waves (#308, from #335). The vote above runs once, then the group meets at a barrier;
+    // then a branch on user SGPR `s4` in the console compiler's mask form (`s_cselect_b64
+    // s[6:7], exec, 0`, `s_and_b64 vcc, exec, s[6:7]`, `s_cbranch_vccz`) skips a second vote and
+    // its barrier when `s4` is not 0. EXEC there is each wave's whole EXEC again, so both waves
+    // take the branch alike: 2 x 40 x 34 = 2,720 with `s4` 0, 1,360 with 1. Refused before
+    // ("unevenly"): the zero test of a mask read through EXEC counted as each wave's own.
+    let vote = [
+        0xBE9C_047E, // s_mov_b64 s[28:29], exec
+        0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+        0xBF88_0005, // s_cbranch_execz over the add
+        0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+        0xBE86_106A, // s_bcnt1_i32_b64 s6, vcc
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0xD800_0000,
+        0x0000_0201, // ds_add_u32 v1, v2
+        0xBEFE_041C, // s_mov_b64 exec, s[28:29]
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+    ];
+    let mut w = vec![
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD834_0000,
+        0x0000_0101, // ds_write_b32 v1, v1
+        S_WAITCNT_LGKM,
+        0xBF8A_0000, // s_barrier
+    ];
+    w.extend(vote);
+    w.extend([
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0x8586_807E, // s_cselect_b64 s[6:7], exec, 0
+        0x87EA_067E, // s_and_b64 vcc, exec, s[6:7]
+        0xBF86_0000 | vote.len() as u32, // s_cbranch_vccz past the second vote
+    ]);
+    w.extend(vote);
+    w.extend([
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        S_WAITCNT_LGKM,
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ]);
+    for (s4, want) in [(0, 2720), (1, 1360)] {
+        let got = run_io(&w, 1 << 15, 128, s4);
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got, [want; 128], "s4 = {s4}");
+    }
+}
+
+#[test]
 fn barrier_loops_that_halve_their_counter_are_unrolled_and_sum_their_vote_each_trip_on_the_gpu() {
     // The loop above with a counter halved each trip, as group reductions do (#288): from 512 by
     // `s_lshr_b32` until it is 0 (10 trips, more than the 8 the unroller took before), and from 48

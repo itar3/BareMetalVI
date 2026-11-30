@@ -362,7 +362,9 @@ impl<'a> OnceAbove<'a> {
 /// Values that can differ between the console waves of one group. The same in all of them:
 /// the user SGPRs and group ids on entry, constants, scalar ALU and scalar loads (`s_load_*`,
 /// `s_buffer_load_*`) on such values, `v_readfirstlane_b32` of an LDS word every thread reads
-/// alike after a barrier (`barrier_reads`), and a join of such values reached by such branches.
+/// alike after a barrier (`barrier_reads`) or of a VGPR every lane computes from such values
+/// ([`lanes_alike`]), a compare with 0 of a mask that is 0 or holds the wave's launch EXEC
+/// ([`launch_or_none`]), and a join of such values reached by such branches (#308).
 /// Everything else a vector instruction gives an SGPR, EXEC, the group info SGPR, per-wave or
 /// atomic SMEM operations, timers and hardware registers can differ. Guess: a scalar load of the
 /// same address reads the same value in every wave of the group (none of them writes it meanwhile).
@@ -383,8 +385,15 @@ fn group_split(
             preds[s].push(b);
         }
     }
+    let mut defs: crate::structure::Map<Value, (usize, usize)> = Default::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            defs.extend(inst.writes.iter().map(|w| (w.1, (b, i))));
+        }
+    }
     loop {
         let before = split.len();
+        let whole = launch_or_none(p, &split);
         // Whether the waves can enter block `j` by different edges: something that decides
         // reaching a predecessor, or its branch, differs between them. A join there may then
         // bring each wave its own value. (Starting from none split, a loop counter compared
@@ -419,16 +428,35 @@ fn group_split(
                     split.insert(phi.value);
                 }
             }
-            for inst in &block.insts {
+            for (i, inst) in block.insts.iter().enumerate() {
                 let scalar = matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. })
                     || uniform_smem(inst);
                 let first_lane_alike = inst.name() == "v_readfirstlane_b32"
-                    && inst.reads.iter().any(|r| matches!(r.0, Reg::V(_)) && alike.contains(&r.1));
+                    && inst.reads.iter().any(|r| {
+                        matches!(r.0, Reg::V(_))
+                            && (alike.contains(&r.1)
+                                || once_above.once[j]
+                                    && st.reach[j] == structure::Bool::TRUE
+                                    && st.guards[j][i].is_none()
+                                    && lanes_alike(p, st, &defs, &split, j, r.1, 8))
+                    });
+                // `s_cmp_eq_u64` / `s_cmp_lg_u64` of such a mask with 0 (`branches` makes them for
+                // `s_cbranch_vccz` and the like): the wave's launch EXEC is never 0.
+                let zero_test = matches!(inst.name(), "s_cmp_eq_u64" | "s_cmp_lg_u64")
+                    && match &inst.fields {
+                        Fields::Sop { src, .. } => match src.as_slice() {
+                            [m, gfx10::Operand::Const(128)] | [gfx10::Operand::Const(128), m] => {
+                                pair(inst, m).is_some_and(|v| whole.contains_key(&v))
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
                 // (The first lane of EXEC reads one word that every lane holds alike.)
                 let reads_own = inst.reads.iter().any(|r| match r.0 {
                     Reg::V(_) => false,
                     Reg::S(s) if s == EXEC || s == EXEC + 1 => !first_lane_alike,
-                    _ => split.contains(&r.1),
+                    _ => split.contains(&r.1) && !zero_test,
                 });
                 let own = !(scalar || first_lane_alike)
                     || ["s_memtime", "s_memrealtime", "s_getreg"].iter().any(|k| inst.name().starts_with(k))
@@ -442,6 +470,139 @@ fn group_split(
             return split;
         }
     }
+}
+
+/// The two dwords a 64-bit scalar operand reads.
+fn pair(inst: &Inst, op: &gfx10::Operand) -> Option<[Value; 2]> {
+    let gfx10::Operand::Scalar { code, dwords: 2 } = *op else { return None };
+    Some([inst.read(Reg::S(code))?, inst.read(Reg::S(code + 1))?])
+}
+
+/// 64-bit masks that are, in every console wave of the group, either 0 or a superset of the EXEC
+/// the wave was launched with, and the same one of the two in all of them (true: never 0, the
+/// superset in every wave). A launched wave has at least one lane, so whether such a mask is 0
+/// is the same in every wave. They are that EXEC, copies of it (`s_mov_b64`, the old EXEC an
+/// `s_and_saveexec_b64` keeps, a join of such copies), and `s_and_b64`, `s_or_b64` and
+/// `s_cselect_b64` (on an SCC no wave has its own of) of such masks, 0 and -1 (#308: the
+/// `s_and_b64 vcc, exec, s[6:7]` behind a constant buffer's flag, `s[6:7]` being
+/// `s_cselect_b64 exec, 0`). Each is a pair of dwords one instruction or join wrote together.
+/// None under [`Program::thread_counts`]: a wave past the dispatch's count starts with EXEC 0.
+fn launch_or_none(p: &Program, split: &crate::structure::Set<Value>) -> crate::structure::Map<[Value; 2], bool> {
+    let entry = |r: u8| p.inputs.iter().find(|x| x.0 == Reg::S(r)).map(|x| x.1);
+    let mut whole: crate::structure::Map<[Value; 2], bool> = Default::default();
+    if p.thread_counts {
+        return whole;
+    }
+    if let (Some(lo), Some(hi)) = (entry(EXEC), entry(EXEC + 1)) {
+        whole.insert([lo, hi], true);
+    }
+    let set = |whole: &mut crate::structure::Map<[Value; 2], bool>, v: [Value; 2], all: bool| {
+        let was = whole.get(&v).copied();
+        if was.is_none_or(|w| all && !w) {
+            whole.insert(v, all);
+            return true;
+        }
+        false
+    };
+    loop {
+        let mut changed = false;
+        for block in &p.blocks {
+            for lo in &block.phis {
+                let Reg::S(c) = lo.reg else { continue };
+                let Some(hi) = block.phis.iter().find(|h| h.reg == Reg::S(c + 1)) else { continue };
+                let all = lo.args.iter().zip(&hi.args).all(|(&a, &b)| whole.get(&[a, b]) == Some(&true));
+                if all {
+                    changed |= set(&mut whole, [lo.value, hi.value], true);
+                }
+            }
+            for inst in &block.insts {
+                let Fields::Sop { dst: Some(gfx10::Operand::Scalar { code, dwords: 2 }), src, .. } = &inst.fields
+                else {
+                    continue;
+                };
+                let Some(out) = (|| Some([inst.write(Reg::S(*code))?, inst.write(Reg::S(code + 1))?]))() else {
+                    continue;
+                };
+                // Some(true): never 0; Some(false): 0 or the superset, alike; None: neither known.
+                let kind = |op: &gfx10::Operand| match op {
+                    gfx10::Operand::Const(128) => Some(false),
+                    gfx10::Operand::Const(193) => Some(true),
+                    _ => pair(inst, op).and_then(|v| whole.get(&v).copied()),
+                };
+                let exec = pair(inst, &gfx10::Operand::Scalar { code: EXEC, dwords: 2 }).and_then(|v| whole.get(&v).copied());
+                let new_exec = (|| Some([inst.write(Reg::S(EXEC))?, inst.write(Reg::S(EXEC + 1))?]))();
+                let made = match (inst.name(), src.as_slice()) {
+                    ("s_mov_b64", [a]) => kind(a),
+                    ("s_and_b64", [a, b]) => kind(a).zip(kind(b)).map(|(x, y)| x && y),
+                    ("s_or_b64", [a, b]) => kind(a).zip(kind(b)).map(|(x, y)| x || y),
+                    ("s_cselect_b64", [a, b]) if inst.read(Reg::Scc).is_some_and(|c| !split.contains(&c)) => {
+                        kind(a).zip(kind(b)).map(|(x, y)| x && y)
+                    }
+                    // The old EXEC to `dst`; EXEC becomes `src` and (or) it.
+                    ("s_and_saveexec_b64" | "s_or_saveexec_b64", [a]) if let Some(e) = exec => {
+                        let now = kind(a).map(|k| if inst.name().starts_with("s_and") { k && e } else { k || e });
+                        if let (Some(now), Some(v)) = (now, new_exec) {
+                            changed |= set(&mut whole, v, now);
+                        }
+                        exec
+                    }
+                    _ => None,
+                };
+                if let Some(all) = made {
+                    changed |= set(&mut whole, out, all);
+                }
+            }
+        }
+        if !changed {
+            return whole;
+        }
+    }
+}
+
+/// Whether VGPR value `v`, read in block `b`, is the same in every lane of every console wave:
+/// written in `b` with no guard by a vector ALU instruction of each lane's own operands only (no
+/// lane mask, lane index, other lanes or EXEC as data) from constants, SGPRs no wave has its own
+/// of, and such VGPRs. `b` runs in every thread once with nothing guarding it, so each wave's
+/// first lane holds it then (`v_readfirstlane_b32` of a count taken from a constant buffer, #308).
+fn lanes_alike(
+    p: &Program,
+    st: &Structured,
+    defs: &crate::structure::Map<Value, (usize, usize)>,
+    split: &crate::structure::Set<Value>,
+    b: usize,
+    v: Value,
+    depth: u32,
+) -> bool {
+    let Some(&(db, i)) = defs.get(&v) else { return false };
+    let inst = &p.blocks[db].insts[i];
+    let Fields::Valu(f) = &inst.fields else { return false };
+    let name = inst.name();
+    let lanewise = f.dpp.is_none()
+        && f.sdwa.is_none()
+        // A swap also writes its source's register with the old destination (review of #337).
+        && !["v_readlane", "v_writelane", "v_permlane", "v_mbcnt", "v_movrel", "v_interp", "v_swap"]
+            .iter()
+            .any(|k| name.starts_with(k))
+        && !["cndmask", "addc", "subb", "_co_ci", "div_fmas", "16"].iter().any(|k| name.contains(k))
+        && f.opsel & 8 == 0
+        && !f.src.iter().any(|o| matches!(o, gfx10::Operand::Scalar { code, .. } if *code >= EXEC));
+    // `v_fmac_f32` and the like add to their destination: it is an operand too.
+    let source = |n: u8| {
+        ["mac", "dot"].iter().any(|k| name.contains(k))
+            || f.src.iter().any(|o| matches!(*o, gfx10::Operand::Vector { reg, dwords } if (reg..reg + dwords).contains(&n)))
+    };
+    depth > 0
+        && db == b
+        && st.guards[db][i].is_none()
+        && lanewise
+        && inst.reads.iter().all(|&(r, x)| match r {
+            // The old value of a destination no operand reads: every lane writes it here.
+            Reg::V(n) if !source(n) => inst.writes.iter().any(|w| w.0 == r),
+            Reg::V(_) => lanes_alike(p, st, defs, split, b, x, depth - 1),
+            // Every vector instruction reads EXEC; `lanewise` rules out reading it as data.
+            Reg::S(s) if s == EXEC || s == EXEC + 1 => true,
+            _ => !split.contains(&x),
+        })
 }
 
 /// The offset of a branch whose condition is not a uniform (SCC) value alone.
@@ -746,6 +907,117 @@ mod tests {
         assert!(group_split(&q, &st, &cs, &mut OnceAbove::new(&q, &st, &once)).contains(&scc));
         assert!(!group_blocks(&q, &st, &cs, &crate::emit::lower::once_blocks(&q))[1]);
         assert_eq!(split_branch(&q, &st, &[]), Some((0, LANE_SOURCE)));
+    }
+
+    /// Whether every block of a 128-thread wave64 group (two console waves) that holds an
+    /// `s_barrier` is reached alike by both waves (`group_blocks`), user SGPRs s0 to s7.
+    fn barriers_alike(words: &[u32]) -> bool {
+        barriers_alike_with(words, false)
+    }
+
+    /// [`barriers_alike`], dispatched by thread counts or not ([`Program::thread_counts`]).
+    fn barriers_alike_with(words: &[u32], thread_counts: bool) -> bool {
+        let cs = crate::native::ComputeIo { rsrc2: 1 << 15 | 8 << 1, threads: [128, 1, 1] };
+        let code: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut p = crate::ir::build(&code, true, 16).unwrap();
+        p.thread_counts = thread_counts;
+        let q = branches(&p);
+        let st = structure::lockstep(&q).unwrap();
+        let alike = group_blocks(&q, &st, &cs, &crate::emit::lower::once_blocks(&q));
+        (0..q.blocks.len())
+            .filter(|&b| q.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+            .all(|b| alike[b])
+    }
+
+    /// #308: a barrier behind `s_cbranch_vccz` on `s_and_b64 vcc, exec, s[6:7]`, `s[6:7]` being
+    /// `s_cselect_b64 exec, 0` on a user SGPR's flag (`0452fc2d2e2fc4c3`'s shape, a G-buffer
+    /// culler's). Every wave was launched with a lane, so the mask is 0 in all of them or in none:
+    /// the waves reach the barrier alike, also with EXEC restored on one arm before (a join of
+    /// copies of the launch EXEC). A mask of a compare per lane (lanes below 20: none in the
+    /// second wave) or a flag from a first lane read of a lane id is the wave's own: refused.
+    #[test]
+    fn a_barrier_behind_a_flag_masked_with_the_launch_exec_is_reached_alike() {
+        let program = |prefix: &[u32], mask: &[u32]| {
+            let mut w = prefix.to_vec();
+            w.extend(mask);
+            w.extend([
+                0x87EA_067E, // s_and_b64 vcc, exec, s[6:7]
+                0xBF86_0001, // s_cbranch_vccz +1
+                0xBF8A_0000, // s_barrier
+                0xBF8A_0000, // s_barrier
+                0xBF81_0000, // s_endpgm
+            ]);
+            w
+        };
+        let flag: &[u32] = &[0xBF06_8004, 0x8586_807E]; // s_cmp_eq_u32 s4, 0; s_cselect_b64 s[6:7], exec, 0
+        let restored: &[u32] = &[
+            0xBF06_8005, // s_cmp_eq_u32 s5, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBE82_047E, // s_mov_b64 s[2:3], exec
+            0x7DAA_0080, // v_cmpx_ne_u32 exec, 0, v0
+            0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+        ];
+        assert!(barriers_alike(&program(&[], flag)));
+        assert!(barriers_alike(&program(restored, flag)));
+        // Dispatched by thread counts, a wave past the count starts with EXEC 0: its mask is 0
+        // while the other wave's is not (review of #337, as #335 does).
+        assert!(!barriers_alike_with(&program(&[], flag), true));
+        // v_cmp_gt_u32 s[6:7], 20, v0
+        assert!(!barriers_alike(&program(&[], &[0xD4C4_0006, 0x0202_0094])));
+        // v_readfirstlane_b32 s4, v0; s_cmp_eq_u32 s4, 0; s_cselect_b64 s[6:7], exec, 0
+        assert!(!barriers_alike(&program(&[0x7E08_0500], flag)));
+        // EXEC left reduced on one arm (no restore): its join is no copy of the launch EXEC.
+        assert!(!barriers_alike(&program(&[0xBF06_8005, 0xBF85_0001, 0x7DAA_0080], flag)));
+    }
+
+    /// #308: a barrier in a scalar loop counted to a first lane read of a VGPR every lane computes
+    /// from a user SGPR (`e4a6014f583d79c2`: a count of the constant buffer's, converted to float,
+    /// scaled, rounded up and back). Every lane of every wave holds the same number, so every wave
+    /// makes the same passes. Computed from the lane id instead, each wave counts to its own: refused.
+    #[test]
+    fn a_barrier_loop_counted_to_a_first_lane_of_a_value_every_lane_holds_is_reached_alike() {
+        let program = |source: u32| {
+            vec![
+                source,      // v_cvt_f32_u32 v2, s4 | v0
+                0x7E04_4502, // v_ceil_f32 v2, v2
+                0x7E04_0F02, // v_cvt_u32_f32 v2, v2
+                0x7E18_0502, // v_readfirstlane_b32 s12, v2
+                0xBE8D_0380, // s_mov_b32 s13, 0
+                0xBF8A_0000, // LOOP: s_barrier
+                0x808D_810D, // s_add_u32 s13, s13, 1
+                0xBF09_0C0D, // s_cmp_ge_u32 s13, s12
+                0xBF84_FFFC, // s_cbranch_scc0 LOOP
+                0xBF81_0000, // s_endpgm
+            ]
+        };
+        // A loop the unroller could not take: the retry's rules for barriers in loops (#273).
+        GROUP_LOOPS.set(true);
+        let (same, own) = (barriers_alike(&program(0x7E04_0C04)), barriers_alike(&program(0x7E04_0D00)));
+        GROUP_LOOPS.set(false);
+        assert!(same);
+        assert!(!own);
+        // Dispatched by thread counts, a wave past the count writes no lane of the VGPR.
+        GROUP_LOOPS.set(true);
+        let counted = barriers_alike_with(&program(0x7E04_0C04), true);
+        GROUP_LOOPS.set(false);
+        assert!(!counted);
+        // A swap writes its source's register with the old destination (review of #337): v2 ends
+        // up holding v0, each lane's own, so the count is each wave's own.
+        let swapped = vec![
+            0x7E04_0204, // v_mov_b32 v2, s4
+            0x7E00_CB02, // v_swap_b32 v0, v2
+            0x7E18_0502, // v_readfirstlane_b32 s12, v2
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xBF8A_0000, // LOOP: s_barrier
+            0x808D_810D, // s_add_u32 s13, s13, 1
+            0xBF09_0C0D, // s_cmp_ge_u32 s13, s12
+            0xBF84_FFFC, // s_cbranch_scc0 LOOP
+            0xBF81_0000, // s_endpgm
+        ];
+        GROUP_LOOPS.set(true);
+        let swap = barriers_alike(&swapped);
+        GROUP_LOOPS.set(false);
+        assert!(!swap, "a swapped-in lane value is accepted as alike");
     }
 
     #[test]
