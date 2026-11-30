@@ -79,6 +79,11 @@ are the `Mip0` variants: the copies write level 0.
 * `BAREMETAL_REMIRROR` (on unless `0`, #230): a texture made again is shown again by every entry
   that showed it (`NativeHost::register_texture` keeps `NativeHeap::gone_of` entries intact until
   `remirror_shown` runs after depth and mip metadata are set).
+* `BAREMETAL_PARALLEL_DETILE` (on unless `0`, #128): a mip of 1 MiB or more is detiled in bands of
+  rows on up to four threads (`Layout::detile_threads`, same bytes as the serial call; 3D
+  textures stay serial). `0` detiles on one thread, for an A/B. A 2048 x 2048 mip under Rosetta
+  (M1 Max, busy machine): 2.9 ms serial, 0.9 ms on 4 threads for 4-byte texels; 14.8 ms and
+  4.0 ms for 16-byte texels (`xor_detile_throughput`, an ignored test).
 
 `BAREMETAL_TRACE_TARGETS=1` also logs the first 256 copies between plain texels and compressed
 blocks: both textures (size, levels), title and host levels (`None`: skipped), the destination's

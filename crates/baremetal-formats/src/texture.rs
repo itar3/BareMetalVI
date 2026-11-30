@@ -259,6 +259,10 @@ impl PartialEq for Xor {
 
 impl Eq for Xor {}
 
+/// Output bytes under which [`Layout::detile_threads`] stays on one thread: starting threads
+/// costs more than it saves on a small mip.
+pub const PARALLEL_DETILE_MIN: usize = 1 << 20;
+
 const XOR_XY: usize = 1 << 12;
 const XOR_Z: usize = 1 << 9;
 
@@ -816,10 +820,57 @@ impl Layout {
             linear.len(),
             row_pitch,
             depth_pitch,
+            0..self.mips.get(mip as usize).map_or(0, |m| m.height),
             |t, l, len| {
                 linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
             },
         )
+    }
+
+    /// [`Layout::detile`] on up to `threads` threads: the rows of a 2D subresource are cut into
+    /// bands that write disjoint parts of `linear`, with the same output as the serial call.
+    /// Small subresources (under [`PARALLEL_DETILE_MIN`] bytes) and 3D ones run serially.
+    ///
+    /// shortcut: 3D textures run serially (their depth slices could be bands too); add that when
+    /// a title's 3D textures show up in the sync's time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn detile_threads(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+        threads: usize,
+    ) -> Result<(), Error> {
+        let Some(m) = self.mips.get(mip as usize) else {
+            return Err(Error::Invalid);
+        };
+        let height = m.height as usize;
+        let threads = threads.min(height);
+        if threads <= 1 || m.depth > 1 || height.saturating_mul(row_pitch) < PARALLEL_DETILE_MIN {
+            return self.detile(tiled, mip, slice, linear, row_pitch, depth_pitch);
+        }
+        let band = height.div_ceil(threads);
+        let total = linear.len();
+        let results: Vec<Result<(), Error>> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = linear
+                .chunks_mut(band * row_pitch)
+                .enumerate()
+                .map(|(i, chunk)| {
+                    let rows = (i * band) as u32..((i + 1) * band).min(height) as u32;
+                    let base = i * band * row_pitch;
+                    scope.spawn(move || {
+                        self.walk(tiled.len(), mip, slice, total, row_pitch, depth_pitch, rows, |t, l, len| {
+                            chunk[l - base..][..len].copy_from_slice(&tiled[t..][..len]);
+                        })
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or(Err(Error::Invalid))).collect()
+        });
+        results.into_iter().collect()
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -839,6 +890,7 @@ impl Layout {
             linear.len(),
             row_pitch,
             depth_pitch,
+            0..self.mips.get(mip as usize).map_or(0, |m| m.height),
             |t, l, len| {
                 tiled[t..][..len].copy_from_slice(&linear[l..][..len]);
             },
@@ -855,9 +907,13 @@ impl Layout {
         linear_len: usize,
         row_pitch: usize,
         depth_pitch: usize,
+        rows: std::ops::Range<u32>,
         mut copy: impl FnMut(usize, usize, usize),
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        if rows.end > m.height {
+            return Err(Error::Invalid);
+        }
         let depth = m.depth;
         let first = if self.desc.dimension == Dimension::Tex3d {
             if slice != 0 {
@@ -949,7 +1005,7 @@ impl Layout {
                 let (s, _) = self.split(gz);
                 let z_base = (u64::from(s) * self.slice_size + m.offset) as usize;
                 let z_xor = (xor.z[gz as usize & (XOR_Z - 1)] ^ xor.pipe_bank) as usize;
-                for y in 0..m.height {
+                for y in rows.clone() {
                     let sy = y + ty;
                     let row_base =
                         z_base + (((u64::from(sy / bh) * pitch_blocks) << log2) as usize);
@@ -997,7 +1053,7 @@ impl Layout {
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
+            for y in rows.clone() {
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;

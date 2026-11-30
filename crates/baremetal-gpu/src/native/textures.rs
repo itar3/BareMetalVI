@@ -62,8 +62,12 @@ pub(super) mod switch {
     /// `BAREMETAL_REMIRROR` (on unless `0`): a texture made again is shown again by every entry
     /// that showed it ([`super::Title::realize`], #230).
     pub const REMIRROR: u32 = 8;
+    /// `BAREMETAL_PARALLEL_DETILE` (on unless `0`): a large mip is detiled in row bands on up to
+    /// four threads ([`super::detile_threads`], #128); `0` detiles on one thread for an A/B.
+    /// (Merge of #442: it took bit 64 too, which main gave TABLE_TEXTURE_INDICES; its own bit here.)
+    pub const PARALLEL_DETILE: u32 = 4096;
     /// Switches on unless their variable is `0`.
-    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES;
+    const DEFAULT_ON: u32 = COPY_FULL | BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | PARALLEL_DETILE;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
@@ -96,7 +100,7 @@ pub(super) mod switch {
     /// of the name set and checks each only when reached (`Title::refresh_named_lazily`): the same
     /// textures in the same order.
     pub const REFRESH_LAZY: u32 = 2048;
-    const NAMES: [(&str, u32); 12] = [
+    const NAMES: [(&str, u32); 13] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
@@ -109,6 +113,7 @@ pub(super) mod switch {
         ("BAREMETAL_NATIVE_TEXTURE_ALIAS", TEXTURE_ALIAS),
         ("BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH", CPU_TEXTURE_REFRESH),
         ("BAREMETAL_NATIVE_REFRESH_LAZY", REFRESH_LAZY),
+        ("BAREMETAL_PARALLEL_DETILE", PARALLEL_DETILE),
     ];
 
     #[cfg(test)]
@@ -755,6 +760,17 @@ fn is_all_zero(bytes: &[u8]) -> bool {
     chunks.iter().all(|&c| c == [0u8; 64]) && tail.iter().all(|&b| b == 0)
 }
 
+/// Threads one mip's detile may use: one with `BAREMETAL_PARALLEL_DETILE=0`, else the cores up to
+/// four: under Rosetta, 4 threads took a 2048 x 2048 mip from 2.9 to 0.9 ms and 8 gained nothing
+/// more on a busy Mac (#128).
+fn detile_threads() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if !switch::on(switch::PARALLEL_DETILE) {
+        return 1;
+    }
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from).min(4))
+}
+
 /// Detiles the mips of `tiled` needed to bring a host texture up to date. Mips whose bit in
 /// `uploaded_mips` (`mip < 32`) is still clear sit at zero in the fresh host texture, so non-tail
 /// mips whose tiled bytes are all zero (unmapped fine mips of a streamed texture) skip staging
@@ -810,7 +826,7 @@ fn detile_changed(
         let depth = layout.subresource_depth(mip).max(1) as usize;
         for slice in 0..slices {
             let mut texels = vec![0u8; slice_pitch * depth];
-            if let Err(e) = layout.detile(tiled, mip, slice, &mut texels, row, slice_pitch) {
+            if let Err(e) = layout.detile_threads(tiled, mip, slice, &mut texels, row, slice_pitch, detile_threads()) {
                 return (levels, detiled_mips, Err(format!("detile mip {mip} slice {slice}: {e:?}")));
             }
             to_host(format, &mut texels);
@@ -7393,5 +7409,50 @@ mod barrier_ownership_tests {
         assert!(!t.copies_of.contains_key(&2), "the share of a remapped owner goes");
         assert!(t.textures.contains_key(&2), "and gets its own host texture");
         assert_eq!(t.textures[&1].pool_origin, Some((8, 0)), "the owner's origin follows its pages");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod parallel_detile_tests {
+    use super::*;
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    /// `BAREMETAL_PARALLEL_DETILE` changes the time `detile_changed` takes, never its levels (#128).
+    #[test]
+    fn detile_changed_gives_the_same_levels_on_one_thread_and_on_several() {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 2000,
+            height: 1100,
+            depth: 1,
+            mips: 4,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S_X,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let tiled: Vec<u8> = (0..layout.size)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 56) as u8
+            })
+            .collect();
+        let serial = {
+            let _off = switch::force_off(switch::PARALLEL_DETILE);
+            assert_eq!(detile_threads(), 1);
+            detile_changed(&layout, Dimension::Tex2d, 28, &tiled, u32::MAX, 0)
+        };
+        let several = {
+            let _on = switch::force(switch::PARALLEL_DETILE);
+            detile_changed(&layout, Dimension::Tex2d, 28, &tiled, u32::MAX, 0)
+        };
+        assert!(serial.2.is_ok() && several.2.is_ok());
+        assert_eq!((serial.0.len(), serial.1), (several.0.len(), several.1));
+        for (a, b) in serial.0.iter().zip(&several.0) {
+            assert_eq!((a.mip, a.slice, a.row, a.slice_pitch), (b.mip, b.slice, b.row, b.slice_pitch));
+            assert!(a.texels == b.texels, "mip {} differs", a.mip);
+        }
     }
 }

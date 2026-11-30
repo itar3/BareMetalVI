@@ -281,6 +281,7 @@ fn walk_matches_per_element_xor_address_across_modes() {
                     linear_len,
                     row,
                     plane,
+                    0..m.height,
                     |tiled_off, linear_off, len| {
                         assert!(len >= n && len.is_multiple_of(n));
                         for step in (0..len).step_by(n) {
@@ -390,6 +391,52 @@ fn partial_xor_runs_with_pipe_bank_xor_round_trip_every_element_size() {
     }
 }
 
+/// `detile_threads` writes what `detile` writes, on any thread count: odd sizes, a padded row
+/// pitch, XOR and plain swizzles, more threads than rows, and the error of a too-small buffer.
+#[test]
+fn threaded_detile_matches_serial() {
+    let cases = [
+        (2048, 1024, 4, Swizzle::SW_64KB_S_X, true),
+        (1500, 901, 4, Swizzle::SW_64KB_S_X, true),
+        (1024, 1024, 16, Swizzle::SW_64KB_D_T, false),
+        (777, 1400, 2, Swizzle::SW_4KB_S, false),
+        (4096, 300, 1, Swizzle::LINEAR, false),
+    ];
+    for (w, h, bpe, swizzle, xor) in cases {
+        let d = desc(w, h, 3, bpe, swizzle);
+        let mut l = Layout::new(&d).unwrap();
+        if xor {
+            l = l.with_pipe_bank_xor(0x155, PipeConfig::DEFAULT);
+        }
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let tiled: Vec<u8> = (0..l.size)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 56) as u8
+            })
+            .collect();
+        for mip in 0..d.mips {
+            let m = l.mips[mip as usize];
+            let row = m.width as usize * bpe as usize + 13;
+            let len = row * m.height as usize;
+            let mut serial = vec![0xCC; len];
+            l.detile(&tiled, mip, 0, &mut serial, row, len).unwrap();
+            for threads in [1, 2, 3, 5, 8, 4096] {
+                let mut got = vec![0xCC; len];
+                l.detile_threads(&tiled, mip, 0, &mut got, row, len, threads).unwrap();
+                assert!(got == serial, "{w}x{h} {swizzle:?} mip {mip}: {threads} threads differ");
+            }
+            if len >= PARALLEL_DETILE_MIN {
+                let mut small = vec![0u8; len - row];
+                assert_eq!(
+                    l.detile_threads(&tiled, mip, 0, &mut small, row, len, 4),
+                    l.detile(&tiled, mip, 0, &mut vec![0u8; len - row], row, len)
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn xor_detile_throughput() {
@@ -410,5 +457,14 @@ fn xor_detile_throughput() {
         }
         let per_ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
         eprintln!("2048x2048 SW_64KB_S_X {bpe}B detile: {per_ms:.2} ms");
+        for threads in [2, 4, 8] {
+            let started = std::time::Instant::now();
+            for _ in 0..iters {
+                l.detile_threads(&tiled, 0, 0, &mut linear, row, slice_pitch, threads).unwrap();
+                std::hint::black_box(&linear);
+            }
+            let per_ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+            eprintln!("2048x2048 SW_64KB_S_X {bpe}B detile on {threads} threads: {per_ms:.2} ms");
+        }
     }
 }
