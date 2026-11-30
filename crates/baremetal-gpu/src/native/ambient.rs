@@ -287,7 +287,19 @@ fn settings() -> Option<&'static Settings> {
 }
 
 pub(crate) fn on() -> bool {
+    // Unit tests run without the stand-in unless one asks for it: it is on by default in the
+    // environment, and it turns list-local fast recording off (#598).
+    #[cfg(test)]
+    if !TEST_ON.with(std::cell::Cell::get) {
+        return false;
+    }
     settings().is_some()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test that exercises the stand-in through [`on`] sets this on its own thread.
+    pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn role(stage: &str, bytes: &[u8], hash: &str) -> Option<Role> {

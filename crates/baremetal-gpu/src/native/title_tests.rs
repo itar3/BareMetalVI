@@ -12,13 +12,7 @@ use baremetal_metal::mem::{Alias, page_size};
 type HResult = i32;
 
 fn available() -> bool {
-    if std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        || std::env::var_os("BAREMETAL_MSC_DYLIB").is_some()
-    {
-        return true;
-    }
-    eprintln!("skipped: Metal Shader Converter not installed");
-    false
+    baremetal_metal::msc::converter_for_test().is_some()
 }
 
 fn read(path: &str) -> Vec<u8> {

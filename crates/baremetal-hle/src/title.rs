@@ -117,7 +117,7 @@ pub mod arm64 {
                 block.add(teb::OFF_STACK_LIMIT).cast::<usize>().read(),
             )
         };
-        // SAFETY: the loader's TEB and its leaked guest stack live as long as the thread.
+        // SAFETY: the loader owns both the TEB and the guest stack until thread teardown.
         unsafe { baremetal_rt::thread_init(block, lo as *mut u8, hi as *mut u8) };
         ATTACHED.set(true);
     }

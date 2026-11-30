@@ -278,6 +278,10 @@ pub struct Guessed<B: GraphicsBackend> {
 /// An operation that must keep its place between list submissions in the held FIFO.
 enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
     Signal(Rc<B::Queue>, Rc<B::Fence>, u64),
+    /// A Signal whose backend queue or fence could not be made yet: title queue and fence keys,
+    /// the fence's initial value and the value. Made again at each pump, it holds its queue as a
+    /// refused Signal does, and is never dropped: every waiter on the value would wait forever.
+    Unmade(usize, usize, u64, u64),
     Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
 }
 
@@ -411,6 +415,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) held: Held<Rc<NativeList<B>>>,
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
+    /// How many of `actions` are [`QueuedAction::Unmade`]: the pump looks for them only then.
+    unmade: usize,
     next_action: usize,
     /// The highest value each fence was told to reach, and when that changed (diagnostics).
     requested: HashMap<usize, (u64, std::time::Instant)>,
@@ -531,6 +537,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
             actions: HashMap::new(),
+            unmade: 0,
             next_action: 0,
             stats: Stats::default(),
         }
@@ -645,10 +652,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if value > r.0 {
             *r = (value, std::time::Instant::now());
         }
-        let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial)) else { return };
         let n = self.next_action;
         self.next_action += 1;
-        self.actions.insert(n, QueuedAction::Signal(q, f, value));
+        let action = match (self.queue(queue), self.fence(fence, initial)) {
+            (Ok(q), Ok(f)) => QueuedAction::Signal(q, f, value),
+            (q, f) => {
+                let error = q.err().or(f.err()).unwrap_or_default();
+                tracing::warn!(%error, "a queue's fence signal has no backend queue or fence yet; retaining it");
+                self.unmade += 1;
+                QueuedAction::Unmade(queue, fence, initial, value)
+            }
+        };
+        self.actions.insert(n, action);
         self.held.push(queue, Item::Signal(n, 0));
         self.pump();
     }
@@ -669,16 +684,24 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// discharge these obligations but cannot create one; every producer holds TITLE.
     #[cfg(target_os = "macos")]
     pub(super) fn timer_needed(&self) -> bool {
-        !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending()
+        !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending() || self.host.holds_fills()
     }
 
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
-        if self.held.is_empty() || self.texture_paths.uploading {
+        // Staged uploads outside TITLE (BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD) pause the pump; the
+        // pump that ends the pause pays the held value writes too.
+        if self.texture_paths.uploading {
             return;
         }
+        // Value writes of a submission that never committed, held for a fence value (#484).
+        self.host.pay_held_fills();
+        if self.held.is_empty() {
+            return;
+        }
+        self.make_unmade_signals();
         let Title {
             host,
             queues,
@@ -736,8 +759,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
             stats.pieces += 1;
-            let Some(q) = queues.get(&queue).cloned() else {
-                return;
+            // A queue the title released while its work was held, or one that could not be made
+            // when the work came, is made now: dropped, the work lost its value writes (#532).
+            let q = match queues.get(&queue) {
+                Some(q) => q.clone(),
+                None => match host.backend.create_queue() {
+                    Ok(q) => queues.entry(queue).or_insert(Rc::new(q)).clone(),
+                    Err(e) => {
+                        // Never reaches the GPU: paid on the CPU, as a submission that never
+                        // committed is (`NativeHost::execute`).
+                        let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+                        let paid = host.pay_fills_on_cpu(&refs);
+                        stats.refused += 1;
+                        tracing::warn!(error = %e, paid, "title work has no backend queue; its value writes were paid on the CPU");
+                        return;
+                    }
+                },
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
             let track_epochs = *cold_heap_evict && budget.limit > 0;
@@ -821,6 +858,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
                     }
                 }
+                Some(QueuedAction::Unmade(..)) => return false,
                 None => {}
             }
             actions.remove(&n);
@@ -937,6 +975,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         !self.held.is_empty()
     }
 
+    /// Signals held without a backend queue or fence ([`QueuedAction::Unmade`]) become ordinary
+    /// Signals once both can be made.
+    fn make_unmade_signals(&mut self) {
+        if self.unmade == 0 {
+            return;
+        }
+        let unmade: Vec<(usize, usize, usize, u64, u64)> = self
+            .actions
+            .iter()
+            .filter_map(|(&n, a)| match a {
+                QueuedAction::Unmade(q, f, initial, value) => Some((n, *q, *f, *initial, *value)),
+                _ => None,
+            })
+            .collect();
+        for (n, queue, fence, initial, value) in unmade {
+            if let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial)) {
+                self.actions.insert(n, QueuedAction::Signal(q, f, value));
+                self.unmade -= 1;
+            }
+        }
+    }
+
     /// Makes sure title queue `key` has a backend queue before work is held for it.
     pub fn ensure_queue(&mut self, key: usize) -> Result<(), String> {
         self.queue(key).map(|_| ())
@@ -963,10 +1023,7 @@ mod scheduling_tests {
 
     #[test]
     fn signalling_a_fence_releases_all_its_queued_wait_tokens() {
-        let Ok(metal) = Metal::new() else {
-            eprintln!("skipping fence test: no Metal device");
-            return;
-        };
+        let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
         let mut title = Title::new(metal, Arc::new(PoolTable::default()));
         for _ in 0..1024 {
             title.wait_queue(1, 10, 0, 1);
@@ -986,7 +1043,7 @@ mod scheduling_tests {
 
     #[test]
     fn a_wait_retains_its_fence_across_release_and_address_reuse() {
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
         let mut title = Title::new(metal, Arc::new(PoolTable::default()));
         title.ensure_queue(1).unwrap();
         let old = title.fence(10, 0).unwrap();
@@ -1005,14 +1062,14 @@ mod scheduling_tests {
 
     #[test]
     fn a_committed_producer_does_not_put_an_unsatisfied_wait_on_metal() {
-        let Ok(metal) = Metal::new() else { return };
+        let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
         let mut title = Title::new(metal, Arc::new(PoolTable::default()));
         let producer = title.queue(1).unwrap();
         title.ensure_queue(2).unwrap();
         let gate = title.fence(10, 0).unwrap();
         // Deliberately stall a backend producer. A title wait must stay CPU-side even after
         // its signal commits; the same rule applies if this producer subsequently fails.
-        title.host.execute(&producer, &[], &[(&*gate, 1)], &[]).unwrap();
+        title.host.execute(&producer, &[], &[(&gate, 1)], &[]).unwrap();
         title.signal_queue(1, 20, 0, 7);
         title.wait_queue(2, 20, 0, 7);
         assert!(title.held.holds_work(2));

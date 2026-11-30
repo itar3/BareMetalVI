@@ -5818,7 +5818,9 @@ mod tests {
     #[test]
     fn download_undoes_upload_for_every_mip_and_slice() {
         use baremetal_formats::texture::{Desc, Swizzle};
-        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let Some(metal) = baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new()) else {
+            return;
+        };
         use Dimension::{Tex1d, Tex2d, Tex3d};
         // (dimension, DXGI format, element bytes, width, height, depth or layers, mips)
         let shapes = [

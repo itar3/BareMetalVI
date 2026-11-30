@@ -2915,7 +2915,9 @@ fn a_depth_twin_and_its_depth_plane_hold_the_same_texels() {
 fn streamed_mips_across_scattered_pool_pages_upload_each_step_without_whole_rereads() {
     use baremetal_platform::mem::{Protect, protect};
 
-    let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+    let Some(metal) = baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new()) else {
+        return;
+    };
     let mut t = Title::new(metal, Default::default());
     const TILE: usize = 64 << 10;
     const POOL_TILES: usize = 32;
@@ -3079,7 +3081,9 @@ fn bench_streamed_texture_sync_pool_reads_and_mip_probes() {
     use std::time::Instant;
     use baremetal_platform::mem::{Protect, next_region, page_size, protect};
 
-    let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+    let Some(metal) = baremetal_metal::msc::test_resource(baremetal_metal::metal::Metal::new()) else {
+        return;
+    };
     let mut t = Title::new(metal, Default::default());
     const N: usize = 32;
     const TILE: usize = 64 << 10;

@@ -819,7 +819,7 @@ fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
 
 #[test]
 fn texture_blit_ops_copy_between_textures_and_buffers() {
-    let Ok(m) = Metal::new() else { return };
+    let Some(m) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let q = m.create_queue().unwrap();
     let f = m.create_fence(0).unwrap();
     let a = Arena::new(&m, 0x20000);

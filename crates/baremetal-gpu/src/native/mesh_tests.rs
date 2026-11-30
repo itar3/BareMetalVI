@@ -610,8 +610,7 @@ fn a_converted_mesh_program_with_run_time_parameters_is_valid_ir() {
     ]);
     let ms = translate(HwStage::Vs, &words);
     assert_eq!(ms.stage, HwStage::Ms);
-    let Ok(msc) = baremetal_metal::msc::Msc::try_open_default() else {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    let Some(msc) = baremetal_metal::msc::converter_for_test() else {
         return;
     };
     let tool = |name: &str| {

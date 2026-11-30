@@ -2868,10 +2868,7 @@ fn a_pixel_shader_with_only_view_addresses_gets_its_own_fragment_root() {
 
 #[test]
 fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if baremetal_metal::msc::converter_for_test().is_none() {
         return;
     }
     let mut t = Title::new(
@@ -3125,10 +3122,7 @@ fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
 #[test]
 #[ignore = "benchmark: cargo test -p baremetal-gpu per_encoder_residency_10k_textures_benchmark -- --ignored --nocapture"]
 fn per_encoder_residency_10k_textures_benchmark() {
-    if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if baremetal_metal::msc::converter_for_test().is_none() {
         return;
     }
     let mut t = Title::new(
@@ -3844,7 +3838,7 @@ fn own_buffer_released_while_metal_cb_is_in_flight_stays_mapped_and_clears_heap(
     assert!(t.host.mirror(start).unwrap());
 
     let queue = t.host.backend.create_queue().unwrap();
-    let gate = t.host.backend.create_fence(0).unwrap();
+    let gate = Rc::new(t.host.backend.create_fence(0).unwrap());
     let done = t.host.backend.create_fence(0).unwrap();
 
     let mut list = NativeList::default();

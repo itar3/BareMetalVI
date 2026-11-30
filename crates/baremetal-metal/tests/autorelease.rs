@@ -35,7 +35,7 @@ fn pool_growth(f: impl FnOnce()) -> isize {
 
 #[test]
 fn a_submission_drains_what_metal_autoreleases() {
-    let Ok(m) = Metal::new() else { return };
+    let Some(m) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let q = m.create_queue().unwrap();
     let f = m.create_fence(0).unwrap();
     let a = Arena::new(&m, 1);

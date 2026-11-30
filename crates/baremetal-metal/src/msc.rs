@@ -230,8 +230,28 @@ fn sym<T: Copy>(h: *mut c_void, name: &str) -> T {
     unsafe { std::mem::transmute_copy(&p) }
 }
 
+/// Convert a device or converter lookup into an optional test fixture, preserving its error.
+pub fn test_resource<T>(resource: Result<T, impl AsRef<str>>) -> Option<T> {
+    resource.inspect_err(|error| skip_or_fail(error.as_ref())).ok()
+}
+
+/// The converter for shader tests. Probe the configured library once per test process, including
+/// overrides that the dynamic loader resolves by name. Each caller applies the current skip policy.
+pub fn converter_for_test() -> Option<&'static Msc> {
+    static CONVERTER: std::sync::OnceLock<Result<Msc, String>> = std::sync::OnceLock::new();
+    test_resource(CONVERTER.get_or_init(Msc::try_open_default).as_ref())
+}
+
 /// Where Apple's installer puts the converter (universal binary); `BAREMETAL_MSC_DYLIB` overrides.
 pub const DEFAULT_DYLIB: &str = "/usr/local/lib/libmetalirconverter.dylib";
+
+/// Note a skipped GPU test, or fail it when `BAREMETAL_REQUIRE_GPU` is on (nightly and `verify.sh full`),
+/// so a missing converter cannot turn the suite into silent passes. Unset, empty or `0` is off.
+pub fn skip_or_fail(what: &str) {
+    let on = std::env::var("BAREMETAL_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+    assert!(!on, "BAREMETAL_REQUIRE_GPU is set but {what}");
+    eprintln!("skipped: {what}");
+}
 
 /// The converter to load, and whether `BAREMETAL_MSC_DYLIB` named it (an empty value counts as
 /// unset, as in `native-setup.sh`).

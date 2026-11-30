@@ -21,10 +21,10 @@ fn title() -> Option<Title<Metal>> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
     }
-    Some(Title::new(Metal::new().unwrap(), Arc::new(PoolTable::default())))
+    Some(Title::new(Metal::for_shader_test()?, Arc::new(PoolTable::default())))
 }
 
 /// A translated shader as plain data: our own DXIL, no title arguments.
@@ -489,7 +489,9 @@ fn check_compute_gradient_mips(threads: [u32; 3], wave64: bool) {
 /// library and crash cache instead of re-converting (#19).
 #[test]
 fn byte_identical_dxil_across_translator_builds_reuses_metal_library_and_crash_cache() {
-    let Ok(msc) = baremetal_metal::msc::Msc::try_open_default() else { return };
+    let Some(msc) = baremetal_metal::msc::converter_for_test() else {
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
     let (build_a, build_b) = ([0xAA; 32], [0xBB; 32]);
     let (_, trans_a, metal_a) = crate::shader_cache::native_cache_paths(dir.path(), &build_a);

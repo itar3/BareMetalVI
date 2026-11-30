@@ -2987,19 +2987,32 @@ fn stress(threads: u32, groups: u32) -> Option<(std::time::Duration, Vec<u32>)> 
 /// and in 4,096 groups of four (paired), the same threads in all. Both must be right, and the
 /// paired form no slower than four times the other (it ran 5.5 ms against 5.1 here; the spinning
 /// barrier took 518 ms and stored wrong values).
+///
+/// The times are GPU wall-clock, so other GPU work on the machine can inflate either one (#148: 93 ms
+/// against 16.7 ms in a full run). A busy GPU slows a try by a random amount, a waiting barrier slows
+/// every try by about 100 times. So the ratio is checked on up to `TRIES` tries and the test passes
+/// on the first try that holds it; the values are checked on every try.
 #[test]
 fn paired_lanes_at_the_scale_of_a_world_dispatch() {
-    let Some((one, got1)) = stress(64, 16_384) else { return };
-    let (four, got4) = stress(256, 4_096).unwrap();
-    eprintln!("one console wave a group: {one:?}; four a group (paired form): {four:?}");
+    const TRIES: usize = 5;
     // Each lane adds its wave's lane 35 (1000 + 64w + 35) once a trip: 16 trips, 17 in odd waves.
     let want = |w: u32| (1035 + 64 * w) * (16 + (w & 1));
-    assert!(got1.iter().all(|&v| v == want(0)), "one wave: {:?}", &got1[..4]);
-    for w in 0..4 {
-        let at = (w * 64) as usize;
-        assert!(got4[at..at + 64].iter().all(|&v| v == want(w)), "wave {w}: {:?}", &got4[at..at + 4]);
+    let mut times = Vec::new();
+    for _ in 0..TRIES {
+        let Some((one, got1)) = stress(64, 16_384) else { return };
+        let (four, got4) = stress(256, 4_096).unwrap();
+        eprintln!("one console wave a group: {one:?}; four a group (paired form): {four:?}");
+        assert!(got1.iter().all(|&v| v == want(0)), "one wave: {:?}", &got1[..4]);
+        for w in 0..4 {
+            let at = (w * 64) as usize;
+            assert!(got4[at..at + 64].iter().all(|&v| v == want(w)), "wave {w}: {:?}", &got4[at..at + 4]);
+        }
+        if four < one * 4 {
+            return;
+        }
+        times.push((four, one));
     }
-    assert!(four < one * 4, "the paired form waits on nothing: {four:?} against {one:?}");
+    panic!("the paired form waits on nothing: (paired, one) in {TRIES} tries: {times:?}");
 }
 
 /// Waves 2 and 3 of a group of four end before a title barrier (an early exit, as the tiled

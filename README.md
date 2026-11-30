@@ -9,6 +9,7 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
 <img alt="Overall progress about 66 percent" src="https://img.shields.io/badge/progress-~66%25-orange">
+<a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
 > [!IMPORTANT]

@@ -1139,6 +1139,10 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    fn test_device() -> Option<Dev> {
+        crate::msc::test_resource(MTLCreateSystemDefaultDevice().ok_or("no Metal device"))
+    }
+
     /// [`keep_runs`] for runs of one file each, with these lengths.
     fn keep_archives(files: &[u64], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
         let runs: Vec<Run> = files.iter().map(|&bytes| Run { files: 1, bytes, big: bytes >= BIG_ARCHIVE_BYTES }).collect();
@@ -1288,7 +1292,7 @@ mod tests {
     /// A mesh pipeline is compiled once: a later run finds it in the archive's file.
     #[test]
     fn a_mesh_pipeline_is_kept_in_the_archive() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         assert!(first.archived_mesh(&dev, &mesh_descriptor(&dev)).is_none());
@@ -1300,12 +1304,35 @@ mod tests {
         assert!(second.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
     }
 
+    #[test]
+    fn missing_converter_fails_an_archive_test_only_when_gpu_is_required() {
+        // Run a real consumer in fresh processes so the switches and Metal state are isolated.
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing-converter.dylib");
+        let binary = std::env::current_exe().unwrap();
+        for (required, expected) in [("0", "skipped:"), ("1", "BAREMETAL_REQUIRE_GPU is set")] {
+            let output = std::process::Command::new(&binary)
+                .args([
+                    "--exact",
+                    "archive::tests::a_pipeline_kept_late_is_in_the_archive_for_the_next_run",
+                    "--nocapture",
+                ])
+                .env("BAREMETAL_MSC_DYLIB", &missing)
+                .env("BAREMETAL_REQUIRE_GPU", required)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), required == "0", "{stderr}");
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+    }
+
     /// What `keep_late` gives a compile refused at its deadline puts the pipeline in the archive's
     /// file: a later run finds it without compiling.
     #[test]
     fn a_pipeline_kept_late_is_in_the_archive_for_the_next_run() {
-        let Some(m) = crate::metal::Metal::new().ok() else { return };
-        let Some(msc) = m.msc().ok() else { return };
+        let Some(m) = crate::msc::test_resource(crate::metal::Metal::new()) else { return };
+        let Some(msc) = crate::msc::test_resource(m.msc()) else { return };
         let (_, lib) = msc.convert(include_bytes!("../tests/affine.dxil"), None).unwrap();
         let descriptor = || {
             let l = crate::metal::load_library(&m.dev, &lib).unwrap();
@@ -1347,7 +1374,7 @@ mod tests {
     /// checks the folders the writes made, not the count: other processes write there too.
     #[test]
     fn writing_the_archive_leaves_no_metal_folders() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         if Scratch::dir().is_none() {
             return;
         }
@@ -1373,7 +1400,7 @@ mod tests {
     /// keeps the newest the same way.
     #[test]
     fn the_cap_keeps_the_newest_archives() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let make = |dir: &std::path::Path| {
             let mut files = Vec::new();
             for (secs, kernel) in [(1000, "run_a_kernel"), (2000, "run_b_kernel_x"), (3000, "run_c_kernel_xy")] {
@@ -1432,7 +1459,7 @@ mod tests {
     /// Two archives open at once (an offline warm beside a game run) keep each other's pipelines.
     #[test]
     fn archives_open_side_by_side_keep_each_others_pipelines() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let warm = Archive::open_in(&dev, dir.path()).unwrap();
         let run = Archive::open_in(&dev, dir.path()).unwrap();
@@ -1451,7 +1478,7 @@ mod tests {
     /// left for later runs to read.
     #[test]
     fn a_later_run_keeps_what_earlier_runs_put_in_the_archive() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         first.compute(&dev, &compute_descriptor(&dev, "first_run"), "a").unwrap();
@@ -1469,7 +1496,7 @@ mod tests {
 
     #[test]
     fn an_archive_over_the_size_cap_starts_fresh() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in_capped(&dev, dir.path(), u64::MAX).unwrap();
         first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
@@ -1503,7 +1530,7 @@ mod tests {
     /// waited for it, and every lookup after the add waited behind it.
     #[test]
     fn a_compile_does_not_wait_for_a_write() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -1525,7 +1552,7 @@ mod tests {
     /// all but the archive being added to meanwhile.
     #[test]
     fn a_lookup_does_not_wait_for_an_add() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         first.compute(&dev, &compute_descriptor(&dev, "loaded_kernel"), "l").unwrap();
@@ -1552,7 +1579,7 @@ mod tests {
     /// every pipeline the run had made was a miss, compiled again and queued twice.
     #[test]
     fn a_lookup_during_an_add_finds_what_this_run_wrote() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
         first.compute(&dev, &compute_descriptor(&dev, "from_an_earlier_run"), "e").unwrap();
@@ -1587,7 +1614,7 @@ mod tests {
     /// ahead of what is queued after.
     #[test]
     fn a_write_adds_for_its_budget_and_keeps_the_rest_queued() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -1621,7 +1648,7 @@ mod tests {
     /// doesn't say how it treats an empty list under `FailOnBinaryArchiveMiss` (#217).
     #[test]
     fn a_lookup_with_nothing_to_search_is_a_miss_without_metal() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         assert_eq!(a.loaded.count(), 0);
@@ -1643,8 +1670,8 @@ mod tests {
 
     #[test]
     fn compute_archive_hits_after_flush_across_reloaded_libraries() {
-        let Some(m) = crate::metal::Metal::new().ok() else { return };
-        let Some(msc) = m.msc().ok() else { return };
+        let Some(m) = crate::msc::test_resource(crate::metal::Metal::new()) else { return };
+        let Some(msc) = crate::msc::test_resource(m.msc()) else { return };
         let affine = include_bytes!("../tests/affine.dxil");
         let (_, lib) = msc.convert(affine, None).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1686,8 +1713,8 @@ mod tests {
     /// these it kept one of each, and half of the writes failed.
     #[test]
     fn converted_pipelines_saved_one_at_a_time_are_all_kept() {
-        let Some(m) = crate::metal::Metal::new().ok() else { return };
-        let Some(msc) = m.msc().ok() else { return };
+        let Some(m) = crate::msc::test_resource(crate::metal::Metal::new()) else { return };
+        let Some(msc) = crate::msc::test_resource(m.msc()) else { return };
         let lib = |dxil: &[u8]| msc.convert(dxil, None).unwrap().1;
         let function = |lib: &[u8]| {
             let l = crate::metal::load_library(&m.dev, lib).unwrap();
@@ -1770,7 +1797,7 @@ mod tests {
     /// run finds every pipeline.
     #[test]
     fn pipelines_added_are_written_later_or_at_the_exit_each_in_one_file() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let files = || {
             let mut f: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| (e.path(), std::fs::read(e.path()).unwrap())).collect();
@@ -1856,7 +1883,7 @@ mod tests {
     /// Review of #275: a run that misses a little all the time makes fewer files as it goes on.
     #[test]
     fn a_long_run_writes_less_often() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         let round = |timed: u32, waited: u64| {
@@ -1880,7 +1907,7 @@ mod tests {
     /// does not wait for all of it; and at an exit no part is begun past the exit's time.
     #[test]
     fn a_split_goes_on_in_the_next_round_and_an_exit_begins_no_part_late() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let wait = Duration::from_nanos(1);
         let a = most(&dev, dir.path(), 8);
@@ -1920,7 +1947,7 @@ mod tests {
     /// writes what was added by then.
     #[test]
     fn a_part_added_slowly_keeps_its_time_and_goes_on_in_its_archive() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let slow = |a: &Arc<Archive>, what: &str, again: Duration| {
             let all = names(what, 4);
             for name in &all {
@@ -1980,7 +2007,7 @@ mod tests {
     /// Each lookup counts once, as found or not: one with no file and nothing added to search too.
     #[test]
     fn lookups_are_counted_once_as_found_or_not() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let looked = |a: &Archive| [0, 1].map(|k| a.looked[k].load(Ordering::Relaxed));
         let a = Archive::open_in(&dev, dir.path()).unwrap();
@@ -2024,7 +2051,7 @@ mod tests {
     /// at once, in a round that would not write yet, and the rest wait for their time.
     #[test]
     fn a_full_archive_is_written_at_once_and_another_begun() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let a = most(&dev, dir.path(), 3);
         let names = names("full_batch", 7);
@@ -2040,7 +2067,7 @@ mod tests {
     /// A write that crashes the service is split until each part is written: nothing is lost.
     #[test]
     fn a_write_that_crashes_the_service_is_split_and_all_are_kept() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let a = most(&dev, dir.path(), 8);
         *a.fault.lock().unwrap() = Some(Box::new(|_, n| n > 2));
@@ -2055,7 +2082,7 @@ mod tests {
     /// on. Another kind of failure is not split.
     #[test]
     fn only_a_pipeline_that_crashes_the_service_alone_is_lost() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let a = most(&dev, dir.path(), 8);
         let d = dev.clone();
@@ -2080,7 +2107,7 @@ mod tests {
     /// in the time the adds have (the exit waits 8 s in all).
     #[test]
     fn an_exit_keeps_its_time_through_several_writes_and_failed_ones() {
-        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let Some(dev) = test_device() else { return };
         let dir = tempfile::tempdir().unwrap();
         let a = most(&dev, dir.path(), 8);
         queue_all(&a, &dev, &names("exit_fails", 4));

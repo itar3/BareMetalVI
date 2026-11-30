@@ -228,11 +228,11 @@ pub(super) fn title() -> Option<Title<Metal>> {
     if !std::path::Path::new(baremetal_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none()
     {
-        eprintln!("skipped: Metal Shader Converter not installed");
+        baremetal_metal::msc::skip_or_fail("Metal Shader Converter not installed");
         return None;
     }
     Some(Title::new(
-        Metal::new().unwrap(),
+        Metal::for_shader_test()?,
         Arc::new(crate::native::memory::PoolTable::default()),
     ))
 }
@@ -601,17 +601,10 @@ fn a_fragment_buffer_reads_the_pool_and_checks_record_bounds_in_guessed_and_desc
     meta[0x10] = 0x41;
     meta[0x14] = 2; // Root constants in slot 0.
     let ps = translate(HwStage::Ps, &pixel, &meta);
-    use baremetal_metal::msc::{DEFAULT_DYLIB, Msc};
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
-        eprintln!("skipped: Metal Shader Converter not installed");
-        return;
-    }
+    let Some(msc) = baremetal_metal::msc::converter_for_test() else { return };
     let layout = crate::native::list::Binding::of(&ps).layout().unwrap();
-    Msc::open_default().convert_with(&ps.dxil, None, Some(&layout), false).unwrap();
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    msc.convert_with(&ps.dxil, None, Some(&layout), false).unwrap();
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let f = Fixture::new(&t);
     f.put(20, &[1.0f32]); // base + 4
@@ -707,15 +700,10 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
         shaders::translate(&c).unwrap()
     };
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
-    use baremetal_metal::msc::{DEFAULT_DYLIB, Msc};
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if baremetal_metal::msc::converter_for_test().is_none() {
         return;
     }
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "wave maximum") else {
@@ -765,15 +753,10 @@ fn a_32_lane_pixel_program_moving_a_mask_and_data_at_once_is_drawn() {
         shaders::translate(&c).unwrap()
     };
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
-    use baremetal_metal::msc::DEFAULT_DYLIB;
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if baremetal_metal::msc::converter_for_test().is_none() {
         return;
     }
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask and data") else {
@@ -822,15 +805,10 @@ fn a_pixel_mask_moved_and_swapped_half_by_half_into_vcc_is_drawn() {
         shaders::translate(&c).unwrap()
     };
     let (vs, ps) = (translate(HwStage::Vs, &SCREEN_TRIANGLE), translate(HwStage::Ps, &pixel));
-    use baremetal_metal::msc::DEFAULT_DYLIB;
-    if !std::path::Path::new(DEFAULT_DYLIB).exists() && std::env::var_os("BAREMETAL_MSC_DYLIB").is_none() {
-        eprintln!("skipped: Metal Shader Converter not installed");
+    if baremetal_metal::msc::converter_for_test().is_none() {
         return;
     }
-    let Ok(metal) = Metal::new() else {
-        eprintln!("skipped the draw: no Metal device");
-        return;
-    };
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
     let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "mask swapped into vcc") else {
@@ -1518,7 +1496,7 @@ fn a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it() {
     waiting.dispatch(1, 1, 1).unwrap();
     use baremetal_metal::backend::ComputeBackend;
     let backend = &t.host.backend;
-    let (q, gate, done) = (backend.create_queue().unwrap(), backend.create_fence(0).unwrap(), backend.create_fence(0).unwrap());
+    let (q, gate, done) = (backend.create_queue().unwrap(), std::rc::Rc::new(backend.create_fence(0).unwrap()), backend.create_fence(0).unwrap());
     t.host.execute(&q, &[&waiting], &[(&gate, 1)], &[(&done, 1)]).unwrap();
 
     // Dispatches of memory no pool shows (nothing written), each after VA_A moved in the pool.
@@ -1618,7 +1596,7 @@ fn a_page_table_lasts_until_the_gpu_ran_the_draw_submitted_with_it() {
     let waiting = described_memory_draw(&pipe, &color);
     use baremetal_metal::backend::ComputeBackend;
     let backend = &t.host.backend;
-    let (q, gate, done) = (backend.create_queue().unwrap(), backend.create_fence(0).unwrap(), backend.create_fence(0).unwrap());
+    let (q, gate, done) = (backend.create_queue().unwrap(), std::rc::Rc::new(backend.create_fence(0).unwrap()), backend.create_fence(0).unwrap());
     t.host.execute(&q, &[&waiting], &[(&gate, 1)], &[(&done, 1)]).unwrap();
     // Draws into another target, each after VA_A moved in the pool (to bytes of other values).
     for k in 0..12 {
@@ -1652,6 +1630,68 @@ fn a_released_pools_pair_serves_the_next_pool() {
     prepare_computed(&g, 0x2_0000, 0x6_0000);
     dispatch(&mut t, &cs, &[a, b, c, d], false);
     check_computed(&g, 0x2_0000, 0x6_0000);
+}
+
+/// On real Metal hardware with residency sets enabled: releasing a pool whose buffer was held in
+/// both a heap's reserved pool-offset pair slots and a descriptor slot whose 12-byte record the
+/// title then zeroed removes the pool buffer from the heap's residency set before unmapping, so a
+/// subsequent command buffer binding the heap runs cleanly without referencing the unmapped pool.
+#[test]
+fn released_pool_leaves_metal_heap_residency_set_before_unmap() {
+    use baremetal_backend::backend::ComputeBackend;
+
+    let Some(t) = title() else { return };
+    let f = Fixture::new(&t);
+    let mut records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+
+    // Put `f`'s pool into BOTH the reserved pair slots and slot 0, then commit the heap on Metal.
+    let _ = t.host.memory_table(&heap).unwrap();
+    t.host.write_pairs(&heap).unwrap();
+    crate::descriptor::record(start, crate::descriptor::View::Constant(VA_A, 64));
+    assert!(t.host.mirror(start).unwrap());
+
+    let queue = t.host.backend.create_queue().unwrap();
+    let done = t.host.backend.create_fence(0).unwrap();
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    t.host.execute(&queue, &[&l], &[], &[(&done, 1)]).unwrap();
+    assert!(t.host.backend.wait(&done, 1, 10_000));
+
+    let before_buffers = t
+        .host
+        .backend
+        .heap_allocations(&heap.heap, &[])
+        .map(|a| a.into_iter().filter(|x| !x.texture).count());
+
+    // Zero slot 0's record bytes (so `follow_title_pages`'s `mirror` returns `Ok(false)`) and
+    // release the pool.
+    records[0..3].fill(0);
+    t.host.memory().pool_released(&f.info);
+    let mut l2 = NativeList::default();
+    l2.set_heaps(Some(&heap), None);
+    t.host.execute(&queue, &[&l2], &[], &[(&done, 2)]).unwrap();
+    assert!(t.host.backend.wait(&done, 2, 10_000));
+
+    let after_buffers = t
+        .host
+        .backend
+        .heap_allocations(&heap.heap, &[])
+        .map(|a| a.into_iter().filter(|x| !x.texture).count());
+    if let (Some(before), Some(after)) = (before_buffers, after_buffers) {
+        assert!(
+            after < before,
+            "released pool buffer must be removed from heap residency set (before={before}, after={after})"
+        );
+    }
+    // Now unmap `f` and submit another command buffer binding `heap`: must succeed cleanly.
+    drop(f);
+    let mut l3 = NativeList::default();
+    l3.set_heaps(Some(&heap), None);
+    t.host.execute(&queue, &[&l3], &[], &[(&done, 3)]).unwrap();
+    assert!(t.host.backend.wait(&done, 3, 10_000));
+    drop(records);
 }
 
 /// Memory no pool shows reads as zero and its writes are dropped, in a page past a mapping, in a
