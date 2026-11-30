@@ -52,6 +52,7 @@ pub(super) fn post(job: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
             .name("baremetal native submit".into())
             .spawn(move || {
+                baremetal_core::promote_host_thread();
                 ON_HOST_THREAD.with(|c| c.set(true));
                 for job in rx {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {

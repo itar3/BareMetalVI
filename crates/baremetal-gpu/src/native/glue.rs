@@ -469,6 +469,7 @@ fn start_timer() {
     let _ = std::thread::Builder::new()
         .name("baremetal native host".into())
         .spawn(|| {
+            baremetal_core::promote_host_thread();
             let idle_check = std::env::var("BAREMETAL_TIMER_IDLE").as_deref() != Ok("0");
             let nonblock = std::env::var("BAREMETAL_TIMER_NONBLOCK").as_deref() != Ok("0");
             loop {
@@ -709,6 +710,7 @@ impl ProbeWorker {
             std::thread::Builder::new()
                 .name("baremetal probes".into())
                 .spawn(move || {
+                    baremetal_core::promote_host_thread();
                     for jobs in jobs_rx {
                         let timer = Timer::new(Metric::SyncProbe);
                         let results = super::textures::read_probes(jobs);

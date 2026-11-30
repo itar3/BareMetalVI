@@ -21,6 +21,8 @@ super::switches! {
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
         "Promotes title threads to user-interactive QoS: frame = main and present threads; all or 1 = also workers";
+    HOST_QOS: Bool = "off", Host, Experimental, OnlyOne,
+        "Runs the host's own frame threads (submit, host, probes, texture scan, drawables) at user-interactive QoS (#609)";
     PIPELINE_COMPILE_THREADS: Int = "half the performance cores", Host, Experimental, Value,
         "Number of pipeline-compile threads (#605); default half the performance cores, at least 2";
     PIPELINE_COMPILE_QOS: Enum = "utility", Host, Experimental, Value,
