@@ -158,6 +158,13 @@
 //!   and type (bits 28-31) with an identity swizzle; zeros for anything
 //!   else. A program that can see a bit of a field the table gives as 0
 //!   is refused (`Lower::seen_bits`).
+//! * **Descriptors read as data** (with [`Options::descriptor_as_data`]; ported 2026-11-29 from
+//!   bulbulogludemir's VIctory-Metal fork, first written in the ScarlettMac fork): an
+//!   `s_load_dword*` whose base is a root descriptor's address reads the resource's own dwords
+//!   through the title memory page table ("Title memory"), as the console does; the program's
+//!   root views are then title memory too. Without it such a load is taken for a descriptor
+//!   load and refused as "a descriptor read only as data" (or, where its dwords are used as a
+//!   descriptor, by that descriptor's kind).
 //! * **Write marks** ([`HostShader::view_marks`], with
 //!   [`Options::view_marks`]; added 2026-11-25): every store or atomic
 //!   through an unordered buffer view from the heap (tables, the heap
@@ -222,6 +229,8 @@ mod bitcode;
 mod bvh_tests;
 #[cfg(test)]
 mod bvh_no_hit_tests;
+#[cfg(test)]
+mod descriptor_as_data_tests;
 mod container;
 pub(crate) use container::{SigElement as TestSigElement, signature as test_signature};
 #[cfg(test)]
@@ -598,6 +607,13 @@ pub struct Options {
     /// room: the program exports those halves and no others, and no `TEXCOORD` the pixel shader
     /// does not read (but those [`Self::copy_params`] copy), so they fit.
     pub pixel_reads: Option<(u32, u64)>,
+    /// A scalar load through a root descriptor's address (a root SRV, UAV or CBV in user
+    /// SGPRs) reads the resource's own memory through the title memory page table, as the
+    /// console's load does, instead of being taken for a descriptor load read as data and
+    /// refused ("Descriptors read as data" in the module notes). Off by default
+    /// (`BAREMETAL_DESCRIPTOR_AS_DATA=1` on the native host). Ported from bulbulogludemir's
+    /// VIctory-Metal fork, first written in the ScarlettMac fork.
+    pub descriptor_as_data: bool,
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -1048,6 +1064,7 @@ fn emit_fast(
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
+        descriptor_as_data: options.descriptor_as_data,
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options) {

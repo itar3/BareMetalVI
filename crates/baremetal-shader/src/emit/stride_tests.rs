@@ -206,6 +206,7 @@ fn build(
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        descriptor_as_data: false,
         view_marks: false,
     })
     .expect("lower");

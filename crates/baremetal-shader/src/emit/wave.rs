@@ -1537,6 +1537,7 @@ mod tests {
                 mesh_stride: 0, mesh_fit: Default::default(),
                 atomic_locks: false,
         bvh_no_hit: false,
+        descriptor_as_data: false,
                 bias_as_gradients: false,
                 narrow_waves: false,
                 wave32_host: true,

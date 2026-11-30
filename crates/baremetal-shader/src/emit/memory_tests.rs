@@ -216,6 +216,7 @@ fn lowered(
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        descriptor_as_data: false,
         view_marks: false,
     })
     .expect("lower");
@@ -458,6 +459,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        descriptor_as_data: false,
         view_marks: false,
     })
     .expect("lower");
@@ -610,6 +612,7 @@ fn writes_through_views_mark_their_pages() {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        descriptor_as_data: false,
         view_marks: true,
     })
     .expect("lower");
@@ -737,6 +740,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            descriptor_as_data: false,
         })
         .expect("lower")
     };
@@ -990,6 +994,7 @@ fn raw_root_srv_without_used_resource_lowers() {
         mesh_fit: Default::default(),
         atomic_locks: false,
         bvh_no_hit: false,
+        descriptor_as_data: false,
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: true,

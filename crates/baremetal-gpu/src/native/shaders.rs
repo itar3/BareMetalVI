@@ -54,6 +54,9 @@ pub fn options() -> Options {
         paired_waves: paired_waves(std::env::var("BAREMETAL_PAIRED_WAVES").ok().as_deref()),
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
+        // Scalar loads through a root descriptor read its memory (`emit`, "Descriptors read as
+        // data"). Off by default; keyed only when on (`settings`).
+        descriptor_as_data: std::env::var_os("BAREMETAL_DESCRIPTOR_AS_DATA").is_some_and(|v| v == "1"),
         ..Options::default()
     }
 }
@@ -71,6 +74,13 @@ fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
             Default::default()
         })
     })
+}
+
+/// The shader cache's settings for `o`: its fields, with `descriptor_as_data` named only when it
+/// is on, so translations made without it keep the keys they had before the option was added.
+fn settings(o: &Options) -> String {
+    let off = format!("{:?}", Options { descriptor_as_data: false, ..*o }).replace(", descriptor_as_data: false", "");
+    if o.descriptor_as_data { off + " descriptor_as_data" } else { off }
 }
 
 /// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
@@ -113,7 +123,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", options()));
+    return crate::shader_cache::native_present(container, &settings(&options()));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = container;
@@ -176,7 +186,7 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
+    return crate::shader_cache::native_shader(container, &settings(&o), |c| {
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     });
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -205,7 +215,7 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32], pixel_reads: Option<(u32, u64)>) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &settings(&o));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, rect, extra, copy_params, pixel_reads, o);
@@ -222,7 +232,7 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &settings(&o));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, o);
@@ -721,6 +731,16 @@ mod builder_tests {
         for value in ["1", "01", "1 ", " 1", "2"] {
             assert!(builder_requested(Some(OsStr::new(value))), "{value:?}");
         }
+    }
+
+    /// `descriptor_as_data` keys translations apart only when on: off, the settings are what
+    /// they were before the option.
+    #[test]
+    fn descriptors_as_data_are_keyed_only_when_on() {
+        let off = Options { descriptor_as_data: false, ..options() };
+        assert!(!settings(&off).contains("descriptor_as_data"), "{}", settings(&off));
+        assert!(settings(&off).ends_with("pixel_reads: None }"), "{}", settings(&off));
+        assert_ne!(settings(&off), settings(&Options { descriptor_as_data: true, ..off }));
     }
 
     #[test]
