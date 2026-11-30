@@ -643,7 +643,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             streams: &streams,
             color: &color,
             depth,
-            depth_test: depth.and(g.depth_test()),
+            depth_test: depth.and(g.depth_test()).map(|(write, compare)| (write && !no_depth_write(name), compare)),
             cull: g.cull(),
             color_state: &color_state,
             dual_source,
@@ -742,4 +742,31 @@ mod builder_tests {
         assert_eq!(builder_runs(), runs);
         assert_eq!(options().bvh_no_hit, !runs);
     }
+}
+
+/// `BAREMETAL_NO_DEPTH_WRITE=<pixel shader hash>,...` (unset: none; from halfwave50's `VICTORY_NO_DEPTH_WRITE`):
+/// a graphics pipeline whose pixel shader is listed gets no depth writes; its depth test, compare
+/// function and stencil stay as the title set them. For the title's letterbox bar fill
+/// (`edc1cad8ffb79bc9`, `PS_BlitColour`): it draws the bars at z = 1.0 with depth writes on, so the bar
+/// rows hold the nearest depth (reversed Z) and the depth of field spreads that into a blurred band
+/// along the bars. Guess (halfwave50's notes): the console shows no such band, so its depth of field
+/// does not see that depth; why is not known. Matched on the pipeline's name (`pixel <hash>`).
+fn no_depth_write(name: &str) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("BAREMETAL_NO_DEPTH_WRITE")
+            .map(|v| {
+                v.split(',')
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| h.len() == 16 && h.chars().all(|c| c.is_ascii_hexdigit()))
+                    .map(|h| format!("pixel {h}"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    let hit = list.iter().any(|p| name.contains(p.as_str()));
+    if hit {
+        tracing::info!(name, "BAREMETAL_NO_DEPTH_WRITE: no depth writes");
+    }
+    hit
 }
