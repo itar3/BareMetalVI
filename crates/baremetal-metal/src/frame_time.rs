@@ -155,6 +155,15 @@ metrics! {
     FencePolls => ("fence_polls", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
+    Segments => ("segments", Ms),
+    Drain => ("drain", Ms),
+    NoteWritten => ("note_written", Ms),
+    Typed => ("typed", Ms),
+    Args => ("args", Ms),
+    MemoryTable => ("memory_table", Ms),
+    MemoryTables => ("memory_tables", Count),
+    MoreRecords => ("more_records", Ms),
+    Texbuf => ("texbuf", Ms),
 }
 
 const N: usize = FIELDS.len();

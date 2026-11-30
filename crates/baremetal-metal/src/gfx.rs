@@ -1939,6 +1939,7 @@ impl ResourceBackend for Metal {
             frame_time::count(Metric::TexbufCached, 1);
             tex.clone()
         } else {
+            let _texbuf = Timer::new(Metric::Texbuf);
             let td = MTLTextureDescriptor::new();
             td.setTextureType(MTLTextureType::TypeTextureBuffer);
             td.setPixelFormat(pf);

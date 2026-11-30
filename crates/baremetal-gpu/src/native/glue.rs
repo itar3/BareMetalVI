@@ -301,6 +301,7 @@ fn drain_deferred(guard: &mut TitleGuard) {
         return;
     }
     if let Some(t) = guard.as_mut() {
+        let _drain = Timer::new(Metric::Drain);
         apply_deferred(&mut t.0, queued);
     }
 }
@@ -729,6 +730,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
     let segments = |t: &MetalTitle| {
+        let _segments = Timer::new(Metric::Segments);
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
             let list = crate::list::native(l);

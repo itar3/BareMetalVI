@@ -149,3 +149,25 @@ benchmark --ignored --nocapture --test-threads=1`.
   for the heap's life: about 117 MB if a two-million-entry heap is touched everywhere.
 - The Metal cost per entry (the three words, the slab) is not in the CPU benchmarks; only
   the Metal unit tests cover it. `hold_timer` itself was not reduced, only broken down.
+
+## Submission preparation besides the mirrors (#23)
+
+New `BAREMETAL_TRACE_FRAME_TIME` fields split what `execute` did outside `remirror`. A warm world
+frame on an M5 Pro (Rosetta, Series S, 70 % save, ~12,000 commands, medians of 573 frames, traced):
+`execute` 128 ms = `prep` 96 (`remirror` 66, `typed` 10 of which `texbuf` 5 for ~2,300 Metal
+texture-buffer objects, `args` 11 of which `memory_table` 3.7, `note_written` 3.3, `more_records` 0.3)
++ `backend` 18 + `follow` 3.6 + `twin` 3.4 + `build` 2 + `refresh_spans` 1.8. Under the lock outside
+`execute`: `drain` 8.5 and `segments` 2.5.
+
+Two costs here were plain overhead, now gone with the same results:
+
+- `note_written` copied every view of a dispatch's tables (`descriptor::views_of`) into a vector under
+  the view-table mutex the title's threads also take, to keep the few unordered and writable placed
+  ones. It decodes them in place under one `view_records()` lock: 3.3 to 1.0 ms a frame.
+- The memory shaders' page table (`memory_table`, rebuilt about once a frame as the pool table changes)
+  looked each mapped 64 KiB page's pair up with a linear search of the 255-entry pair list. Pages share
+  their pair a 2 GiB chunk at a time, so `addr::build` keeps the last key's pair: 3.8 to 2.7 ms a frame.
+
+Raising the texture-buffer view bound (8,192 a pool buffer) does not help: the bound is never reached
+in a frame, and ring-allocated typed views start somewhere new each time (2,320 made at the default,
+1,900 with 65,536).
