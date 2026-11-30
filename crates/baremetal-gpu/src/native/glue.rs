@@ -397,6 +397,11 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
 /// under the caller's line.
 #[track_caller]
 fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
+    if let Some((_, _, title)) = split::replaying() {
+        // SAFETY: the replay's driver holds `TITLE` and does not touch the title while the ops
+        // run (`split::replay`).
+        return Some(f(unsafe { &mut *title }));
+    }
     if !lock_traced() {
         return with_title_untraced(kind, f);
     }
@@ -559,6 +564,14 @@ pub(crate) fn with_list<R>(
     if this.is_null() {
         return None;
     }
+    if split::replaying().is_some() {
+        return Some(replayed_list(this, |t, l| {
+            super::list_local::materialize(t, l);
+            let out = f(t, l);
+            super::list_local::dematerialize_state(t, l);
+            out
+        }));
+    }
     with_title_kind(Metric::HoldList, |t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
@@ -580,11 +593,28 @@ fn with_list_raw<R>(
     if this.is_null() {
         return None;
     }
+    if split::replaying().is_some() {
+        return Some(replayed_list(this, f));
+    }
     with_title_kind(Metric::HoldList, |t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
         f(t, &mut list)
     })
+}
+
+/// Runs `f` on the held title and the list `this` during a replay (`BAREMETAL_NATIVE_LOCK_SPLIT`):
+/// the replay recording for the list replayed, the list itself for another.
+fn replayed_list<R>(this: This, f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R) -> R {
+    let (replayed, list, title) = split::replaying().expect("a replay runs");
+    // SAFETY: the replay's driver holds `TITLE` and its replay list lives on its stack meanwhile;
+    // neither is touched by it while the ops run (`split::replay`).
+    let title = unsafe { &mut *title };
+    if replayed == this as usize {
+        return f(title, unsafe { &mut *list });
+    }
+    let mut list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+    f(title, &mut list)
 }
 
 /// Only operations which cannot clone/drop an Rc or touch the host may use this helper.
@@ -601,6 +631,9 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
 
 pub(super) fn with_plain_list_inner<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option<R> {
     if this.is_null() { return None; }
+    if split::replaying().is_some() {
+        return Some(replayed_list(this, |_, l| f(l)));
+    }
     let mut list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
     frame_time::count(Metric::ListLocal, 1);
     Some(f(&mut list))
@@ -710,12 +743,57 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
     assert!(w.idle(), "idle again once the results are taken");
 }
 
+#[path = "glue_host.rs"]
+mod host_thread;
+#[path = "glue_split.rs"]
+mod split;
+pub(crate) use host_thread::drain as drain_host;
+
+/// The bake's heap-draw scan of a submission that takes no census: of `lists`, or of the segments
+/// the host thread was handed (`copied`).
+fn keep_heap_draw_sources(
+    t: &mut MetalTitle,
+    lists: &[This],
+    copied: &Option<host_thread::UnderTitle<host_thread::Segments>>,
+) {
+    match copied {
+        Some(c) => t.keep_heap_draw_sources(c.0.iter().map(|(l, _)| l)),
+        None => super::list_local::keep_heap_draw_sources_for_lists(t, lists),
+    }
+}
+
+/// `BAREMETAL_NATIVE_CENSUS_ONCE=1` (#128): the descriptor census (`keep_named`) runs at one
+/// submission a frame instead of at each ([`super::census`]).
+fn census_once() -> bool {
+    baremetal_core::env_on!("BAREMETAL_NATIVE_CENSUS_ONCE")
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    // `BAREMETAL_NATIVE_HOST_THREAD`: the segments are copied now and the rest is posted.
+    if host_thread::on() && host_thread::post_submit(queue, lists) {
+        return;
+    }
+    // `BAREMETAL_NATIVE_LOCK_SPLIT`: split recordings are replayed once, for the census and the
+    // submission.
+    if split::any(lists) {
+        if let Some(copied) =
+            with_title_kind(Metric::HoldSubmit, |t| host_thread::UnderTitle(split::lists_segments(t, lists)))
+        {
+            submit_from(queue, &[], Some(copied));
+        }
+        return;
+    }
+    submit_from(queue, lists, None);
+}
+
+/// [`submit`] of `lists`, or of segments already copied from them (`copied`, on the host thread
+/// of `BAREMETAL_NATIVE_HOST_THREAD`, with `lists` empty): the same steps in the same order.
+fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::UnderTitle<host_thread::Segments>>) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     static ORDER: Mutex<()> = Mutex::new(());
@@ -756,11 +834,42 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 }
             }
             if t.names_wanted() {
-                let segs = segments(t);
-                named = t.keep_named(segs.iter().map(|(l, _)| l));
-                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                if census_once() {
+                    // `BAREMETAL_NATIVE_CENSUS_ONCE`: one submission a frame takes the census;
+                    // its names stay kept until the next one.
+                    if let Some(old) = t.census_due(presents()) {
+                        t.let_named_go(old);
+                        let fresh;
+                        let segs = match &copied {
+                            Some(c) => &c.0,
+                            None => {
+                                fresh = segments(t);
+                                &fresh
+                            }
+                        };
+                        let kept = t.keep_named(segs.iter().map(|(l, _)| l));
+                        t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                        t.census_keep(kept);
+                    } else {
+                        keep_heap_draw_sources(t, lists, &copied);
+                    }
+                } else {
+                    let fresh;
+                    let segs = match &copied {
+                        Some(c) => &c.0,
+                        None => {
+                            fresh = segments(t);
+                            &fresh
+                        }
+                    };
+                    named = t.keep_named(segs.iter().map(|(l, _)| l));
+                    t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                }
             } else {
-                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+                if census_once() {
+                    t.census_release();
+                }
+                keep_heap_draw_sources(t, lists, &copied);
             }
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
@@ -799,7 +908,15 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            if super::textures::switch::on(super::textures::switch::TEXTURE_UNLOCK_UPLOAD) {
+                // The texels go into the host textures without the lock; held work waits.
+                if let Some(uploads) = with_title_kind(Metric::HoldSync, |t| t.stage_texture_uploads(prepared)).flatten() {
+                    let _pause = HeldWorkPause;
+                    uploads.run();
+                }
+            } else {
+                with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            }
         }
     }
     with_title_kind(Metric::HoldSubmit, |t| {
@@ -818,10 +935,14 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.gpu_written(key);
         }
         if t.ensure_queue(queue as usize).is_err() {
+            drop(copied.take());
             t.let_named_go(named);
             return;
         }
-        let segments = segments(t);
+        let segments = match copied.take() {
+            Some(c) => c.0,
+            None => segments(t),
+        };
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -834,9 +955,33 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             baremetal_platform::watch::watch(&t.host.heap_ranges());
         }
     });
+    // Not submitted (no title): copied segments still go under the lock.
+    if let Some(c) = copied.take() {
+        let _ = with_title(move |_| drop(c));
+    }
+}
+
+/// Lets held queue work run again after staged texture uploads (`Title::stage_texture_uploads`),
+/// also when an upload unwinds.
+struct HeldWorkPause;
+
+impl Drop for HeldWorkPause {
+    fn drop(&mut self) {
+        with_title(|t| {
+            t.texture_paths.uploading = false;
+            // A pump that found the work paused runs it now, as one waiting for the lock would.
+            if !std::thread::panicking() {
+                t.pump();
+            }
+        });
+    }
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
+    let (q, f) = (queue as usize, fence as usize);
+    if host_thread::post_queue_op(move || queue_signal(q as This, f as This, value)) {
+        return;
+    }
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         let _ = t.ensure_queue(queue as usize);
@@ -845,6 +990,10 @@ pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
+    let (q, f) = (queue as usize, fence as usize);
+    if host_thread::post_queue_op(move || queue_wait(q as This, f as This, value)) {
+        return;
+    }
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         let _ = t.ensure_queue(queue as usize);
@@ -853,6 +1002,7 @@ pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_released(queue: This) {
+    host_thread::drain();
     with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue as usize));
 }
 
@@ -1879,6 +2029,12 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
+    // `BAREMETAL_NATIVE_HOST_PRESENT`: posted in order with the submissions instead.
+    if host_thread::post_present(queue, planes) {
+        return;
+    }
+    // `BAREMETAL_NATIVE_HOST_THREAD`: the frame's posted submissions run first.
+    host_thread::drain();
     let Some(&resource) = planes.first() else { return };
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {
@@ -2023,9 +2179,28 @@ pub(crate) fn texture_created(res: This) {
 
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
-    with_list_raw(this, |t, l| {
+    // `BAREMETAL_NATIVE_LOCK_SPLIT`: D3D12 reads the views at the call, so the records are taken
+    // now and the textures at replay.
+    if split::on() {
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
-        let depth_key = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
+        let depth = crate::descriptor::dsv_record(depth);
+        if split::deferred(this, move |this| targets_from(this, || (views.clone(), depth))) {
+            return;
+        }
+    }
+    targets_from(this, || {
+        (color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect(), crate::descriptor::dsv_record(depth))
+    });
+}
+
+/// [`targets`] of the descriptor records `records` reads.
+fn targets_from(
+    this: This,
+    records: impl FnOnce() -> (Vec<Option<crate::descriptor::RtvRecord>>, Option<crate::descriptor::RtvRecord>),
+) {
+    with_list_raw(this, |t, l| {
+        let (views, depth) = records();
+        let depth_key = depth.map(|r| r.resource as usize);
         let depth = depth_key.and_then(|k| t.texture_of(k));
         l.target_keys = views.iter().flatten().map(|r| r.resource as usize).chain(depth_key).collect();
         // A view the host cannot make keeps its slot: binding the rest would move every later
@@ -2072,15 +2247,27 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
         warn_once("an unordered access clear of a slot without a view");
         return;
     };
+    // `BAREMETAL_NATIVE_LOCK_SPLIT`: the view is read now, as D3D12 reads the CPU descriptor.
+    if split::on() {
+        let owned = view.clone();
+        if split::deferred(this, move |this| clear_unordered_view(this, &owned, values, float)) {
+            return;
+        }
+    }
+    clear_unordered_view(this, &view, values, float);
+}
+
+/// [`clear_unordered`] of the view the title's descriptor held.
+fn clear_unordered_view(this: This, view: &crate::descriptor::View, values: [u32; 4], float: bool) {
     with_list(this, |t, l| {
         // The texture the view names is realized first (the host only knows realized ones).
-        if let crate::descriptor::View::Unordered(r, ..) = &view
+        if let crate::descriptor::View::Unordered(r, ..) = view
             && crate::resource::is_resource(*r as This)
             && crate::resource::texture_info(*r as This).is_some()
         {
             let _ = t.texture_of(*r);
         }
-        let Some((target, format, size)) = t.host.unordered_clear_target(&view) else {
+        let Some((target, format, size)) = t.host.unordered_clear_target(view) else {
             warn_once("an unordered access clear of a view the host cannot make");
             return;
         };
@@ -2112,8 +2299,26 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
 
 /// `ClearRenderTargetView` against the attachment named by the descriptor.
 pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4], rects: &[crate::list::Rect]) {
+    // `BAREMETAL_NATIVE_LOCK_SPLIT`: the record is taken now, the texture at replay.
+    if split::on() {
+        let record = crate::descriptor::rtv_record(handle);
+        let owned = rects.to_vec();
+        if split::deferred(this, move |this| clear_rtv_from(this, || record, color, &owned)) {
+            return;
+        }
+    }
+    clear_rtv_from(this, || crate::descriptor::rtv_record(handle), color, rects);
+}
+
+/// [`clear_rtv`] of the descriptor record `record` reads.
+fn clear_rtv_from(
+    this: This,
+    record: impl FnOnce() -> Option<crate::descriptor::RtvRecord>,
+    color: [f32; 4],
+    rects: &[crate::list::Rect],
+) {
     with_list_raw(this, |t, l| {
-        if let Some(record) = crate::descriptor::rtv_record(handle)
+        if let Some(record) = record()
             && let Some((texture, _)) = t.target_of(record)
         {
             trace_bump(record.resource as usize, 1);
@@ -2154,6 +2359,14 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     if !crate::resource::native_dsv_clear_supported(record.resource) {
         return;
     }
+    if split::deferred(this, move |this| clear_dsv_record(this, record, flags, depth, stencil)) {
+        return;
+    }
+    clear_dsv_record(this, record, flags, depth, stencil);
+}
+
+/// [`clear_dsv`] of descriptor record `record`.
+fn clear_dsv_record(this: This, record: crate::descriptor::RtvRecord, flags: u32, depth: f32, stencil: u8) {
     with_list_raw(this, |t, l| {
         if let Some(tex) = t.texture_of(record.resource as usize) {
             trace_bump(record.resource as usize, 1);
@@ -2434,10 +2647,17 @@ fn mirror_in(t: &mut MetalTitle, handle: u64, placement: bool) {
 // --- list recording ---
 
 pub(crate) fn set_pipeline(this: This, pipeline: This) {
+    let p = pipeline as usize;
+    if split::deferred(this, move |this| set_pipeline(this, p as This)) {
+        return;
+    }
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
 }
 
 pub(crate) fn barrier(this: This) {
+    if split::deferred(this, barrier) {
+        return;
+    }
     with_plain_list(this, |l| {
         if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || !l.list.ends_with_barrier() {
             l.list.barrier();
@@ -3800,6 +4020,9 @@ fn indirect_compute_translation_releases_title_and_list_locks() {
 }
 
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    if split::deferred(this, move |this| dispatch(this, x, y, z)) {
+        return;
+    }
     if super::list_local::try_dispatch(this, x, y, z) {
         return;
     }
@@ -3851,6 +4074,9 @@ pub(crate) fn refuse_mesh(reason: super::title::MeshRefusal, indirect: bool) {
 
 /// Mesh work uses graphics root arguments and targets, with counts kept on the GPU for indirect work.
 pub(crate) fn dispatch_mesh(this: This, groups: [u32; 3], record: Option<u64>) {
+    if split::deferred(this, move |this| dispatch_mesh(this, groups, record)) {
+        return;
+    }
     dispatch_mesh_from(this, groups, record, None, (0, 1));
 }
 
@@ -5050,6 +5276,9 @@ fn skipped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) -> bool {
 /// them it is dropped: run as group counts, its lanes past the counts would write over memory
 /// that is not theirs.
 pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
+    if split::deferred(this, move |this| dispatch_threads(this, threads)) {
+        return;
+    }
     if super::list_local::try_dispatch_threads(this, threads) {
         return;
     }
@@ -5084,11 +5313,17 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
 
 /// `IASetPrimitiveTopology`.
 pub(crate) fn topology(this: This, topology: u32) {
+    if split::deferred(this, move |this| self::topology(this, topology)) {
+        return;
+    }
     with_plain_list(this, |l| l.topology = topology);
 }
 
 /// `RSSetViewports`: the first one.
 pub(crate) fn viewports(this: This, first: Option<[f32; 6]>) {
+    if split::deferred(this, move |this| viewports(this, first)) {
+        return;
+    }
     if tracing_targets() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -5109,19 +5344,31 @@ pub(crate) fn viewports(this: This, first: Option<[f32; 6]>) {
 
 /// `RSSetScissorRects`: the first one (left, top, right, bottom).
 pub(crate) fn scissors(this: This, first: Option<[i32; 4]>) {
+    if split::deferred(this, move |this| scissors(this, first)) {
+        return;
+    }
     with_plain_list(this, |l| l.list.set_scissor(first));
 }
 
 pub(crate) fn blend_factor(this: This, factor: Option<[f32; 4]>) {
+    if split::deferred(this, move |this| blend_factor(this, factor)) {
+        return;
+    }
     with_plain_list(this, |l| l.list.set_blend_factor(factor.unwrap_or([1.0; 4])));
 }
 
 pub(crate) fn stencil_ref(this: This, reference: u32) {
+    if split::deferred(this, move |this| stencil_ref(this, reference)) {
+        return;
+    }
     with_plain_list(this, |l| l.list.set_stencil_ref(reference));
 }
 
 /// `IASetIndexBuffer`: the buffer's address, byte size, and whether its indices are 32 bits.
 pub(crate) fn index_buffer(this: This, view: Option<(u64, u32, bool)>) {
+    if split::deferred(this, move |this| index_buffer(this, view)) {
+        return;
+    }
     with_plain_list(this, |l| match view {
         Some((address, size, wide)) => l.list.set_index_buffer_sized(address, size, wide),
         None => l.list.clear_index_buffer(),
@@ -5130,6 +5377,7 @@ pub(crate) fn index_buffer(this: This, view: Option<(u64, u32, bool)>) {
 
 /// Title ABI for `D3D12_VERTEX_BUFFER_VIEW`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct VertexBufferView {
     address: u64,
     size: u32,
@@ -5137,6 +5385,12 @@ pub(crate) struct VertexBufferView {
 }
 
 pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[VertexBufferView]) {
+    if split::on() {
+        let owned = views.to_vec();
+        if split::deferred(this, move |this| vertex_buffers(this, start, count, &owned)) {
+            return;
+        }
+    }
     with_plain_list(this, |l| {
         for i in 0..count as usize {
             let slot = start as usize + i;
@@ -5475,6 +5729,9 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
 }
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    if split::deferred(this, move |this| draw(this, vertices, instances, first, first_instance)) {
+        return;
+    }
     RECORDED.fetch_add(1, Ordering::Relaxed);
     if !root_trace_hashes().is_empty() {
         with_list(this, |_, l| trace_draw_arguments(l, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()]));
@@ -5544,6 +5801,9 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 /// `mesh=` as before.
 
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    if split::deferred(this, move |this| draw_indexed(this, indices, instances, first, base, first_instance)) {
+        return;
+    }
     RECORDED.fetch_add(1, Ordering::Relaxed);
     if !root_trace_hashes().is_empty() {
         with_list(this, |_, l| trace_draw_arguments(l, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()]));
@@ -5609,6 +5869,13 @@ pub(crate) fn execute_indirect(
     count: Option<u64>,
 ) -> bool {
     use crate::signature::Command;
+    // `BAREMETAL_NATIVE_LOCK_SPLIT`: recorded now, run at replay (a dropped execution is not
+    // reported back to the caller then).
+    if split::deferred(this, move |this| {
+        execute_indirect(this, command, stride, max, records, count);
+    }) {
+        return true;
+    }
     let at = |i: u32| records + u64::from(i) * u64::from(stride);
     match command {
         Command::DispatchMesh => {
@@ -5780,6 +6047,12 @@ pub(crate) fn execute_indirect(
 }
 
 pub(crate) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, words: &[u32]) {
+    if split::on() {
+        let owned = words.to_vec();
+        if split::deferred(this, move |this| root_constants(this, compute, slot, offset, &owned)) {
+            return;
+        }
+    }
     if super::list_local::enabled() {
         with_plain_list(this, |l| super::list_local::set_root_constants(l, compute, slot as usize, offset as usize, words));
         return;
@@ -5796,6 +6069,9 @@ pub(crate) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, 
 }
 
 pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
+    if split::deferred(this, move |this| root_view(this, compute, slot, address)) {
+        return;
+    }
     if super::list_local::enabled() {
         with_plain_list(this, |l| super::list_local::set_root_view(l, compute, slot as usize, address));
         return;
@@ -5815,6 +6091,9 @@ pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
 }
 
 pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
+    if split::deferred(this, move |this| root_table(this, compute, slot, handle)) {
+        return;
+    }
     if super::list_local::try_root_table(this, compute, slot, handle) {
         return;
     }
@@ -5832,6 +6111,15 @@ pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
 
 /// `SetDescriptorHeaps`: the title's heap objects.
 pub(crate) fn set_heaps(this: This, heaps: &[This]) {
+    if split::on() {
+        let owned: Vec<usize> = heaps.iter().map(|&h| h as usize).collect();
+        if split::deferred(this, move |this| {
+            let heaps: Vec<This> = owned.iter().map(|&h| h as This).collect();
+            set_heaps(this, &heaps);
+        }) {
+            return;
+        }
+    }
     if super::list_local::try_set_heaps(this, heaps) {
         return;
     }
@@ -5873,6 +6161,9 @@ pub(crate) fn copy_buffer(this: This, dst: (This, u64), src: (This, u64), len: u
 
 /// `CopyMemoryToMemoryX` and buffer copies: title addresses.
 pub(crate) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
+    if split::deferred(this, move |this| copy_memory(this, dst, src, len)) {
+        return;
+    }
     if flow_capturing() {
         let seq = flow_seq(false, None);
         tracing::info!(seq, dst = format!("{dst:#x}"), src = format!("{src:#x}"), len, "flow: copy");
@@ -6051,6 +6342,14 @@ pub(crate) fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u
 
 /// `CopyResource` between two title textures. Returns `false` if the host cannot copy them.
 pub(crate) fn copy_texture_resource(this: This, dst: This, src: This) -> bool {
+    let (d, s) = (dst as usize, src as usize);
+    if split::deferred(this, move |this| {
+        if !copy_texture_resource(this, d as This, s as This) {
+            dropped_op("CopyResource", d as This, s as This);
+        }
+    }) {
+        return true;
+    }
     let (Some(src_info), Some(dst_info)) = (
         crate::resource::texture_info(src),
         crate::resource::texture_info(dst),
@@ -6122,6 +6421,13 @@ pub(crate) fn copy_texture_region(
     src: crate::list::CopyLocation,
     source_box: Option<[u32; 6]>,
 ) -> bool {
+    if split::deferred(this, move |this| {
+        if !copy_texture_region(this, dst, origin, src, source_box) {
+            dropped_op("CopyTextureRegion", dst.resource, src.resource);
+        }
+    }) {
+        return true;
+    }
     const SUBRESOURCE: u32 = 0;
     const FOOTPRINT: u32 = 1;
     let dst_origin = [origin[0] as usize, origin[1] as usize, origin[2] as usize];
@@ -6305,6 +6611,11 @@ pub(crate) fn copy_texture_region(
 
 /// A bottom-of-pipe value write of `value`, `bytes` long.
 pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) -> bool {
+    if split::deferred(this, move |this| {
+        write_value(this, address, value, bytes);
+    }) {
+        return true;
+    }
     if env_set!("BAREMETAL_TRACE_WRITES") {
         let inside = pools().resolve(address, bytes as u64).is_some();
         tracing::warn!("list write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}, list {this:p}");
@@ -6314,6 +6625,9 @@ pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) ->
 
 /// A wait for a memory value, recorded at the current position of the list.
 pub(crate) fn wait_value(this: This, w: Wait) {
+    if split::deferred(this, move |this| wait_value(this, w)) {
+        return;
+    }
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("list wait at {:#x} cmp {} ref {:#x}, list {this:p}", w.address, w.comparison, w.reference);
     }
@@ -6322,6 +6636,10 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 
 /// `Reset`: forgets what was recorded; retired `Rc`s are dropped by the next `TITLE` holder.
 pub(crate) fn reset_list(this: This) {
+    // `BAREMETAL_NATIVE_LOCK_SPLIT`: a split recording holds ops (plain data) only.
+    if split::reset(this) {
+        return;
+    }
     if super::list_local::enabled() {
         with_plain_list(this, |l| super::list_local::retire_list(std::mem::take(l)));
         return;

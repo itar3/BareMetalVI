@@ -341,6 +341,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_NO_ORDERED_ATOMICS",
     "BAREMETAL_EXPORT_INTERLEAVED",
     "BAREMETAL_STALE_JOINS",
+    "BAREMETAL_SHADER_OPT",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the

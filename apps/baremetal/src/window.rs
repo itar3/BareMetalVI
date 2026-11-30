@@ -35,13 +35,49 @@ unsafe extern "C" {
 
 use anyhow::{Context, Result};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{class, msg_send};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSActivityOptions, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+};
 
 /// Content size in points.
 pub const WIDTH: usize = 1920;
 pub const HEIGHT: usize = 1080;
+
+/// `BAREMETAL_NATIVE_NO_APPNAP=1`: a user-initiated, latency-critical process activity held as
+/// long as the windowed title runs, so App Nap does not throttle the process (timer coalescing,
+/// CPU throttling) while its window is covered or in the background. Idle system sleep stays
+/// allowed. Off by default: the activity can raise background power use.
+struct GameActivity {
+    process: Retained<NSProcessInfo>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl GameActivity {
+    fn begin() -> Option<Self> {
+        if !baremetal_core::env_on("BAREMETAL_NATIVE_NO_APPNAP") {
+            return None;
+        }
+        let process = NSProcessInfo::processInfo();
+        let token = autoreleasepool(|_| {
+            process.beginActivityWithOptions_reason(
+                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                    | NSActivityOptions::LatencyCritical,
+                &NSString::from_str("baremetal title timing"),
+            )
+        });
+        tracing::info!("App Nap activity started (BAREMETAL_NATIVE_NO_APPNAP)");
+        Some(Self { process, token })
+    }
+}
+
+impl Drop for GameActivity {
+    fn drop(&mut self) {
+        // SAFETY: the token came from `beginActivityWithOptions:reason:` on this process object.
+        unsafe { self.process.endActivity(&self.token) };
+    }
+}
 
 /// Shows a window over `layer` (a `CAMetalLayer`) and runs `title` on a thread of its own until
 /// it returns, or the window is closed (then the process exits). Call on the main thread.
@@ -65,6 +101,7 @@ pub fn run<T: Send + 'static>(
     if engagement_menu.is_none() {
         baremetal_gpu::watch_first_window_drawable();
     }
+    let activity = GameActivity::begin();
     let done: Arc<Mutex<Option<Result<T>>>> = Arc::default();
     let slot = done.clone();
     std::thread::Builder::new()
@@ -85,6 +122,7 @@ pub fn run<T: Send + 'static>(
         Some(result) => result.map(Some),
         None => {
             // The window was closed.
+            drop(activity);
             use std::io::Write;
             let _ = std::io::stdout().flush();
             std::process::exit(0);

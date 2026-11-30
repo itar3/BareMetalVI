@@ -6,6 +6,7 @@
 //! is needed at build time.
 
 use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT};
+use crate::dependencies::{Accesses, Resource, predecessors};
 use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
@@ -119,11 +120,66 @@ type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
 /// Fences ordering the encoders of one command buffer when the queue's buffers are made resident
 /// by a set instead of named: one fence chaining every encoder by default, or two waves when
 /// `BAREMETAL_FENCE_ON_BARRIER=1` is set so passes with no title barrier between them can overlap.
+/// With `BAREMETAL_NATIVE_DEPENDENCY_SYNC=1` and a [`DepPlan`], each encoder waits only for the
+/// fences of the earlier passes it may conflict with.
 pub(crate) struct Order<'a> {
     dev: &'a ProtocolObject<dyn MTLDevice>,
     single: Option<(MtlFence, Cell<bool>)>,
     prev_wave: RefCell<Vec<MtlFence>>,
     curr_wave: RefCell<Vec<MtlFence>>,
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC`: per-pass fences, used instead of the chain or waves.
+    plan: Option<DepPlan>,
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC`: fences also cover the fragment stage before and the
+    /// vertex stages after a render encoder, and an encoder that fails part way still updates its
+    /// fence (the work it encoded before the failure runs).
+    dependent: bool,
+}
+
+/// The encoder dependencies of one submission (`BAREMETAL_NATIVE_DEPENDENCY_SYNC`): for each pass
+/// the earlier passes it conflicts with, and a fence for each pass a later one waits for.
+pub(crate) struct DepPlan {
+    deps: Vec<Vec<usize>>,
+    fences: Vec<Option<(MtlFence, Cell<bool>)>>,
+    opaque: Vec<bool>,
+    /// The pass being encoded; `usize::MAX`: the refused fills after the piece's passes.
+    pass: Cell<usize>,
+    /// The first pass of the command buffer being encoded: an earlier piece has completed before
+    /// it starts (its piece event).
+    first: Cell<usize>,
+    /// The last opaque pass that encoded: it waited for everything before it.
+    last_opaque: Cell<Option<usize>>,
+}
+
+impl DepPlan {
+    fn wait(&self, mut wait: impl FnMut(&ProtocolObject<dyn MTLFence>)) {
+        let (n, first) = (self.pass.get(), self.first.get());
+        let mut on = |i: usize| {
+            if let Some((f, started)) = &self.fences[i]
+                && started.get()
+            {
+                wait(f);
+            }
+        };
+        if n == usize::MAX {
+            (first..self.fences.len()).for_each(on);
+            return;
+        }
+        let barrier = self.last_opaque.get();
+        for &i in &self.deps[n] {
+            if i >= first && barrier.is_none_or(|b| i >= b) {
+                on(i);
+            }
+        }
+        // A pass of two encoders (a rectangular clear): the second waits for the first.
+        on(n);
+    }
+
+    fn update(&self, update: impl FnOnce(&ProtocolObject<dyn MTLFence>)) {
+        if let Some((f, started)) = self.fences.get(self.pass.get()).and_then(Option::as_ref) {
+            update(f);
+            started.set(true);
+        }
+    }
 }
 
 impl<'a> Order<'a> {
@@ -133,11 +189,43 @@ impl<'a> Order<'a> {
             single: (!fence_on_barrier).then(|| dev.newFence().map(|f| (f, Cell::new(false)))).flatten(),
             prev_wave: RefCell::new(Vec::new()),
             curr_wave: RefCell::new(Vec::new()),
+            plan: None,
+            dependent: false,
+        }
+    }
+
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC`: encoders ordered by `plan` (or, without one, by the
+    /// chain or waves, with the wider render stages).
+    fn dependent(dev: &'a ProtocolObject<dyn MTLDevice>, fence_on_barrier: bool, plan: Option<DepPlan>) -> Self {
+        let mut order = if plan.is_some() {
+            Self { single: None, ..Self::new(dev, true) }
+        } else {
+            Self::new(dev, fence_on_barrier)
+        };
+        order.plan = plan;
+        order.dependent = true;
+        order
+    }
+
+    /// Pass `n` is encoded next (`usize::MAX`: the refused fills of the current piece).
+    fn at(&self, n: usize) {
+        if let Some(p) = &self.plan {
+            p.pass.set(n);
+        }
+    }
+
+    /// Pass `n` was encoded: an opaque pass that updated its fence orders everything before it.
+    fn passed(&self, n: usize) {
+        if let Some(p) = &self.plan
+            && p.opaque[n]
+            && p.fences[n].as_ref().is_some_and(|(_, started)| started.get())
+        {
+            p.last_opaque.set(Some(n));
         }
     }
 
     fn barrier(&self) {
-        if self.single.is_some() {
+        if self.single.is_some() || self.plan.is_some() {
             return;
         }
         let mut curr = self.curr_wave.borrow_mut();
@@ -148,7 +236,11 @@ impl<'a> Order<'a> {
         }
     }
 
-    fn reset_piece(&self) {
+    /// A new piece starts at pass `first`.
+    fn reset_piece(&self, first: usize) {
+        if let Some(p) = &self.plan {
+            p.first.set(first);
+        }
         if let Some((_, started)) = &self.single {
             started.set(false);
         }
@@ -156,81 +248,186 @@ impl<'a> Order<'a> {
         self.curr_wave.borrow_mut().clear();
     }
 
-    fn wait_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+    fn wait_with(&self, mut wait: impl FnMut(&ProtocolObject<dyn MTLFence>)) {
+        if let Some(p) = &self.plan {
+            p.wait(wait);
+            return;
+        }
         if let Some((f, started)) = &self.single {
             if started.get() {
-                e.waitForFence(f);
+                wait(f);
             }
             return;
         }
         for f in self.prev_wave.borrow().iter() {
-            e.waitForFence(f);
+            wait(f);
         }
     }
 
-    fn update_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+    fn update_with(&self, update: impl FnOnce(&ProtocolObject<dyn MTLFence>)) {
+        if let Some(p) = &self.plan {
+            p.update(update);
+            return;
+        }
         if let Some((f, started)) = &self.single {
-            e.updateFence(f);
+            update(f);
             started.set(true);
             return;
         }
         if let Some(f) = self.dev.newFence() {
-            e.updateFence(&f);
+            update(&f);
             self.curr_wave.borrow_mut().push(f);
+        }
+    }
+
+    fn wait_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        self.wait_with(|f| e.waitForFence(f));
+    }
+
+    fn update_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        self.update_with(|f| e.updateFence(f));
+    }
+
+    /// An encoder that stops part way (`BAREMETAL_NATIVE_DEPENDENCY_SYNC` only): what it encoded
+    /// still runs, so the passes after it wait for it.
+    fn failed_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        if self.dependent {
+            self.update_compute(e);
         }
     }
 
     fn wait_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
-        if let Some((f, started)) = &self.single {
-            if started.get() {
-                e.waitForFence(f);
-            }
-            return;
-        }
-        for f in self.prev_wave.borrow().iter() {
-            e.waitForFence(f);
-        }
+        self.wait_with(|f| e.waitForFence(f));
     }
 
     fn update_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
-        if let Some((f, started)) = &self.single {
-            e.updateFence(f);
-            started.set(true);
-            return;
-        }
-        if let Some(f) = self.dev.newFence() {
-            e.updateFence(&f);
-            self.curr_wave.borrow_mut().push(f);
-        }
+        self.update_with(|f| e.updateFence(f));
     }
 
     fn wait_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
-        let stages = MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
-        if let Some((f, started)) = &self.single {
-            if started.get() {
-                e.waitForFence_beforeStages(f, stages);
-            }
-            return;
+        let mut stages = MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
+        if self.dependent {
+            stages |= MTLRenderStages::Fragment;
         }
-        for f in self.prev_wave.borrow().iter() {
-            e.waitForFence_beforeStages(f, stages);
-        }
+        self.wait_with(|f| e.waitForFence_beforeStages(f, stages));
     }
 
     fn update_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
-        if let Some((f, started)) = &self.single {
-            e.updateFence_afterStages(f, MTLRenderStages::Fragment);
-            started.set(true);
-            return;
+        let mut stages = MTLRenderStages::Fragment;
+        if self.dependent {
+            stages |= MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
         }
-        if let Some(f) = self.dev.newFence() {
-            e.updateFence_afterStages(&f, MTLRenderStages::Fragment);
-            self.curr_wave.borrow_mut().push(f);
+        self.update_with(|f| e.updateFence_afterStages(f, stages));
+    }
+
+    fn failed_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
+        if self.dependent {
+            self.update_render(e);
         }
     }
 }
 
 type Ordering<'a> = Option<&'a Order<'a>>;
+
+type SharedEvent = Retained<ProtocolObject<dyn MTLSharedEvent>>;
+
+/// `BAREMETAL_NATIVE_DEPENDENCY_SYNC`: a committed submission's accesses and the event it raises
+/// to 1 when done (or when its work is paid on the CPU).
+pub(crate) struct PendingAccess {
+    access: Accesses,
+    event: SharedEvent,
+}
+
+impl PendingAccess {
+    fn completed(&self) -> bool {
+        self.event.signaledValue() != 0
+    }
+}
+
+fn buffer_key(buffer: &ProtocolObject<dyn MTLBuffer>) -> Resource {
+    Resource::Buffer(buffer as *const _ as *const u8 as usize)
+}
+
+fn buffer_access(buffer: &Buffer) -> Resource {
+    // Separate no-copy wrappers of title memory may alias the same pages.
+    if buffer.pool { Resource::TitleMemory } else { buffer_key(&buffer.buf) }
+}
+
+fn texture_access(access: &mut Accesses, texture: &Texture, write: bool) {
+    let mut mark = |key| {
+        if write {
+            access.write(key);
+        } else {
+            access.read(key);
+        }
+    };
+    let mut root = texture.tex.clone();
+    while let Some(parent) = root.parentTexture() {
+        root = parent;
+    }
+    if let Some(buffer) = root.buffer() {
+        mark(buffer_key(&buffer));
+        // A no-copy wrapper of the same memory may have another Metal buffer identity.
+        mark(Resource::TitleMemory);
+    } else {
+        mark(Resource::Texture(Retained::as_ptr(&root) as *const u8 as usize));
+    }
+}
+
+/// What a pass may read and write, for `BAREMETAL_NATIVE_DEPENDENCY_SYNC`.
+fn pass_access(pass: &Pass<'_, Metal>) -> Accesses {
+    let mut access = Accesses::default();
+    match pass {
+        // GPU address walks can reach memory outside a pass's explicit bindings and descriptor
+        // table ranges. Ordering these passes against everything also covers aliased UAVs.
+        Pass::Compute(dispatches) => access.opaque = !dispatches.is_empty(),
+        Pass::Render(render) if !render.draws.is_empty() => access.opaque = true,
+        Pass::Render(render) => {
+            for color in &render.color {
+                texture_access(&mut access, color.texture, true);
+            }
+            if let Some(depth) = &render.depth {
+                texture_access(&mut access, depth.texture, true);
+            }
+        }
+        Pass::ClearColorRects { target, .. } => texture_access(&mut access, target, true),
+        Pass::Blit(ops) => {
+            for op in ops {
+                match op {
+                    BlitOp::Copy { src, dst, .. } => {
+                        access.read(buffer_access(src.0));
+                        access.write(buffer_access(dst.0));
+                    }
+                    // Fills also encode title bottom-of-pipe writes. These publish completion
+                    // through memory rather than a fence, so order them against the whole queue.
+                    BlitOp::Fill { .. } => access.opaque = true,
+                    BlitOp::CopyTexture { src, dst, .. } => {
+                        texture_access(&mut access, src, false);
+                        texture_access(&mut access, dst, true);
+                    }
+                    BlitOp::CopyBufferToTexture { src, dst, .. } => {
+                        access.read(buffer_access(src.0));
+                        texture_access(&mut access, dst, true);
+                    }
+                    BlitOp::CopyTextureToBuffer { src, dst, .. } => {
+                        texture_access(&mut access, src, false);
+                        access.write(buffer_access(dst.0));
+                    }
+                    BlitOp::CopyDepthPlane { texture, to_texture, buffer, .. } => {
+                        if *to_texture {
+                            access.read(buffer_access(buffer.0));
+                            texture_access(&mut access, texture, true);
+                        } else {
+                            texture_access(&mut access, texture, false);
+                            access.write(buffer_access(buffer.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    access
+}
 
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
@@ -613,19 +810,84 @@ fn transfer_need(format: Format, [w, h, d]: [usize; 3], row_pitch: usize, slice_
 /// Whether the transfer fits; else logs it (the backtrace once) and says to skip it.
 #[allow(clippy::too_many_arguments)]
 fn transfer_fits(what: &str, t: &Texture, mip: usize, dims: [usize; 3], row_pitch: usize, slice_pitch: usize, len: usize) -> bool {
+    transfer_fits_as(what, t.format, &t.tex, mip, dims, row_pitch, slice_pitch, len)
+}
+
+/// [`transfer_fits`] for a texture known by its Metal object and title format alone.
+#[allow(clippy::too_many_arguments)]
+fn transfer_fits_as(what: &str, format: Format, tex: &ProtocolObject<dyn MTLTexture>, mip: usize, dims: [usize; 3], row_pitch: usize, slice_pitch: usize, len: usize) -> bool {
     static FIRST: std::sync::Once = std::sync::Once::new();
-    let Err((row, total)) = transfer_need(t.format, dims, row_pitch, slice_pitch, len) else {
+    let Err((row, total)) = transfer_need(format, dims, row_pitch, slice_pitch, len) else {
         return true;
     };
     tracing::warn!(
         "{what} skipped: {:?} {:?} mip {mip} region {}x{}x{} row_pitch {row_pitch} slice_pitch {slice_pitch} buffer {len} bytes, needs row {row} total {total}",
-        t.format, t.tex.pixelFormat(), dims[0], dims[1], dims[2]
+        format, tex.pixelFormat(), dims[0], dims[1], dims[2]
     );
     FIRST.call_once(|| tracing::warn!("first refused transfer, called from:\n{}", std::backtrace::Backtrace::force_capture()));
     false
 }
 
+/// `replaceRegion` of a whole mip of one slice: [`ResourceBackend::upload_texture`]'s transfer,
+/// also run through an [`UploadTarget`] without the backend.
+fn replace_region(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    format: Format,
+    mip: usize,
+    slice: usize,
+    data: &[u8],
+    row_pitch: usize,
+    slice_pitch: usize,
+) {
+    let (w, h, d) = (
+        (tex.width() >> mip).max(1),
+        (tex.height() >> mip).max(1),
+        (tex.depth() >> mip).max(1),
+    );
+    if !transfer_fits_as("upload_texture", format, tex, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
+        return;
+    }
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: size([w, h, d]),
+    };
+    let is_1d = matches!(
+        tex.textureType(),
+        MTLTextureType::Type1D | MTLTextureType::Type1DArray
+    );
+    // SAFETY: `data` covers the region at the given pitches (callers size it by `Format::row_bytes`).
+    unsafe {
+        tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+            region,
+            mip,
+            slice,
+            NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+            if is_1d { 0 } else { row_pitch },
+            if is_1d { 0 } else { slice_pitch },
+        )
+    };
+}
+
+/// A texture's Metal object alone, for CPU uploads staged under the title's lock and run after
+/// it is let go (`BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD`): no backend, views or caches.
+pub struct UploadTarget {
+    tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    format: Format,
+}
+
+impl UploadTarget {
+    /// [`ResourceBackend::upload_texture`] into this texture.
+    pub fn upload(&self, mip: usize, slice: usize, data: &[u8], row_pitch: usize, slice_pitch: usize) {
+        replace_region(&self.tex, self.format, mip, slice, data, row_pitch, slice_pitch);
+    }
+}
+
 impl Texture {
+    /// What [`UploadTarget::upload`] needs of this texture.
+    pub fn upload_target(&self) -> UploadTarget {
+        UploadTarget { tex: self.tex.clone(), format: self.format }
+    }
+
     /// The texture as the bytes it holds when it is sRGB (a view in the plain format), else itself.
     pub(crate) fn view_without_srgb(&self, _m: &Metal) -> Retained<ProtocolObject<dyn MTLTexture>> {
         let plain = match self.tex.pixelFormat() {
@@ -2288,34 +2550,7 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
-        let (w, h, d) = (
-            (t.tex.width() >> mip).max(1),
-            (t.tex.height() >> mip).max(1),
-            (t.tex.depth() >> mip).max(1),
-        );
-        if !transfer_fits("upload_texture", t, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
-            return;
-        }
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: size([w, h, d]),
-        };
-        let is_1d = matches!(
-            t.tex.textureType(),
-            MTLTextureType::Type1D | MTLTextureType::Type1DArray
-        );
-        // SAFETY: `data` covers the region at the given pitches (callers size it by `Format::row_bytes`).
-        unsafe {
-            t.tex
-                .replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                    region,
-                    mip,
-                    slice,
-                    NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
-                    if is_1d { 0 } else { row_pitch },
-                    if is_1d { 0 } else { slice_pitch },
-                )
-        };
+        replace_region(&t.tex, t.format, mip, slice, data, row_pitch, slice_pitch);
     }
 
     fn read_texture(
@@ -2455,7 +2690,7 @@ impl GraphicsBackend for Metal {
         // (the title queues a signal again; the host pays the fills). Made after the queue's order
         // value was raised, a failure lost that value, and every later command buffer of the
         // queue waited for it until `recover_lost` paid it 30 s later (#10).
-        let per = self.passes_per_buffer;
+        let per = self.pieces_of(work.passes);
         let pieces = if per > 0 && work.passes.len() > per {
             #[cfg(test)]
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
@@ -2494,14 +2729,40 @@ impl GraphicsBackend for Metal {
             std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
         });
         let set_on_queue = queue.1.get();
-        let order = set_on_queue.then(|| {
-            let n = queue.3.get();
-            queue.3.set(n + 1);
-            if n > 0 {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+        // `BAREMETAL_NATIVE_DEPENDENCY_SYNC`: instead of that chain, this command buffer waits
+        // only for the queue's earlier submissions whose resources it may conflict with, and each
+        // encoder only for the earlier passes it may conflict with.
+        let selective = self.dependency_sync_enabled(queue);
+        let (order, pending) = if selective {
+            let accesses: Vec<_> = work.passes.iter().map(pass_access).collect();
+            let mut total = Accesses::default();
+            // A title queue fence is an ordering point even for work with disjoint resources.
+            total.opaque = !work.waits.is_empty() || !work.signals.is_empty();
+            for pass in &accesses {
+                total.extend(pass);
             }
-            Order::new(&self.dev, fence_on_barrier)
-        });
+            let pending = self.begin_dependencies(queue, &cb, total).map_err(SubmitFailure::uncommitted)?;
+            // Keep the cheap chain when every pass has unknown accesses.
+            let order = (set_on_queue || self.residency_sets).then(|| {
+                let plan = accesses
+                    .iter()
+                    .any(|a| !a.opaque)
+                    .then(|| self.encoder_dependencies(accesses, work.passes))
+                    .flatten();
+                Order::dependent(&self.dev, fence_on_barrier, plan)
+            });
+            (order, Some(pending))
+        } else {
+            let order = set_on_queue.then(|| {
+                let n = queue.3.get();
+                queue.3.set(n + 1);
+                if n > 0 {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+                }
+                Order::new(&self.dev, fence_on_barrier)
+            });
+            (order, None)
+        };
         let order = order.as_ref();
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
@@ -2563,6 +2824,9 @@ impl GraphicsBackend for Metal {
                 o.barrier();
                 wave_has_render = false;
             }
+            if let Some(o) = order {
+                o.at(n);
+            }
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
@@ -2591,6 +2855,9 @@ impl GraphicsBackend for Metal {
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
                 }
             };
+            if let Some(o) = order {
+                o.passed(n);
+            }
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
@@ -2617,6 +2884,9 @@ impl GraphicsBackend for Metal {
                 let piece = ((n + 1) / per) as u64;
                 // This piece's refused fills first, then its piece event (#80, GPU order).
                 if !refused_fills.is_empty() {
+                    if let Some(o) = order {
+                        o.at(usize::MAX);
+                    }
                     let _ = self.encode_blit(&cb, &refused_fills, order);
                     refused_fills.clear();
                 }
@@ -2632,7 +2902,7 @@ impl GraphicsBackend for Metal {
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => {
                         if let Some(o) = order {
-                            o.reset_piece();
+                            o.reset_piece(n + 1);
                         }
                         wave_has_render = false;
                         cb
@@ -2655,9 +2925,15 @@ impl GraphicsBackend for Metal {
                         // the queue's order event (the next command buffer of the queue waits
                         // for it) and the submission's fence signals. Lost, the queue waited 30 s
                         // for `recover_lost`, and a fence's waiters until the title's watchdog.
-                        let mut events = Vec::with_capacity(work.signals.len() + 1);
-                        if set_on_queue {
+                        let mut events = Vec::with_capacity(work.signals.len() + 2);
+                        if set_on_queue && !selective {
                             events.push((queue.2.clone(), queue.3.get()));
+                        }
+                        // The submission's dependency event too: later conflicting work waits
+                        // for it until the committed pieces are done.
+                        if let Some(pending) = pending {
+                            events.push((pending.event.clone(), 1));
+                            queue.4.borrow_mut().push(pending);
                         }
                         let mut error = e;
                         for (f, v) in work.signals {
@@ -2681,17 +2957,20 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        if set_on_queue {
+        if set_on_queue && !selective {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
         // fence above orders each encoder after the one before), before this command buffer's
         // fence signals, which encode after this.
         if !refused_fills.is_empty() {
+            if let Some(o) = order {
+                o.at(usize::MAX);
+            }
             let _ = self.encode_blit(&cb, &refused_fills, order);
         }
-        let mut events = Vec::with_capacity(work.signals.len() + 1);
-        if set_on_queue {
+        let mut events = Vec::with_capacity(work.signals.len() + 2);
+        if set_on_queue && !selective {
             events.push((queue.2.clone(), queue.3.get()));
         }
         for (f, v) in work.signals {
@@ -2712,6 +2991,9 @@ impl GraphicsBackend for Metal {
                     first_error.get_or_insert_with(|| e.to_string());
                 }
             }
+        }
+        if let Some(pending) = pending {
+            events.push(Self::end_dependencies(queue, &cb, pending));
         }
         let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
@@ -2994,6 +3276,158 @@ impl<E: Message + MTLCommandEncoder> Drop for Encoding<E> {
 }
 
 impl Metal {
+    /// The most passes of this submission in one command buffer (0: all in one):
+    /// `BAREMETAL_PASSES_PER_BUFFER` if set, else [`Metal::cold_split`] when a pass runs a
+    /// pipeline no earlier submission ran. Every submission's pipelines are noted as run.
+    pub(crate) fn pieces_of(&self, passes: &[Pass<'_, Metal>]) -> usize {
+        if self.passes_per_buffer > 0 || self.cold_split == 0 {
+            return self.passes_per_buffer;
+        }
+        let mut ran = self.ran_pipelines.borrow_mut();
+        let mut cold = false;
+        for pass in passes {
+            match pass {
+                Pass::Compute(dispatches) => {
+                    for d in dispatches.iter() {
+                        cold |= ran.insert(Retained::as_ptr(&d.pipeline.0) as *const u8 as usize);
+                    }
+                }
+                Pass::Render(rp) => {
+                    for d in &rp.draws {
+                        cold |= ran.insert(Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
+                    }
+                }
+                Pass::Blit(_) | Pass::ClearColorRects { .. } => {}
+            }
+        }
+        if cold && passes.len() > self.cold_split {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    submissions = n,
+                    passes = passes.len(),
+                    per = self.cold_split,
+                    "metal: submissions with first-run pipelines split so far (BAREMETAL_NATIVE_COLD_SPLIT)"
+                );
+            }
+            self.cold_split
+        } else {
+            0
+        }
+    }
+
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC` applies to this queue's submissions: with residency
+    /// sets, and not with `BAREMETAL_PASSES_PER_BUFFER` (whose split recovery orders its pieces).
+    pub(crate) fn dependency_sync_enabled(&self, queue: &Queue) -> bool {
+        self.dependency_sync
+            && self.passes_per_buffer == 0
+            && (self.residency_sets || self.pool_sets || queue.1.get())
+    }
+
+    /// The fences of a submission's passes: one for each pass a later one depends on, for a
+    /// rectangular clear (two encoders), and for every pass when a refused fill may re-encode
+    /// after the last pass.
+    fn encoder_dependencies(&self, access: Vec<Accesses>, passes: &[Pass<'_, Metal>]) -> Option<DepPlan> {
+        let deps = predecessors(&access);
+        let mut publishes = vec![false; passes.len()];
+        for &i in deps.iter().flatten() {
+            publishes[i] = true;
+        }
+        let may_refill = passes.iter().any(|pass| {
+            matches!(pass, Pass::Blit(ops) if ops.iter().any(|op| matches!(op, BlitOp::Fill { .. })))
+        });
+        let mut fences = Vec::with_capacity(passes.len());
+        for (i, pass) in passes.iter().enumerate() {
+            let internal = matches!(pass, Pass::ClearColorRects { .. });
+            fences.push(if publishes[i] || internal || may_refill {
+                Some((self.dev.newFence()?, Cell::new(false)))
+            } else {
+                None
+            });
+        }
+        Some(DepPlan {
+            deps,
+            fences,
+            opaque: access.iter().map(|a| a.opaque).collect(),
+            pass: Cell::new(0),
+            first: Cell::new(0),
+            last_opaque: Cell::new(None),
+        })
+    }
+
+    /// Makes `cb` wait for the queue's pending submissions that conflict with `access`.
+    fn begin_dependencies(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        access: Accesses,
+    ) -> Result<PendingAccess, String> {
+        // Each pending buffer owns its event. A later independent buffer can complete first,
+        // so using successive values of a shared event could release a consumer too early.
+        let event = track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
+        let mut pending = queue.4.borrow_mut();
+        pending.retain(|entry| !entry.completed());
+        // Keep direct dependencies in case an intervening buffer aborts and its event is paid
+        // by recovery before the GPU completes some of its predecessors.
+        for entry in pending.iter().filter(|entry| access.conflicts(&entry.access)) {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*entry.event), 1);
+        }
+        Ok(PendingAccess { access, event })
+    }
+
+    /// Raises the submission's event at the end of `cb` and lists it as pending on the queue;
+    /// returns the event and value for what the command buffer owes if it fails.
+    fn end_dependencies(
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        pending: PendingAccess,
+    ) -> (SharedEvent, u64) {
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*pending.event), 1);
+        let owed = (pending.event.clone(), 1);
+        queue.4.borrow_mut().push(pending);
+        owed
+    }
+
+    /// A title present on `queue` waits for all of the queue's pending work
+    /// (`BAREMETAL_NATIVE_DEPENDENCY_SYNC`; `None` otherwise).
+    pub(crate) fn begin_present_dependencies(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<Option<PendingAccess>, String> {
+        if !self.dependency_sync_enabled(queue) {
+            return Ok(None);
+        }
+        let mut access = Accesses::default();
+        access.opaque = true;
+        self.begin_dependencies(queue, cb, access).map(Some)
+    }
+
+    /// The present's own event, raised when it completes, paid on the CPU if it fails.
+    pub(crate) fn end_present_dependencies(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        pending: PendingAccess,
+    ) {
+        let event = Self::end_dependencies(queue, cb, pending);
+        let owed = std::sync::Arc::new(Owed::of(vec![event], &[], 0));
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let queue = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        flights().push_back(Flight { serial, queue, since: std::time::Instant::now(), owed: owed.clone() });
+        let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the command buffer that completed.
+            let failed = unsafe { done.as_ref() }.error().is_some();
+            landed(serial, queue, failed);
+            if failed {
+                owed.recover();
+            }
+        });
+        // SAFETY: Metal retains the completion handler until it runs.
+        unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+    }
+
     /// Commits piece `piece` (from 1) of a submission, not its last ([`GraphicsBackend::submit_passes`]),
     /// with what it owes: its value writes and the piece event raised to `piece`, which the next
     /// piece waits for. One the GPU fails is logged as the last piece's failure is and pays that on
@@ -3657,6 +4091,26 @@ pub(crate) fn work_mark() -> u64 {
 /// that asks, so none below `mark` is still being encoded.
 pub(crate) fn work_done(mark: u64) -> bool {
     flights().iter().all(|f| f.serial >= mark)
+}
+
+/// `BAREMETAL_NATIVE_UNMAP_DRAIN`: waits, at most `limit`, until every command buffer committed
+/// before this call has been reported on (completed, failed, or paid as lost). Returns how many
+/// were open when it started and how many still are (nonzero: the limit ran out).
+pub fn drain_committed(limit: std::time::Duration) -> (usize, usize) {
+    let before = SERIAL.load(std::sync::atomic::Ordering::Acquire);
+    let open = || flights().iter().filter(|f| f.serial < before).count();
+    let first = open();
+    if first == 0 {
+        return (0, 0);
+    }
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        let n = open();
+        if n == 0 || start.elapsed() >= limit {
+            return (first, n);
+        }
+    }
 }
 
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
@@ -4968,7 +5422,12 @@ impl Metal {
                             }
                         }
                         if !batch_records.is_empty() {
-                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)?;
+                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)
+                                .inspect_err(|_| {
+                                    if let Some(o) = order {
+                                        o.failed_compute(&e);
+                                    }
+                                })?;
                             bound_pso = None;
                         }
                     }
@@ -4990,7 +5449,12 @@ impl Metal {
                     (Some(record), Some(out)) => {
                         let at = gates * GATE_STRIDE;
                         gates += 1;
-                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at))?;
+                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at))
+                            .inspect_err(|_| {
+                                if let Some(o) = order {
+                                    o.failed_compute(&e);
+                                }
+                            })?;
                         bound_pso = None;
                         Some((&**out, at))
                     }
@@ -5407,6 +5871,9 @@ impl Metal {
                 }
             }
             if d.topology == Topology::Rectangles && !matches!(d.call, DrawCall::Arrays { .. }) {
+                if let Some(o) = order {
+                    o.failed_render(&e);
+                }
                 return Err("rectangle output expansion requires a non-indexed draw".into());
             }
             let Some(cull) = d.pipeline.cull else {
@@ -5631,6 +6098,9 @@ impl Metal {
                         };
                     }
                     (DrawCall::Indexed { .. }, None) => {
+                        if let Some(o) = order {
+                            o.failed_render(&e);
+                        }
                         return Err("indexed draw without an index buffer".into());
                     }
                 }
@@ -8501,3 +8971,7 @@ mod unaligned_typed_view_tests {
         assert_eq!(words(3)[2], 64);
     }
 }
+
+#[cfg(test)]
+#[path = "dependency_sync_tests.rs"]
+mod dependency_sync_tests;

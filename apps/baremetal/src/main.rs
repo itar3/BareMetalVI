@@ -264,6 +264,10 @@ fn stop_gpu_on_signals() {
         let (in_flight, left) =
             baremetal_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
         tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
+        if baremetal_gpu::native::drain::on() {
+            let (looked, waited, total, timeouts) = baremetal_gpu::native::drain::stats();
+            tracing::warn!(looked, waited, total_ms = total.as_secs_f64() * 1e3, timeouts, "unmap drain at exit");
+        }
         // Before `exit`, so before C++ statics are torn down; the `atexit` call then does nothing.
         save_pipelines_before_exit();
         baremetal_gpu::native::silent::flush();

@@ -12,6 +12,8 @@ pub use archive::{archive_counts, compile_cpu_time, is_compiler_crash, save_pipe
 mod residency;
 #[cfg(any(target_os = "macos", test))]
 mod dense;
+#[cfg(any(target_os = "macos", test))]
+mod dependencies;
 pub mod disk;
 #[cfg(target_os = "macos")]
 pub mod frame_time;

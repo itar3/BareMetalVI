@@ -22,6 +22,10 @@ pub struct Metal {
     /// The title's pool buffers in one set on every queue too (`BAREMETAL_METAL_RESIDENCY_SETS=1`);
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC=1`: with residency sets, order encoders and command
+    /// buffers only after the earlier work whose resources they may conflict with (fences and a
+    /// shared event per submission), instead of one chain through every earlier one.
+    pub(crate) dependency_sync: bool,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
@@ -42,6 +46,14 @@ pub struct Metal {
     /// The most passes of a submission in one command buffer (`BAREMETAL_PASSES_PER_BUFFER`;
     /// default 0: no limit).
     pub(crate) passes_per_buffer: usize,
+    /// `BAREMETAL_NATIVE_COLD_SPLIT=<passes>` (0 or unset: off): a submission that runs a pipeline
+    /// no earlier submission ran goes in command buffers of at most that many passes, keeping
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC`. A first world frame runs many pipelines for the first
+    /// time, and one command buffer of it can run past the macOS GPU watchdog
+    /// (`kIOGPUCommandBufferCallbackErrorTimeout`). Later submissions stay whole.
+    pub(crate) cold_split: usize,
+    /// Pipelines (by object address) a submission has run, for `cold_split`.
+    pub(crate) ran_pipelines: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
@@ -228,6 +240,9 @@ pub struct Queue(
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
+    /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC`: the submissions of this queue that may still be in
+    /// flight, with what they access and the event each raises when done.
+    pub(crate) std::cell::RefCell<Vec<crate::gfx::PendingAccess>>,
 );
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
@@ -537,6 +552,7 @@ impl Metal {
             msc: Msc::try_open_default().map(std::sync::Arc::new),
             residency_sets,
             pool_sets,
+            dependency_sync: baremetal_core::env_on("BAREMETAL_NATIVE_DEPENDENCY_SYNC"),
             pool_set: Default::default(),
             counts: Default::default(),
             archive: Default::default(),
@@ -551,6 +567,11 @@ impl Metal {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
+            cold_split: std::env::var("BAREMETAL_NATIVE_COLD_SPLIT")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
+            ran_pipelines: Default::default(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
             ambient: Default::default(),
@@ -594,6 +615,12 @@ impl Metal {
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
+    /// [`Metal::cold_split`] for tests.
+    pub fn with_cold_split(mut self, n: usize) -> Metal {
+        self.cold_split = n;
+        self
+    }
+
     pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
         self.passes_per_buffer = n;
         self
@@ -921,7 +948,7 @@ impl ComputeBackend for Metal {
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
+        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), Default::default()))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {

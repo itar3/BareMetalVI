@@ -550,6 +550,9 @@ impl PoolObserver for PoolTable {
     }
 
     fn pool_released(&self, pool: &PoolInfo) {
+        // BAREMETAL_NATIVE_UNMAP_DRAIN: before the pool table forgets the pool, and before its
+        // pages go (unlocked: the GPU's completions do not take the table).
+        super::drain::leaving("pool release", pool.base, pool.len);
         let mut g = self.lock();
         g.generation += 1;
         g.pools.remove(&pool.id);
@@ -581,6 +584,9 @@ impl PoolObserver for PoolTable {
     }
 
     fn unmapped(&self, at: usize, len: usize) {
+        // BAREMETAL_NATIVE_UNMAP_DRAIN: called before the view goes; GPU work committed before
+        // may still use it.
+        super::drain::leaving("unmap", at, len);
         let mut g = self.lock();
         g.cut(at, len);
         g.note_change(at, at + len);

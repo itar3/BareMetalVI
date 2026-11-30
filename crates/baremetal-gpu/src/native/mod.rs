@@ -32,12 +32,14 @@ pub(crate) fn pass_on() -> bool {
 }
 
 pub mod addr;
+mod census;
 pub mod console_state;
 pub(crate) mod content_hash;
 pub mod cpu_kind;
 pub mod cpu_watch;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
+pub mod drain;
 pub mod freed;
 mod entries;
 #[cfg(target_os = "macos")]

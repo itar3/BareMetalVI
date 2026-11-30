@@ -72,7 +72,20 @@ pub struct TitleList<B: GraphicsBackend> {
     /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
     #[cfg(target_os = "macos")]
     pub(crate) fast: super::list_local::FastState<B>,
+    /// `BAREMETAL_NATIVE_LOCK_SPLIT`: whether this recording keeps its calls as [`Op`]s (chosen at
+    /// the first call after `Reset` or creation; `None` until then), and those calls in order.
+    pub split: Option<bool>,
+    pub ops: Vec<Op>,
 }
+
+/// One recorded call of a list in split mode (`BAREMETAL_NATIVE_LOCK_SPLIT`): a `glue` entry
+/// point with its arguments, made again by `TITLE`'s holder at submission (`glue_split.rs`).
+#[derive(Clone)]
+pub struct Op(pub Arc<dyn Fn(crate::object::This)>);
+// SAFETY: an op captures only plain data (title object addresses used as keys, title addresses,
+// descriptor records, values), never a host object or an `Rc`; it runs under `TITLE` only.
+unsafe impl Send for Op {}
+unsafe impl Sync for Op {}
 
 /// The formats of a draw's bound colour and depth targets.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -96,6 +109,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             target_keys: Vec::new(),
             #[cfg(target_os = "macos")]
             fast: super::list_local::FastState::default(),
+            split: None,
+            ops: Vec::new(),
         }
     }
 }
@@ -104,6 +119,21 @@ impl<B: GraphicsBackend> TitleList<B> {
     /// `Reset`.
     pub fn reset(&mut self) {
         *self = TitleList::default();
+    }
+
+    /// Nothing recorded directly (a split recording keeps its calls in `ops` only).
+    pub fn is_pristine(&self) -> bool {
+        let fast_empty = {
+            #[cfg(target_os = "macos")]
+            {
+                !self.fast.segment_has_cmds(0)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                true
+            }
+        };
+        self.done.is_empty() && self.waits.is_empty() && self.list.is_empty() && fast_empty
     }
 
     /// A wait recorded at the current position: at the start of the segment if it has no commands
@@ -289,6 +319,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
+    /// `BAREMETAL_NATIVE_CENSUS_ONCE`: the frame's one descriptor census (`census.rs`).
+    pub(super) census: super::census::Census,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -303,6 +335,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) glyph_keys: Vec<usize>,
     pub(super) glyph_cursor: usize,
     pub(super) glyph_probe_frame: u64,
+    /// State of switched texture paths (off-lock uploads and the like; `textures::switch`).
+    pub(super) texture_paths: super::textures::TexturePaths,
     /// Reusable scratch buffer for hot-texture probes (avoids per-submission allocations).
     pub(super) probe_buf: Vec<u8>,
     /// Where `Present` shows frames, if the app gave a layer.
@@ -452,6 +486,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_owned: std::collections::HashSet::new(),
             barrier_mapped: std::collections::HashSet::new(),
             sync_serial: 0,
+            census: Default::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
@@ -460,6 +495,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             glyph_keys: Vec::new(),
             glyph_cursor: 0,
             glyph_probe_frame: u64::MAX,
+            texture_paths: Default::default(),
             probe_buf: Vec::new(),
             surface: None,
             pending: HashMap::new(),
@@ -640,7 +676,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn pump(&mut self) {
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
-        if self.held.is_empty() {
+        if self.held.is_empty() || self.texture_paths.uploading {
             return;
         }
         let Title {

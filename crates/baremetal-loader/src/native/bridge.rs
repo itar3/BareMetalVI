@@ -551,6 +551,38 @@ pub fn declare_direct(address: usize) {
         .insert(address);
 }
 
+/// Runs `f` with GS switched to this thread's host TSD and back: for a function bound to the title
+/// with no stub ([`declare_direct`], so it runs with GS = the TEB) that needs host thread state
+/// (thread locals such as `errno`) on a rare path. From a host caller it just runs `f`.
+///
+/// # Safety
+/// Only from code the title called directly (GS = this thread's TEB) or from host code.
+pub unsafe fn with_host_gs<R>(f: impl FnOnce() -> R) -> R {
+    let teb: usize;
+    // SAFETY: reads the word at gs:[0x30], which exists in either layout: a TEB's self pointer,
+    // or a host TSD slot.
+    unsafe { core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly)) };
+    // SAFETY: a non-zero word there that points back at itself is a TEB.
+    if teb == 0 || unsafe { (teb as *const u8).add(teb::OFF_SELF).cast::<usize>().read() } != teb {
+        // Already the host's GS (a host caller): nothing to switch.
+        return f();
+    }
+    // SAFETY: every TEB holds its thread's host TSD base at `OFF_HOST_TSD`.
+    let tsd = unsafe { (teb as *const u8).add(OFF_HOST_TSD).cast::<usize>().read() };
+    // SAFETY: switches GS to a base this thread owns; the bridge stubs do the same.
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") u64::from(SET_GS_BASE) => _, in("rdi") tsd,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    let r = f();
+    // SAFETY: back to the TEB the title runs with.
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") u64::from(SET_GS_BASE) => _, in("rdi") teb,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    r
+}
+
 pub(crate) fn is_direct(address: usize) -> bool {
     DIRECT
         .lock()

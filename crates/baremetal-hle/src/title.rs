@@ -75,7 +75,7 @@ pub unsafe fn call(f: usize, args: &[u64]) -> u64 {
 // The crossings, one name per operation, implemented by the host the process is.
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub(crate) use baremetal_loader::native::{
-    call_win64, declare_direct, declare_win64, host_callbacks, is_title_code,
+    call_win64, declare_direct, declare_win64, host_callbacks, is_title_code, with_host_gs,
 };
 /// A callable entry for the host function at `address`, as the binder would put in an IAT slot.
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]

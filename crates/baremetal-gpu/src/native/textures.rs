@@ -16,7 +16,9 @@
 //! A submission's textures are read, hashed and detiled on a few threads without the host's lock
 //! ([`prepare`]). Probe snapshots (`Title::probe_jobs`) and final uploads/metadata updates
 //! (`Title::sync_apply`) hold it; probe reads (`read_probes`) also run outside it. The locked
-//! reference probe path remains available through `BAREMETAL_SYNC_PROBES_OFFLOCK=0`. Under the lock that work stopped every thread of a title that
+//! reference probe path remains available through `BAREMETAL_SYNC_PROBES_OFFLOCK=0`. With
+//! `BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD=1` only the metadata updates hold it: the uploads are
+//! staged (`Title::stage_texture_uploads`) and run after it is let go. Under the lock that work stopped every thread of a title that
 //! streams (hundreds of MiB of textures a second), for most of each second.
 
 use super::descriptors::format;
@@ -71,7 +73,30 @@ pub(super) mod switch {
     /// `BAREMETAL_TABLE_TEXTURE_INDICES` (on unless `0`): follow exact texture indices loaded from
     /// raw table SRVs using draw constants, so their textures are made before the draw (#230).
     pub const TABLE_TEXTURE_INDICES: u32 = 64;
-    const NAMES: [(&str, u32); 7] = [
+    // Merge of the speed stack (#414): its five switches took bits 64-1024, and main had since
+    // given 64 to TABLE_TEXTURE_INDICES (default on); they are moved up one bit each, so neither
+    // turns the other on.
+    /// `BAREMETAL_NATIVE_PROBE_CURSOR_KEEP=1`: a hot or blank probe result rejected as stale is
+    /// probed again first next round instead of being passed over (`retry_rejected_first`).
+    pub const PROBE_CURSOR_KEEP: u32 = 128;
+    /// `BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD=1`: a submission's texture uploads are staged
+    /// under `TITLE` and their `replaceRegion`s run after it is let go, with held queue work
+    /// paused meanwhile (`Title::stage_texture_uploads`, `glue::submit`).
+    pub const TEXTURE_UNLOCK_UPLOAD: u32 = 256;
+    /// `BAREMETAL_NATIVE_TEXTURE_ALIAS=1`: a placed, linear, single-level, single-sample 2D
+    /// sampled texture is a Metal texture over its pool pages (no copy, scan or upload); a remap
+    /// gives it a copy again (`Title::alias_sampled`, `Title::refresh_texture_aliases`).
+    pub const TEXTURE_ALIAS: u32 = 512;
+    /// `BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH=1`: every submission also reads whole up to
+    /// `CPU_REFRESH_BYTES` of the sampled textures its tables name, in rotation, so a CPU write the
+    /// scanner has not reached yet is uploaded before the work that samples it
+    /// (`Title::refresh_named`). Wants the names at every submission (`Title::names_wanted`).
+    pub const CPU_TEXTURE_REFRESH: u32 = 1024;
+    /// `BAREMETAL_NATIVE_REFRESH_LAZY=1`: that rotation runs over the names sorted once per change
+    /// of the name set and checks each only when reached (`Title::refresh_named_lazily`): the same
+    /// textures in the same order.
+    pub const REFRESH_LAZY: u32 = 2048;
+    const NAMES: [(&str, u32); 12] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
@@ -79,6 +104,11 @@ pub(super) mod switch {
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
         ("BAREMETAL_TABLE_TEXTURE_INDICES", TABLE_TEXTURE_INDICES),
+        ("BAREMETAL_NATIVE_PROBE_CURSOR_KEEP", PROBE_CURSOR_KEEP),
+        ("BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD", TEXTURE_UNLOCK_UPLOAD),
+        ("BAREMETAL_NATIVE_TEXTURE_ALIAS", TEXTURE_ALIAS),
+        ("BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH", CPU_TEXTURE_REFRESH),
+        ("BAREMETAL_NATIVE_REFRESH_LAZY", REFRESH_LAZY),
     ];
 
     #[cfg(test)]
@@ -320,6 +350,35 @@ impl TextureInfo {
     }
 
     /// Top mip levels left off the host texture (0 or 1; see [`drop_top_mip`]).
+    /// `BAREMETAL_NATIVE_TEXTURE_ALIAS`: the row pitch in bytes at which the host texture `desc`
+    /// (made from this) shows this texture's memory as it is, or `None` when the bytes differ:
+    /// not a single-level, single-sample, linear 2D texture of whole elements the host format
+    /// reads as they are (B4G4R4A4 is converted on upload), or a target, depth or UAV.
+    pub(super) fn alias_pitch(&self, desc: &TextureDesc) -> Option<usize> {
+        let layout = &self.layout;
+        let mip = layout.mips.first()?;
+        if self.dimension != Dimension::Tex2d
+            || desc.dim != TexDim::D2
+            || desc.mips != 1
+            || desc.render_target
+            || desc.unordered_access
+            || desc.format.is_depth()
+            || self.render_target()
+            || self.flags & UNORDERED_ACCESS != 0
+            || self.format == 115
+            || layout.desc.swizzle != baremetal_formats::texture::Swizzle::LINEAR
+            || layout.desc.samples != 1
+            || layout.desc.block != 1
+            || desc.format.block() != (1, layout.desc.element_bytes as usize)
+            || layout.mips.len() != 1
+            || mip.offset != 0
+        {
+            return None;
+        }
+        let pitch = mip.pitch as usize * layout.desc.element_bytes as usize;
+        (pitch * desc.height <= self.size).then_some(pitch)
+    }
+
     pub fn dropped_levels(&self) -> usize {
         dropped_levels(
             drop_top_mip_levels(),
@@ -1745,6 +1804,31 @@ fn remove_from_round(keys: &mut Vec<usize>, cursor: &mut usize, removed: &[usize
     }
 }
 
+/// `BAREMETAL_NATIVE_PROBE_CURSOR_KEEP`: moves the keys whose probe result was rejected as stale
+/// (still in `keys`) to `cursor`, so the next round reads them first. The cursor still advanced
+/// past them, so a texture rejected round after round does not hold the others back.
+#[cfg(target_os = "macos")]
+fn retry_rejected_first(keys: &mut Vec<usize>, cursor: &mut usize, rejected: &[usize]) {
+    if rejected.is_empty() || keys.is_empty() {
+        return;
+    }
+    let mut at = (*cursor).min(keys.len());
+    let mut retry = Vec::with_capacity(rejected.len());
+    for key in rejected {
+        if retry.contains(key) {
+            continue;
+        }
+        let Some(i) = keys.iter().position(|k| k == key) else { continue };
+        keys.remove(i);
+        if i < at {
+            at -= 1;
+        }
+        retry.push(*key);
+    }
+    keys.splice(at..at, retry);
+    *cursor = at;
+}
+
 /// Probes `glyph_keys` whole round-robin from `glyph_cursor`, bounded by `MAX_GLYPH_PROBES` and
 /// `GLYPH_PROBE_BUDGET` (#229). Returns `(hot_elapsed, blank_elapsed, visited_keys)` so the locked
 /// reference path accounts for glyph-probe time without deducting it from `hot_keys` or
@@ -2128,7 +2212,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let pool_origin = info.pool_origin(&pools);
         let owned = switch::on(switch::BARRIER_OWNERSHIP) && self.barrier_owned.contains(&key);
+        let aliased = (!owned && dropped == 0 && switch::on(switch::TEXTURE_ALIAS))
+            .then(|| self.alias_sampled(key, &info, &desc))
+            .flatten();
+        let is_alias = aliased.is_some();
         if !owned
+            && !is_alias
             && let Some(owner) = self.identical_copy(&info, pool_origin)
         {
             let tex = self.textures[&owner].texture.clone();
@@ -2147,14 +2236,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return true;
         }
-        let tex = match self.host.texture(&desc) {
+        let tex = match aliased.map_or_else(|| self.host.texture(&desc), Ok) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, ?desc, "no host texture");
                 return false;
             }
         };
+        // Over title memory, an alias takes no host memory of its own (`budget`).
         let host_bytes = match self.host.backend.texture_bytes(&tex) {
+            _ if is_alias => 0,
             0 => host_texture_bytes(&desc),
             b => b,
         };
@@ -2177,7 +2268,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
         // so watching or uploading CPU memory cannot produce valid replaceRegion transfers.
-        if !desc.format.is_depth() && !owned {
+        if !desc.format.is_depth() && !owned && !is_alias {
             start_scanner();
             if info.render_target() {
                 // Render targets are not read at first submission (`unloaded`), so the scanner
@@ -2204,7 +2295,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.unloaded.insert(key);
             }
         }
-        let uploaded_mips = if info.render_target() || info.flags & UNORDERED_ACCESS != 0 {
+        let uploaded_mips = if is_alias || info.render_target() || info.flags & UNORDERED_ACCESS != 0 {
             u32::MAX
         } else {
             0
@@ -2246,6 +2337,120 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         true
     }
 
+    /// `BAREMETAL_NATIVE_TEXTURE_ALIAS`: a host texture over the pool pages placed texture `key`
+    /// lies in, made by remapping them ([`ResourceBackend::wrap_title_span`]: the mapping lives as
+    /// long as Metal uses it, past a release of the pool), or `None` where its bytes are not what
+    /// Metal reads ([`TextureInfo::alias_pitch`]), it is not one pool's contiguous pages, another
+    /// texture lies at its address, or it was ever viewed for unordered access. Its memory is then
+    /// never scanned, probed or uploaded: the GPU reads what the CPU wrote.
+    fn alias_sampled(&mut self, key: usize, info: &TextureInfo, desc: &TextureDesc) -> Option<Rc<B::Texture>> {
+        // Kernel pages on Apple Silicon (also for x86_64 under Rosetta).
+        const PAGE: usize = 0x4000;
+        let address = info.memory as u64;
+        // Only a placed view: no resource object a copy, draw or dispatch writes through.
+        let &(placed_key, placed_pool) = self.placed.get(&address)?;
+        if placed_key != key
+            || self.host.ever_unordered(key)
+            || self.at_memory.get(&(address as usize)).is_some_and(|keys| keys.iter().any(|&k| k != key))
+        {
+            return None;
+        }
+        let pitch = info.alias_pitch(desc)?;
+        let align = self.host.backend.linear_alignment(desc.format);
+        let bytes = pitch.checked_mul(desc.height)?;
+        let pools = self.host.memory();
+        let backend = &self.host.backend;
+        let (tex, backing) = pools.with_linear_mapping(address, info.size as u64, |pool, ptr, _| {
+            let ptr = ptr.addr();
+            let first = ptr - ptr % PAGE;
+            let len = (ptr - first).checked_add(bytes)?.checked_next_multiple_of(PAGE)?;
+            if pool.id != placed_pool
+                || align == 0
+                || !(ptr - first).is_multiple_of(align)
+                || !pitch.is_multiple_of(align)
+                || first < pool.base
+                || first + len > pool.base + pool.len
+            {
+                return None;
+            }
+            // The pool table holds the mapping still while it is remapped.
+            let (buffer, base) = backend.wrap_title_span(len, &[(0, first as *mut u8, len)]).ok()?;
+            // SAFETY: `base` maps `len` bytes; the texture starts inside them.
+            let at = unsafe { base.add(ptr - first) };
+            let tex = backend.create_texture_over_memory(&buffer, at, desc, pitch).ok()?;
+            Some((tex, (pool.id, ptr - pool.base)))
+        })??;
+        self.texture_paths.aliases.insert(key, backing);
+        Some(Rc::new(tex))
+    }
+
+    /// `BAREMETAL_NATIVE_TEXTURE_ALIAS`: an alias whose title range now maps other pages
+    /// (another pool, or another offset in its own) is replaced by a copy, filled at this sync as a
+    /// new texture is ([`Self::realize`]). Work already recorded keeps reading the old pages.
+    fn refresh_texture_aliases(&mut self) {
+        if self.texture_paths.aliases.is_empty() {
+            return;
+        }
+        let pools = self.host.memory();
+        let generation = pools.generation();
+        if generation == self.texture_paths.alias_generation {
+            return;
+        }
+        let since = std::mem::replace(&mut self.texture_paths.alias_generation, generation);
+        let changed = pools.changed_since(since);
+        let moved: Vec<(usize, Option<usize>)> = self
+            .texture_paths
+            .aliases
+            .iter()
+            .filter_map(|(&key, &backing)| {
+                let t = self.textures.get(&key)?;
+                let (a, b) = (t.info.memory as usize, (t.info.memory as usize).saturating_add(t.info.size));
+                if let Some(c) = &changed {
+                    let i = c.partition_point(|&(_, end)| end <= a);
+                    if !c.get(i).is_some_and(|&(start, _)| start < b) {
+                        return None;
+                    }
+                }
+                let now = pools.resolve(a as u64, t.info.size as u64).map(|(pool, ptr)| (pool.id, ptr.addr() - pool.base));
+                (now != Some(backing)).then_some((key, now.map(|(id, _)| id)))
+            })
+            .collect();
+        for (key, pool) in moved {
+            let Some(desc) = self.textures.get(&key).and_then(|t| t.info.host_desc_without(0)) else { continue };
+            let tex = match self.host.texture(&desc) {
+                Ok(tex) => tex,
+                Err(error) => {
+                    tracing::warn!(texture = key, %error, "no host texture to replace a remapped texture alias");
+                    // Asked again at the next pool change.
+                    self.texture_paths.alias_generation = since;
+                    continue;
+                }
+            };
+            self.texture_paths.aliases.remove(&key);
+            let host_bytes = match self.host.backend.texture_bytes(&tex) {
+                0 => host_texture_bytes(&desc),
+                b => b,
+            };
+            let t = self.textures.get_mut(&key).expect("an alias is realized");
+            t.texture = tex.clone();
+            t.host_bytes = host_bytes;
+            self.budget.live += host_bytes;
+            t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
+            let address = t.info.memory as u64;
+            if let Some(id) = pool
+                && let Some(placement) = self.placed.get_mut(&address)
+                && placement.0 == key
+            {
+                placement.1 = id;
+            }
+            start_scanner();
+            self.unloaded.insert(key);
+            self.host.register_texture(key, &tex);
+            self.host.remirror_shown(key);
+        }
+    }
+
     /// A live copy that title texture `info` would duplicate: one over the same memory with the
     /// same layout, dimensions and host format, filled from that memory the same way (B4G4R4A4 is
     /// converted on upload), not a render target or depth (the GPU's, not memory's) and not
@@ -2263,7 +2468,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 return false;
             };
             let o = &texture.info;
-            (!texture.gpu_written || switch::on(switch::SHARE))
+            !self.texture_paths.aliases.contains_key(k)
+                && (!texture.gpu_written || switch::on(switch::SHARE))
                 && !o.render_target()
                 && o.size == info.size
                 && o.layout == info.layout
@@ -2727,6 +2933,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
+        self.texture_paths.aliases.remove(&key);
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
@@ -3541,6 +3748,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     fn begin_sync(&mut self) -> std::collections::HashSet<usize> {
         self.sync_serial = self.sync_serial.wrapping_add(1);
         self.trace_unmapped_levels();
+        self.refresh_texture_aliases();
         self.refresh_pool_aliases();
         self.upgrade_trimmed_textures();
         self.release_placed();
@@ -3555,7 +3763,79 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
         self.stale_audit();
-        watch(|w| std::mem::take(&mut w.dirty))
+        let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
+        if switch::on(switch::CPU_TEXTURE_REFRESH) {
+            self.refresh_named(&mut dirty);
+        }
+        dirty
+    }
+
+    /// Whether the CPU refresh may read title texture `key` (an owner) whole now: a copy that
+    /// holds only title memory, not read at this sync already, uploaded once, not too large.
+    fn refresh_candidate(&self, key: usize, dirty: &HashSet<usize>) -> bool {
+        self.textures.get(&key).is_some_and(|t| {
+            self.holds_only_memory(key, t)
+                && !self.texture_paths.aliases.contains_key(&key)
+                && !dirty.contains(&key)
+                && !self.unloaded.contains(&key)
+                && t.info.size <= CPU_REFRESH_BYTES
+        })
+    }
+
+    /// `BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH`: marks for this sync, in rotation, up to
+    /// [`CPU_REFRESH_BYTES`] of the textures the submission's tables name ([`Self::keep_named`]).
+    /// Their whole reads find a CPU write the scanner has not reached yet; one with nothing new
+    /// is read and not uploaded.
+    fn refresh_named(&mut self, dirty: &mut HashSet<usize>) {
+        if self.budget.named.is_empty() {
+            return;
+        }
+        if switch::on(switch::REFRESH_LAZY) {
+            self.refresh_named_lazily(dirty);
+            return;
+        }
+        let mut keys: Vec<usize> = self
+            .budget
+            .named
+            .keys()
+            .map(|&key| self.owner_of(key))
+            .filter(|&key| self.refresh_candidate(key, dirty))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        self.refresh_rotation(&keys, dirty, false);
+    }
+
+    /// [`Self::refresh_named`] with `BAREMETAL_NATIVE_REFRESH_LAZY`: the owners of the names,
+    /// sorted once per change of the name set, each checked when the rotation reaches it.
+    fn refresh_named_lazily(&mut self, dirty: &mut HashSet<usize>) {
+        let set = names_fingerprint(self.budget.named.keys().copied());
+        if self.texture_paths.refresh_keys.as_ref().is_none_or(|(s, _)| *s != set) {
+            let mut keys: Vec<usize> = self.budget.named.keys().map(|&key| self.owner_of(key)).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            self.texture_paths.refresh_keys = Some((set, keys));
+        }
+        let Some((set, keys)) = self.texture_paths.refresh_keys.take() else { return };
+        self.refresh_rotation(&keys, dirty, true);
+        self.texture_paths.refresh_keys = Some((set, keys));
+    }
+
+    /// Marks `keys` (sorted) dirty from the one after the last marked, round, until the next does
+    /// not fit in [`CPU_REFRESH_BYTES`]; with `check`, passing over those not
+    /// [`Self::refresh_candidate`]s.
+    fn refresh_rotation(&mut self, keys: &[usize], dirty: &mut HashSet<usize>, check: bool) {
+        let start = keys.partition_point(|&key| key <= self.texture_paths.refresh_after);
+        let mut bytes = CPU_REFRESH_BYTES;
+        for &key in keys[start..].iter().chain(&keys[..start]) {
+            if check && !self.refresh_candidate(key, dirty) {
+                continue;
+            }
+            let Some(left) = bytes.checked_sub(self.textures[&key].info.size) else { break };
+            bytes = left;
+            self.texture_paths.refresh_after = key;
+            dirty.insert(key);
+        }
     }
 
     /// What a submission syncs without probing (`BAREMETAL_PROBES_ASYNC` while the probe worker
@@ -3678,9 +3958,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             remove_from_round(&mut self.blank_keys, &mut self.blank_cursor, &blank_written);
         }
+        let keep = switch::on(switch::PROBE_CURSOR_KEEP);
         for (round, entries) in results.rounds.into_iter().enumerate() {
             let mut last = None;
             let mut remove = std::collections::HashSet::new();
+            let mut rejected = Vec::new();
             let (mut whole, mut spare) = (0, 0);
             for (visited, (job, sample)) in entries.into_iter().enumerate() {
                 if visited >= MIN_SYNC_HOT && whole >= WHOLE_BUDGET { break; }
@@ -3688,6 +3970,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 let Some(t) = self.textures.get_mut(&job.key).filter(|t| job.current(t)) else {
                     #[cfg(target_os = "macos")]
                     baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::ProbeStale, 1);
+                    if keep && self.textures.contains_key(&job.key) {
+                        rejected.push(job.key);
+                    }
                     continue;
                 };
                 if apply_probe(t, job.key, (round == 0).then_some(results.serial), sample, &mut dirty, &mut whole, &mut spare) {
@@ -3704,6 +3989,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             keys.retain(|k| !remove.contains(k));
             if keys.is_empty() { *cursor = 0; } else { *cursor %= keys.len(); }
+            retry_rejected_first(keys, cursor, &rejected);
         }
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
             SyncCost { probe_offlock: results.elapsed, hot: self.hot_keys.len() as u64, ..Default::default() }
@@ -3716,8 +4002,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let pools = self.host.memory();
         let job = |key| {
             let t = self.textures.get(&key)?;
-            // Depth-stencil memory is not laid out as the host's texels are (`realize`).
-            if t.info.desc().is_some_and(|d| d.format.is_depth()) || t.kept_from_memory() {
+            // Depth-stencil memory is not laid out as the host's texels are (`realize`). An alias
+            // shows title memory itself.
+            if t.info.desc().is_some_and(|d| d.format.is_depth())
+                || t.kept_from_memory()
+                || self.texture_paths.aliases.contains_key(&key)
+            {
                 return None;
             }
             Some(Job {
@@ -3750,6 +4040,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
+        self.sync_apply_with(prepared, |backend, tex, levels| upload_levels(backend, tex, &levels));
+    }
+
+    /// [`Self::sync_apply`], each texture's detiled levels handed to `upload`.
+    fn sync_apply_with(&mut self, prepared: Prepared, mut upload: impl FnMut(&B, &B::Texture, Vec<Level>)) {
         let Title {
             host,
             textures,
@@ -3840,7 +4135,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 record_watch_upload(key, &t.info, t.uploads, r.blank, reason);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
+            upload(&host.backend, &t.texture, levels);
             barrier_mapped.remove(&key);
             t.last = Some(r.hash);
             match detiled {
@@ -3892,6 +4187,71 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cost.log(self.shared.len());
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+impl Title<baremetal_metal::metal::Metal> {
+    /// `BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD`: [`Self::sync_apply`] with the texels kept for
+    /// [`TextureUploads::run`] instead of uploaded. While any are staged, held queue work does not
+    /// run ([`Title::pump`]): it would be encoded before textures it may sample are filled, which
+    /// under the lock could not happen. The caller lets it run again when the uploads are done.
+    pub(super) fn stage_texture_uploads(&mut self, prepared: Prepared) -> Option<TextureUploads> {
+        let mut uploads = Vec::new();
+        self.sync_apply_with(prepared, |_, tex, levels| {
+            if !levels.is_empty() {
+                uploads.push((tex.upload_target(), levels));
+            }
+        });
+        self.texture_paths.uploading = !uploads.is_empty();
+        self.texture_paths.uploading.then_some(TextureUploads(uploads))
+    }
+}
+
+/// Texture uploads staged under `TITLE` ([`Title::stage_texture_uploads`]), run without it.
+#[cfg(target_os = "macos")]
+pub(super) struct TextureUploads(Vec<(baremetal_metal::gfx::UploadTarget, Vec<Level>)>);
+
+#[cfg(target_os = "macos")]
+impl TextureUploads {
+    pub(super) fn run(self) {
+        for (tex, levels) in self.0 {
+            for l in levels {
+                tex.upload(l.mip, l.slice, &l.texels, l.row, l.slice_pitch);
+            }
+        }
+    }
+}
+
+/// State of the texture paths that `switch` turns on, kept on the title.
+#[derive(Default)]
+pub(crate) struct TexturePaths {
+    /// Staged uploads run outside `TITLE`: held queue work waits ([`Title::pump`]).
+    pub(super) uploading: bool,
+    /// Textures over title memory (`BAREMETAL_NATIVE_TEXTURE_ALIAS`), by key: the pool and the
+    /// offset in it their pages had when the alias was made.
+    pub(super) aliases: HashMap<usize, (usize, usize)>,
+    /// [`PoolTable::generation`] last checked for remapped aliases.
+    pub(super) alias_generation: u64,
+    /// The last texture the CPU refresh marked (`BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH`): the
+    /// rotation goes on after it.
+    pub(super) refresh_after: usize,
+    /// `BAREMETAL_NATIVE_REFRESH_LAZY`: the named owners sorted, and the fingerprint of the name
+    /// set they were taken from ([`names_fingerprint`]).
+    pub(super) refresh_keys: Option<(u64, Vec<usize>)>,
+}
+
+/// `BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH`: bytes of named textures read whole at a submission.
+/// The scanner still reads every watched texture in its own time.
+const CPU_REFRESH_BYTES: usize = 16 << 20;
+
+/// An order-free fingerprint of a set of keys: whether the names changed since the refresh last
+/// sorted them. A collision only keeps an older order a while; every key is checked when reached.
+fn names_fingerprint(keys: impl Iterator<Item = usize>) -> u64 {
+    let (n, sum, xor) = keys.fold((0u64, 0u64, 0u64), |(n, sum, xor), key| {
+        let m = (key as u64 ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31);
+        (n + 1, sum.wrapping_add(m), xor ^ m)
+    });
+    n.wrapping_mul(0x94d0_49bb_1331_11eb) ^ sum ^ xor.rotate_left(17)
 }
 
 // Bound the hot/blank working set copied under TITLE, preserving round-robin coverage and
@@ -4416,6 +4776,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// references are all there are: `Title::textures` and the host's resources).
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
         self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
+            && !self.texture_paths.aliases.contains_key(&key)
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
@@ -4558,7 +4919,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn memory_under_copies(&self) -> (u64, u64) {
         let pools = self.host.memory();
         let (mut ranges, mut outside) = (Vec::new(), 0);
-        for t in self.textures.values() {
+        for (key, t) in &self.textures {
+            if self.texture_paths.aliases.contains_key(key) {
+                continue;
+            }
             match pools.resolve(t.info.memory as u64, 1) {
                 Some((_, at)) => ranges.push((at as usize, t.info.size)),
                 None => {
@@ -4589,6 +4953,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             && self.budget.serial.saturating_add(1) >= self.budget.next_check;
         over || self.host.any_evicted() || self.budget.trace_due()
             || (self.covered_clear && self.covered_needs_names())
+            || switch::on(switch::CPU_TEXTURE_REFRESH)
     }
 
     /// Whether a covered copy might be given up this sync, so the lists' names must be known
@@ -4933,6 +5298,252 @@ pub type Textures<B> = HashMap<usize, Tracked<B>>;
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    /// A 48x16 RGBA8 linear single-level 2D texture at `memory`.
+    fn linear_sampled_info(memory: *const u8) -> TextureInfo {
+        let layout = Layout::new(&baremetal_formats::texture::Desc {
+            dimension: Dimension::Tex2d,
+            width: 48,
+            height: 16,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: baremetal_formats::texture::Swizzle::LINEAR,
+        })
+        .unwrap();
+        TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 48,
+            height: 16,
+            depth_or_layers: 1,
+            flags: 0,
+            size: layout.size as usize,
+            layout,
+            memory,
+        }
+    }
+
+    /// `BAREMETAL_NATIVE_TEXTURE_ALIAS` takes only textures whose bytes are what Metal reads.
+    #[test]
+    fn sampled_alias_requires_a_byte_compatible_linear_layout() {
+        let mut info = linear_sampled_info(std::ptr::null());
+        let pitch = |info: &TextureInfo| info.host_desc_without(0).and_then(|d| info.alias_pitch(&d));
+        assert_eq!(pitch(&info), Some(256));
+        info.size -= 1;
+        assert_eq!(pitch(&info), None);
+        info.size += 1;
+        info.flags = UNORDERED_ACCESS;
+        assert_eq!(pitch(&info), None);
+        info.flags = RENDER_TARGET;
+        assert_eq!(pitch(&info), None);
+        info.flags = 0;
+        info.depth_or_layers = 2;
+        assert_eq!(pitch(&info), None);
+        info.depth_or_layers = 1;
+        info.layout.mips.push(info.layout.mips[0]);
+        assert_eq!(pitch(&info), None);
+        info.layout.mips.pop();
+        info.layout.desc.swizzle = baremetal_formats::texture::Swizzle::SW_64KB_D;
+        assert_eq!(pitch(&info), None);
+        info.layout.desc.swizzle = baremetal_formats::texture::Swizzle::LINEAR;
+        info.format = 115;
+        assert_eq!(pitch(&info), None);
+    }
+
+    /// `BAREMETAL_NATIVE_TEXTURE_ALIAS`: a placed linear texture shows what is written into its
+    /// pool pages without an upload, and a remap of its range gives it a copy filled from the new
+    /// pages.
+    #[test]
+    fn a_placed_alias_shows_pool_writes_and_is_copied_after_a_remap() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use baremetal_platform::mem::{PagePool, Protect, unmap};
+        const PAGE: usize = 0x4000;
+        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let _on = switch::force(switch::TEXTURE_ALIAS);
+        let mut title = Title::new(metal, Default::default());
+        let pool = PagePool::new(PAGE * 2).unwrap();
+        let primary = pool.base().unwrap();
+        // SAFETY: a mapping of the pool's first page anywhere: the title's address of it.
+        let address = unsafe { pool.map(0, PAGE, None, Protect::READ_WRITE) }.unwrap();
+        let pool_info = PoolInfo { id: 1, base: primary.addr(), len: pool.len(), memory_entry: Some(pool.memory_entry()) };
+        let pools = title.host.memory();
+        pools.pool_created(&pool_info);
+        pools.mapped(address.addr(), PAGE, &pool_info, 0);
+        let info = linear_sampled_info(address);
+        let key = placed_key(address as u64, &[0; 14]);
+        title.texture_placed(address as u64, key, pool_info.id, info.size);
+        title.texture_created(key, info.clone());
+        assert!(title.realize(key));
+        assert!(title.texture_paths.aliases.contains_key(&key));
+        assert_eq!(title.budget.live, 0);
+        assert!(title.sync_jobs().is_empty(), "an alias is never read or uploaded");
+
+        let read = |title: &mut Title<baremetal_metal::metal::Metal>, want: u8| {
+            let texture = title.texture_of(key).unwrap();
+            let row = 48 * 4;
+            let mut out = vec![0u8; row * 16];
+            title.host.backend.read_texture(&texture, 0, 0, &mut out, row, row * 16);
+            assert!(out.iter().all(|&b| b == want), "texels {:#x}, want {want:#x}", out[0]);
+        };
+        // SAFETY: the title's mapping; nothing on the GPU uses it.
+        unsafe { address.write_bytes(0x36, info.size) };
+        read(&mut title, 0x36);
+        // A write through the pool's own mapping (another view of the same pages).
+        // SAFETY: as above.
+        unsafe { primary.write_bytes(0x67, info.size) };
+        read(&mut title, 0x67);
+        assert_eq!(title.uploads_of(key), 0);
+
+        // SAFETY: the test owns `address`; the pool's second page goes there.
+        unsafe {
+            pool.map(PAGE, PAGE, Some(address.addr()), Protect::READ_WRITE).unwrap();
+            address.write_bytes(0x98, info.size);
+        }
+        pools.mapped(address.addr(), PAGE, &pool_info, PAGE);
+        let jobs = title.sync_jobs();
+        assert_eq!(jobs.len(), 1, "the replacing copy is filled from the new pages");
+        assert!(!title.texture_paths.aliases.contains_key(&key));
+        assert!(title.budget.live > 0);
+        title.sync_apply(prepare(&jobs));
+        read(&mut title, 0x98);
+        title.texture_released(key);
+        pools.unmapped(address.addr(), PAGE);
+        pools.pool_released(&pool_info);
+        // SAFETY: the test's own mapping.
+        unsafe { unmap(address, PAGE).unwrap() };
+    }
+
+    /// An R8 linear `side` x `side` texture at `bytes`, made and uploaded once, with no scanner
+    /// entry (so only a refresh or probe can find a write to it).
+    fn refreshable(title: &mut Title<baremetal_metal::metal::Metal>, bytes: &[u8], side: u32) -> usize {
+        let layout = Layout::new(&baremetal_formats::texture::Desc {
+            dimension: Dimension::Tex2d, width: side, height: side, depth: 1, mips: 1,
+            element_bytes: 1, block: 1, samples: 1, swizzle: baremetal_formats::texture::Swizzle::LINEAR,
+        })
+        .unwrap();
+        assert!(bytes.len() >= layout.size as usize);
+        let key = placed_key(bytes.as_ptr() as u64, &[0; 14]);
+        title.texture_created(key, TextureInfo {
+            dimension: Dimension::Tex2d, format: 61, width: side, height: side, depth_or_layers: 1,
+            flags: 0, size: layout.size as usize, layout, memory: bytes.as_ptr(),
+        });
+        assert!(title.realize(key));
+        key
+    }
+
+    /// `BAREMETAL_NATIVE_CPU_TEXTURE_REFRESH`: a CPU write to a texture the submission names is
+    /// read and uploaded at its sync though no scanner or probe saw it; without the switch it is not.
+    #[test]
+    fn the_cpu_refresh_uploads_a_named_texture_the_scanner_did_not_reach() {
+        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let mut title = Title::new(metal, Default::default());
+        let side = 256u32;
+        let mut bytes = vec![0x20u8; 256 * 256];
+        let key = refreshable(&mut title, &bytes, side);
+        title.sync_dirty();
+        assert_eq!(title.uploads_of(key), 1);
+        watch(|w| w.released(key));
+        title.hot_keys.clear();
+        title.blank_keys.clear();
+        title.budget.named.insert(key, 1);
+        bytes[100 * 256 + 7] = 0x71;
+        std::hint::black_box(&bytes);
+        assert!(!title.sync_jobs().iter().any(|j| j.key == key), "off: nothing reads it");
+        for lazy in [false, true] {
+            let _on = switch::force(switch::CPU_TEXTURE_REFRESH);
+            let _lazy = lazy.then(|| switch::force(switch::REFRESH_LAZY));
+            assert!(title.names_wanted());
+            // `sync_apply` gave it back to the scanner: taken away again.
+            watch(|w| w.released(key));
+            let value = if lazy { 0xa4 } else { 0x71 };
+            bytes[100 * 256 + 7] = value;
+            std::hint::black_box(&bytes);
+            let jobs = title.sync_jobs();
+            assert!(jobs.iter().any(|j| j.key == key), "lazy {lazy}");
+            title.sync(jobs);
+            let tex = title.texture_of(key).unwrap();
+            let mut out = vec![0u8; 256 * 256];
+            title.host.backend.read_texture(&tex, 0, 0, &mut out, 256, 0);
+            assert_eq!(out[100 * 256 + 7], value, "lazy {lazy}");
+        }
+        title.texture_released(key);
+    }
+
+    /// `BAREMETAL_NATIVE_REFRESH_LAZY` marks the same textures in the same order as the eager
+    /// rotation, and the rotation moves on within the byte budget.
+    #[test]
+    fn the_lazy_cpu_refresh_reads_the_same_named_textures_in_the_same_order() {
+        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let mut title = Title::new(metal, Default::default());
+        // 40 named textures of 1 MiB: the 16 MiB budget reads 16 a submission, in rotation.
+        let memory: Vec<Vec<u8>> = (0..40).map(|_| vec![0x11; 1 << 20]).collect();
+        let keys: Vec<usize> = memory.iter().map(|bytes| refreshable(&mut title, bytes, 1024)).collect();
+        title.sync_dirty();
+        for &key in &keys {
+            watch(|w| w.released(key));
+            title.budget.named.insert(key, 1);
+        }
+        let start = title.texture_paths.refresh_after;
+        let mut rounds = [Vec::new(), Vec::new()];
+        for (lazy, picks) in rounds.iter_mut().enumerate() {
+            title.texture_paths.refresh_after = start;
+            let _lazy = (lazy == 1).then(|| switch::force(switch::REFRESH_LAZY));
+            for _ in 0..6 {
+                let mut dirty = HashSet::new();
+                title.refresh_named(&mut dirty);
+                let mut picked: Vec<usize> = dirty.into_iter().collect();
+                picked.sort_unstable();
+                picks.push(picked);
+            }
+        }
+        assert_eq!(rounds[1], rounds[0]);
+        assert!(rounds[0].iter().all(|p| p.len() == 16));
+        assert_ne!(rounds[0][0], rounds[0][1], "the rotation moves on");
+        for key in keys {
+            title.texture_released(key);
+        }
+        drop(memory);
+    }
+
+    /// `BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD`: staged texels reach the texture when they are run,
+    /// and held queue work waits for them.
+    #[test]
+    fn staged_uploads_fill_the_texture_and_hold_queue_work_meanwhile() {
+        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let mut title = Title::new(metal, Default::default());
+        let size = linear_sampled_info(std::ptr::null()).size;
+        let bytes = vec![0x45u8; size];
+        let info = linear_sampled_info(bytes.as_ptr());
+        let key = placed_key(bytes.as_ptr() as u64, &[0; 14]);
+        title.texture_created(key, info.clone());
+        assert!(title.realize(key));
+        let jobs = title.sync_jobs();
+        assert_eq!(jobs.len(), 1);
+        let uploads = title.stage_texture_uploads(prepare(&jobs)).expect("staged texels");
+        assert!(title.texture_paths.uploading);
+        assert_eq!(title.uploads_of(key), 1, "the metadata is updated under the lock");
+
+        title.ensure_queue(1).unwrap();
+        title.signal_queue(1, 2, 0, 1);
+        title.pump();
+        assert!(title.held.holds_work(1), "held work is not encoded while uploads are staged");
+        uploads.run();
+        title.texture_paths.uploading = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !title.try_wait(2, 0, 1) {
+            assert!(std::time::Instant::now() < deadline, "held work did not resume");
+            std::thread::yield_now();
+        }
+        let texture = title.texture_of(key).unwrap();
+        let row = 48 * 4;
+        let mut readback = vec![0u8; row * 16];
+        title.host.backend.read_texture(&texture, 0, 0, &mut readback, row, row * 16);
+        assert!(readback.iter().all(|&b| b == 0x45));
+        title.texture_released(key);
+    }
 
 
     #[test]
@@ -6094,6 +6705,35 @@ mod offlock_probe_tests {
             if seen.len() == PROBE_JOBS + 7 { break; }
         }
         assert_eq!(seen.len(), PROBE_JOBS + 7);
+    }
+
+    /// `BAREMETAL_NATIVE_PROBE_CURSOR_KEEP`: a probe result rejected as stale is read again first
+    /// next round; with the switch off the cursor passes over it as before.
+    #[test]
+    fn a_rejected_probe_is_retried_first_with_cursor_keep() {
+        let memory = [0x42; 256];
+        for keep in [false, true] {
+            let _on = keep.then(|| switch::force(switch::PROBE_CURSOR_KEEP));
+            let mut t = fixture(&memory, 4);
+            let (_, jobs) = t.probe_jobs();
+            let results = read_probes(jobs);
+            assert_eq!(results.rounds[0].len(), 4);
+            t.textures.get_mut(&1).unwrap().uploads += 1;
+            t.apply_probes(results);
+            let (_, jobs) = t.probe_jobs();
+            let first = jobs.rounds[0].first().map(|j| j.key);
+            if keep {
+                assert_eq!(first, Some(1), "the rejected texture is probed first");
+                assert_eq!(jobs.rounds[0].len(), 4, "every hot texture is still in the round");
+            } else {
+                assert_eq!(first, Some(0), "dev: the cursor passed over the rejected texture");
+            }
+        }
+        let mut keys = vec![10, 11, 12, 13, 14];
+        let mut cursor = 4;
+        retry_rejected_first(&mut keys, &mut cursor, &[11, 99, 11, 13]);
+        assert_eq!(keys, vec![10, 12, 11, 13, 14]);
+        assert_eq!(cursor, 2);
     }
 
     #[test]

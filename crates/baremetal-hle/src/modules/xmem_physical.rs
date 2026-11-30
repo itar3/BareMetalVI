@@ -772,6 +772,9 @@ pub(super) fn unbacked_ranges(base: usize, end: usize) -> Vec<(usize, usize)> {
 /// is unknown, and `BAREMETAL_TRACE_OWNERS` names such a decommit.
 #[cfg(target_os = "macos")]
 pub(crate) fn decommit(base: usize, len: usize) -> bool {
+    // BAREMETAL_NATIVE_UNMAP_DRAIN: a buffer over the title's own range keeps the pages it was
+    // made over; GPU work committed before may still write them.
+    baremetal_gpu::native::drain::leaving("decommit", base, len);
     let decommit = |at: usize, len| {
         // SAFETY: the title decommits inside its own reservation.
         len == 0 || unsafe { mem::decommit(at as *mut u8, len) }.is_ok()

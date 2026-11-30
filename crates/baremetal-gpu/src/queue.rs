@@ -847,6 +847,10 @@ extern "system" fn copy_page_mappings(
     pool_pages: u32,
     _flags: u32,
 ) -> HRESULT {
+    // Pages are remapped now, on the CPU: submissions still waiting on the native host thread
+    // run first (`BAREMETAL_NATIVE_HOST_THREAD`).
+    #[cfg(target_os = "macos")]
+    crate::native::glue::drain_host();
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };

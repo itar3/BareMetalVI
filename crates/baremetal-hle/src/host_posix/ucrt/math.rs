@@ -39,14 +39,120 @@ mod libm {
     }
 }
 
+/// The `errno` the CRT sets for a result `r` of arguments `args`, if any.
+#[inline(always)]
+fn errno_for(args: &[f64], r: f64) -> Option<i32> {
+    if r.is_nan() && !args.iter().any(|a| a.is_nan()) {
+        Some(EDOM)
+    } else if r.is_infinite() && args.iter().all(|a| a.is_finite()) {
+        Some(ERANGE)
+    } else {
+        None
+    }
+}
+
 /// Sets `errno` the way the CRT does for a result `r` of arguments `args`.
 fn check(args: &[f64], r: f64) -> f64 {
-    if r.is_nan() && !args.iter().any(|a| a.is_nan()) {
-        set_errno(EDOM);
-    } else if r.is_infinite() && args.iter().all(|a| a.is_finite()) {
-        set_errno(ERANGE);
+    if let Some(e) = errno_for(args, r) {
+        set_errno(e);
     }
     r
+}
+
+/// `BAREMETAL_NATIVE_DIRECT_MATH=1`: the pure float functions the title calls in hot loops, bound
+/// with no bridge stub, so GS stays the TEB and no GS-base switch is made (the bridge makes two
+/// per call, each a machdep call that Rosetta emulates). They touch no host thread state, except
+/// `errno` on a NaN or infinity from finite numbers, which is set with GS switched to the host's
+/// for that call alone ([`with_host_gs`](crate::title::with_host_gs)). Results and `errno` are
+/// those of the bridged functions.
+#[cfg(target_arch = "x86_64")]
+pub(super) mod direct {
+    use super::{errno_for, libm, set_errno};
+
+    #[cold]
+    #[inline(never)]
+    fn title_errno(e: i32) {
+        // SAFETY: these functions are bound to the title alone (GS = its TEB) or called by host
+        // code (GS = the host's), the two cases `with_host_gs` handles.
+        unsafe { crate::title::with_host_gs(|| set_errno(e)) }
+    }
+
+    macro_rules! unary {
+        ($($d:ident, $f:ident => $e:expr;)*) => {$(
+            pub extern "efiapi" fn $d(x: f64) -> f64 {
+                let g: fn(f64) -> f64 = $e;
+                let r = g(x);
+                if let Some(e) = errno_for(&[x], r) { title_errno(e) }
+                r
+            }
+            pub extern "efiapi" fn $f(x: f32) -> f32 {
+                let g: fn(f64) -> f64 = $e;
+                // Checked as the float it returns, as the bridged twin does.
+                let r = g(f64::from(x)) as f32;
+                if let Some(e) = errno_for(&[f64::from(x)], f64::from(r)) { title_errno(e) }
+                r
+            }
+        )*};
+    }
+
+    macro_rules! binary {
+        ($($d:ident, $f:ident => $e:expr;)*) => {$(
+            pub extern "efiapi" fn $d(x: f64, y: f64) -> f64 {
+                let g: fn(f64, f64) -> f64 = $e;
+                let r = g(x, y);
+                if let Some(e) = errno_for(&[x, y], r) { title_errno(e) }
+                r
+            }
+            pub extern "efiapi" fn $f(x: f32, y: f32) -> f32 {
+                let g: fn(f64, f64) -> f64 = $e;
+                let r = g(f64::from(x), f64::from(y)) as f32;
+                if let Some(e) = errno_for(&[f64::from(x), f64::from(y)], f64::from(r)) {
+                    title_errno(e)
+                }
+                r
+            }
+        )*};
+    }
+
+    unary! {
+        sin, sinf => f64::sin;
+        cos, cosf => f64::cos;
+        tan, tanf => f64::tan;
+        asin, asinf => f64::asin;
+        acos, acosf => f64::acos;
+        atan, atanf => f64::atan;
+        exp, expf => f64::exp;
+        exp2, exp2f => f64::exp2;
+        log, logf => f64::ln;
+        log2, log2f => f64::log2;
+        log10, log10f => f64::log10;
+        sqrt, sqrtf => f64::sqrt;
+    }
+
+    binary! {
+        pow, powf => f64::powf;
+        atan2, atan2f => f64::atan2;
+        fmod, fmodf => libm::fmod;
+    }
+
+    /// The direct twin of an export, declared to the bridge as needing no stub.
+    pub fn lookup(name: &str) -> Option<usize> {
+        let address = match name {
+            "sin" => sin as usize, "sinf" => sinf as usize, "cos" => cos as usize,
+            "cosf" => cosf as usize, "tan" => tan as usize, "tanf" => tanf as usize,
+            "asin" => asin as usize, "asinf" => asinf as usize, "acos" => acos as usize,
+            "acosf" => acosf as usize, "atan" => atan as usize, "atanf" => atanf as usize,
+            "exp" => exp as usize, "expf" => expf as usize, "exp2" => exp2 as usize,
+            "exp2f" => exp2f as usize, "log" => log as usize, "logf" => logf as usize,
+            "log2" => log2 as usize, "log2f" => log2f as usize, "log10" => log10 as usize,
+            "log10f" => log10f as usize, "sqrt" => sqrt as usize, "sqrtf" => sqrtf as usize,
+            "pow" => pow as usize, "powf" => powf as usize, "atan2" => atan2 as usize,
+            "atan2f" => atan2f as usize, "fmod" => fmod as usize, "fmodf" => fmodf as usize,
+            _ => return None,
+        };
+        crate::title::declare_direct(address);
+        Some(address)
+    }
 }
 
 macro_rules! unary {
@@ -635,12 +741,65 @@ super::exports!(fn lookup_int;
     "_abs64" => llabs, "_lrotl" => _rotl, "_lrotr" => _rotr);
 
 pub(super) fn lookup(name: &str) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if baremetal_core::env_on!("BAREMETAL_NATIVE_DIRECT_MATH")
+        && let Some(address) = direct::lookup(name)
+    {
+        return Some(address);
+    }
     lookup_float(name).or_else(|| lookup_int(name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn direct_twins_give_the_bridged_results_and_errno() {
+        type F = extern "efiapi" fn(f32) -> f32;
+        for x in [0.0f32, 0.5, -1.25, 3.0, 17.5, 100.0, -0.0, f32::INFINITY, f32::NAN] {
+            for (d, b) in [
+                (direct::expf as F, expf as F),
+                (direct::exp2f, exp2f),
+                (direct::sinf, sinf),
+                (direct::cosf, cosf),
+                (direct::sqrtf, sqrtf),
+                (direct::logf, logf),
+            ] {
+                assert_eq!(d(x).to_bits(), b(x).to_bits(), "at {x}");
+            }
+            for y in [0.75f32, 2.0, -3.5, 0.0] {
+                assert_eq!(direct::fmodf(x, y).to_bits(), fmodf(x, y).to_bits());
+                assert_eq!(direct::powf(x, y).to_bits(), powf(x, y).to_bits());
+                assert_eq!(direct::atan2f(x, y).to_bits(), atan2f(x, y).to_bits());
+            }
+            assert_eq!(direct::exp(f64::from(x)).to_bits(), exp(f64::from(x)).to_bits());
+            assert_eq!(direct::fmod(f64::from(x), 0.75).to_bits(), fmod(f64::from(x), 0.75).to_bits());
+        }
+        // errno from a host caller: as the bridged functions set it.
+        set_errno(0);
+        assert!(direct::sqrt(-1.0).is_nan());
+        assert_eq!(errno(), EDOM);
+        set_errno(0);
+        assert!(direct::expf(1000.0).is_infinite());
+        assert_eq!(errno(), ERANGE);
+        set_errno(0);
+        assert_eq!(direct::fmodf(7.5, 2.0), 1.5);
+        assert_eq!(errno(), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn direct_math_imports_bind_with_no_stub() {
+        // A direct twin is its own IAT entry; a bridged export gets a stub.
+        let direct = direct::lookup("fmodf").unwrap();
+        assert_eq!(direct, direct::fmodf as usize);
+        assert_eq!(crate::title::stub_for(direct), Some(direct));
+        let bridged = lookup_float("fmodf").unwrap();
+        assert_ne!(crate::title::stub_for(bridged), Some(bridged));
+        assert!(direct::lookup("hypotf").is_none());
+    }
 
     #[test]
     fn long_double_sign_is_the_double_one() {
