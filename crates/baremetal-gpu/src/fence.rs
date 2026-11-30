@@ -179,6 +179,8 @@ fn set_if(this: This, wanted: impl Fn(u64) -> bool, value: u64) -> HRESULT {
             set_event(event);
             WAITED.0.fetch_add(1, Ordering::Relaxed);
             WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::waited(baremetal_metal::frame_time::Wait::Event, since.elapsed());
         }
         !reached
     });

@@ -2852,7 +2852,7 @@ impl GraphicsBackend for Metal {
         // The handler is installed before commit, but latency must start at commit, not before
         // allocating/copying the block. This shared timestamp exists only with tracing enabled.
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<(std::time::Instant, f64)>::new())
         });
         let completed_commit = committed.clone();
         let timed = self
@@ -2863,9 +2863,10 @@ impl GraphicsBackend for Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some((started, commit)) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     started.elapsed(),
+                    *commit,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -2927,7 +2928,7 @@ impl GraphicsBackend for Metal {
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+            let _ = stamp.set((started, frame_time::commit_host_time()));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
@@ -3149,7 +3150,7 @@ impl Metal {
             d
         });
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<(std::time::Instant, f64)>::new())
         });
         let completed_commit = committed.clone();
         let failed = {
@@ -3158,9 +3159,10 @@ impl Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some((started, commit)) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     started.elapsed(),
+                    *commit,
                     done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
@@ -3211,7 +3213,7 @@ impl Metal {
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
-            let _ = stamp.set(started);
+            let _ = stamp.set((started, frame_time::commit_host_time()));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);

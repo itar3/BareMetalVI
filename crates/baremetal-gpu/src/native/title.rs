@@ -1095,6 +1095,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             signal: &mut signal,
         });
         stats.waited += done.waited.len() as u64;
+        #[cfg(target_os = "macos")]
+        for (_, kind, held_for) in &done.released {
+            use baremetal_metal::frame_time::{Wait, waited};
+            let kind = match kind {
+                HoldKind::Value(_) => Wait::HeldValue,
+                HoldKind::Fence { .. } => Wait::HeldFence,
+                HoldKind::Action { .. } => Wait::HeldAction,
+            };
+            waited(kind, *held_for);
+        }
         if env_set!("BAREMETAL_TRACE_HOLD") {
             // Value and fence waits each time; a signal or present only once it has been held a
             // second: a present waits for a drawable most frames, and those lines would bury the
