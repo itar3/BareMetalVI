@@ -381,6 +381,9 @@ fn pass_access(pass: &Pass<'_, Metal>) -> Accesses {
         // GPU address walks can reach memory outside a pass's explicit bindings and descriptor
         // table ranges. Ordering these passes against everything also covers aliased UAVs.
         Pass::Compute(dispatches) => access.opaque = !dispatches.is_empty(),
+        // Merge of the speed stack (#414) with main's ambient passes (added after the stack): the
+        // stand-in lighting reads and writes the title's targets, so it is ordered against everything.
+        Pass::Ambient(_) => access.opaque = true,
         Pass::Render(render) if !render.draws.is_empty() => access.opaque = true,
         Pass::Render(render) => {
             for color in &render.color {
@@ -3297,7 +3300,8 @@ impl Metal {
                         cold |= ran.insert(Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
                     }
                 }
-                Pass::Blit(_) | Pass::ClearColorRects { .. } => {}
+                // The ambient passes run the host's own pipelines, made before any submission.
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => {}
             }
         }
         if cold && passes.len() > self.cold_split {
