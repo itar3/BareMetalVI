@@ -656,12 +656,67 @@ type Job = Box<dyn FnOnce() + Send>;
 /// the one a frame may be waiting for, behind those earlier frames put off.
 static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
-/// Runs `job` on one of the `pipeline-compile` threads (as many as cores, started at the first).
+/// How many `pipeline-compile` threads to start (#605): `BAREMETAL_PIPELINE_COMPILE_THREADS`, else
+/// half the performance cores (`hw.perflevel0.physicalcpu`), at least 2 and at most every core; a
+/// quarter of all cores where that count is missing. One thread per core took every core from the
+/// title when the world came into view and hundreds of cold pipelines were asked for at once.
+fn compile_threads() -> usize {
+    let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+    if let Some(n) = baremetal_core::switches::PIPELINE_COMPILE_THREADS
+        .var()
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n.min(all);
+    }
+    let mut perf: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    // SAFETY: a NUL-terminated name and an out value of the size given.
+    let found = unsafe {
+        libc::sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&raw mut perf).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0;
+    if found && perf > 0 {
+        (perf as usize / 2).clamp(2, all)
+    } else {
+        (all / 4).clamp(2, all.max(2))
+    }
+}
+
+/// Puts the calling `pipeline-compile` thread in the utility QoS class (#605), unless
+/// `BAREMETAL_PIPELINE_COMPILE_QOS=default`. Metal's compiler service runs a request at the QoS of
+/// the thread that sends it, so this keeps cold compiles behind the title's and the host's threads.
+fn lower_compile_qos() {
+    if baremetal_core::switches::PIPELINE_COMPILE_QOS
+        .var()
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("default"))
+    {
+        return;
+    }
+    // `QOS_CLASS_UTILITY` in <sys/qos.h>.
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: changes only the calling thread's scheduling class.
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+}
+
+/// Runs `job` on one of the `pipeline-compile` threads ([`compile_threads`], started at the first).
 fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        let n = compile_threads();
+        tracing::info!(threads = n, "pipeline-compile threads");
+        for _ in 0..n {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
+                lower_compile_qos();
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
