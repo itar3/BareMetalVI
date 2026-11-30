@@ -38,6 +38,7 @@ fn vertex_id_rectangles_complete_position_and_interpolants() {
         rect_list: true,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        descriptor_as_data: false,
     };
     let expanded = lower::lower(&parts).unwrap();
     // Both xy position and uv are completed, as are the remaining float components. This

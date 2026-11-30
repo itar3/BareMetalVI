@@ -169,10 +169,28 @@ pub(crate) struct Lowered {
     pub output_stores: Vec<super::bitcode::WrittenCall>,
 }
 
+impl Parts<'_> {
+    /// With [`Options::descriptor_as_data`](super::Options): whether the scalar load at `site`
+    /// through root parameter `param` reads the resource's own memory: `param` is a root
+    /// descriptor (not a guessed vertex program's buffer table, [`graphics::VERTEX_TABLE`])
+    /// and no descriptor the program uses comes from the load, so its dwords are only data.
+    fn root_as_memory(&self, site: Site, param: usize) -> bool {
+        self.descriptor_as_data
+            && self.native.layout.get(param).is_some_and(|p| {
+                p.root == RootType::Descriptor && p.slot != graphics::VERTEX_TABLE
+            })
+            && !self.res.descriptors.iter().any(|d| {
+                d.source.leaves().iter().any(|l| matches!(**l, Source::Loaded { load, .. } if load == site))
+            })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Parts<'a> {
     /// See [`Options::bvh_no_hit`](super::Options).
     pub bvh_no_hit: bool,
+    /// See [`Options::descriptor_as_data`](super::Options).
+    pub descriptor_as_data: bool,
     pub native: &'a NativeProgram,
     pub p: &'a Program,
     pub st: &'a Structured,
@@ -1363,6 +1381,7 @@ impl<'a> Lower<'a> {
             .iter()
             .any(|s| matches!(s.1.param, MEMORY | USER_DATA))
             || insts().any(|i| i.name().starts_with("image_bvh"))
+            || x.res.scalar.iter().any(|s| x.root_as_memory(s.0, s.1.param))
             // A view of the title's own memory from a root address on is linear in the pool past
             // the title page it starts in, and the title maps the next pages anywhere in the pool
             // (the title's vertex fetch: a root SRV, vertex buffers in 64 KiB pages
@@ -8832,6 +8851,10 @@ impl<'a> Lower<'a> {
             return self.memory_smem(inst, a);
         }
         let Some(rest) = name.strip_prefix("s_buffer_load_dword") else {
+            // `Options::descriptor_as_data`: the resource's own dwords.
+            if let Some(a) = self.scalar.get(&site).copied().filter(|a| self.x.root_as_memory(site, a.param)) {
+                return self.memory_smem(inst, a);
+            }
             return self.descriptor_data(inst, site);
         };
         let count = match rest {
@@ -21582,6 +21605,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            descriptor_as_data: false,
             view_marks: false,
         })
         .map(|_| ())
@@ -21652,6 +21676,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            descriptor_as_data: false,
             view_marks: false,
         })
     }
@@ -22027,6 +22052,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            descriptor_as_data: false,
             view_marks: false,
         })
         .unwrap();
@@ -24086,6 +24112,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            descriptor_as_data: false,
             view_marks: false,
         })
         .expect("lower")
@@ -24423,6 +24450,7 @@ mod tests {
                 rect_list: false,
                 copy_params: [0; 32],
                 bvh_no_hit: false,
+                descriptor_as_data: false,
             })
             .unwrap()
         };
@@ -24500,6 +24528,7 @@ mod tests {
             view_marks: false,
             atomic_locks: false,
         bvh_no_hit: false,
+        descriptor_as_data: false,
             bias_as_gradients: false,
             narrow_waves: false,
             wave32_host: true,

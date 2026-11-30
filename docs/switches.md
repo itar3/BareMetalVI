@@ -150,6 +150,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DEBUG_ONLY_INDEXED` | bool | off | set | diagnostic | Drops every non-indexed draw, so targets hold only the indexed (content) draws |
 | `BAREMETAL_DENSE_ENTRIES` | bool | on | unless 0 | kill switch | 0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab |
 | `BAREMETAL_DEPTH_TWINS` | bool | on | unless 0 | kill switch | 0 disables colour twins of depth planes for unordered views and later colour reads |
+| `BAREMETAL_DESCRIPTOR_AS_DATA` | bool | off | only 1 | experimental | Scalar loads through a root descriptor read the resource's memory (#11, ported from a fork); keyed only when on |
 | `BAREMETAL_DUMP_ALL_SHADERS` | bool | off | set | diagnostic | Writes every translated shader container to the DUMP_REFUSED folder, not only refused ones (needs `BAREMETAL_DUMP_REFUSED`) |
 | `BAREMETAL_DUMP_DESC` | bool | off | set | diagnostic | Dumps the first shaderless pipeline descriptions and the bytes behind their pointers to stderr |
 | `BAREMETAL_DUMP_DESC_DIR` | string | unset | value | diagnostic | Folder: writes guessed pipelines' register images and dumped description blobs as .bin files |

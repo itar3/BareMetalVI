@@ -231,6 +231,8 @@ super::switches! {
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 disables colour twins of depth planes for unordered views and later colour reads";
+    DESCRIPTOR_AS_DATA: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Scalar loads through a root descriptor read the resource's memory (#11, ported from a fork); keyed only when on";
     DUMP_ALL_SHADERS: Bool = "off", Gpu, Diagnostic, Set,
         "Writes every translated shader container to the DUMP_REFUSED folder, not only refused ones", requires DUMP_REFUSED;
     DUMP_DESC: Bool = "off", Gpu, Diagnostic, Set,

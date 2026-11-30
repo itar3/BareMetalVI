@@ -174,6 +174,15 @@ pub(super) fn try_translate_wave(
 /// A 64-lane compute shader with root constants in `s0..s3` and a root view (`kind`, a root
 /// descriptor in root slot 1) in `s4:s5`, translated the way the host translates.
 fn translate_root_view(words: &[u32], kind: ResourceType) -> HostShader {
+    try_translate_root_view(words, kind, shaders::options()).expect("emit")
+}
+
+/// [`translate_root_view`] with `options`.
+fn try_translate_root_view(
+    words: &[u32],
+    kind: ResourceType,
+    options: baremetal_shader::emit::Options,
+) -> Result<HostShader, baremetal_shader::ShaderError> {
     let mut native = NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
@@ -201,7 +210,7 @@ fn translate_root_view(words: &[u32], kind: ResourceType) -> HostShader {
         user_data: 4,
         slot: 1,
     });
-    try_translate_native(&native, shaders::options()).expect("emit")
+    try_translate_native(&native, options)
 }
 
 /// [`try_translate_wave`] of a program built by the caller (its own root layout and resources).
@@ -1228,6 +1237,29 @@ fn a_scalar_buffer_load_straddling_title_pages_apart_in_the_pool_reads_each_dwor
     ]
     .concat();
     check_straddling_load(&translate_root_view(&load, ResourceType::Srv), true);
+}
+
+/// `s_load_dwordx4` through a root descriptor's own address (`Options::descriptor_as_data`,
+/// `emit`'s "Descriptors read as data"), straddling two title pages apart in the pool: refused
+/// without the option, each dword read where the title has it with it.
+#[test]
+fn a_scalar_load_through_a_root_descriptor_reads_its_memory_with_descriptors_as_data() {
+    const LOAD: &[u32] = &[
+        0x3402_0084, // v_lshlrev_b32 v1, 4, v0
+        0xF408_0302, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], 0x0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_020C, // v_mov_b32 v2, s12
+        0x7E06_020D, // v_mov_b32 v3, s13
+        0x7E08_020E, // v_mov_b32 v4, s14
+        0x7E0A_020F, // v_mov_b32 v5, s15
+        0xDC78_8000, 0x0000_0201, // global_store_dwordx4 v1, v[2:5], s[0:1]
+        0xBF81_0000, // s_endpgm
+    ];
+    let off = shaders::options();
+    let refused = try_translate_root_view(LOAD, ResourceType::Srv, off).expect_err("translated without the option");
+    assert!(refused.to_string().contains("a descriptor read only as data"), "{refused}");
+    let on = baremetal_shader::emit::Options { descriptor_as_data: true, ..off };
+    check_straddling_load(&try_translate_root_view(LOAD, ResourceType::Srv, on).expect("emit"), true);
 }
 
 /// `tbuffer_load_format_xyzw` (32_32_32_32_FLOAT) through a root view, straddling two title
