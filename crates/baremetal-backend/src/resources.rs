@@ -585,6 +585,9 @@ pub struct Raster {
     pub depth_clip: bool,
     /// Constant bias in depth units, slope scale, clamp; 0 0 0 is none.
     pub depth_bias: (f32, f32, f32),
+    /// Alpha to coverage (`D3D12_BLEND_DESC::AlphaToCoverageEnable`): target 0's alpha decides
+    /// which samples a fragment covers, so with one sample whether it is written at all.
+    pub alpha_to_coverage: bool,
 }
 
 impl Default for Raster {
@@ -594,6 +597,7 @@ impl Default for Raster {
             wireframe: false,
             depth_clip: true,
             depth_bias: (0.0, 0.0, 0.0),
+            alpha_to_coverage: false,
         }
     }
 }

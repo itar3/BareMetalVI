@@ -520,6 +520,76 @@ fn culling_follows_the_winding_and_its_front_face() {
     assert!(drawn(Cull::None, false));
 }
 
+/// The state a blend subobject (`D3D12_BLEND_DESC`, stream type 8) gives a pipeline: target 0
+/// opaque with all channels written, and `AlphaToCoverageEnable` (its first word) set or not.
+fn blend_with_alpha_to_coverage(on: bool) -> crate::native::state::Graphics {
+    let mut g = crate::native::state::Graphics::default();
+    // The type, then the description: AlphaToCoverageEnable, IndependentBlendEnable, eight targets
+    // of ten words (target 0's write mask is its tenth); padded to 8 bytes as in a stream.
+    let mut sub = [0u32; 84];
+    (sub[0], sub[1], sub[3 + 9]) = (8, on as u32, 0xf);
+    // SAFETY: a whole blend subobject, without pointers.
+    unsafe { g.read(8, sub.as_ptr().cast()) };
+    g
+}
+
+/// Alpha to coverage (#397): with `AlphaToCoverageEnable` in the blend description, target 0's
+/// alpha decides which samples a fragment covers. With one sample, a fragment of alpha 0.25
+/// covers nothing and one of 0.75 covers its pixel. Without it (the same pipeline otherwise),
+/// both are written. Before, the description's first word was not read and Metal's
+/// `alphaToCoverageEnabled` was never set, so the 0.25 draw was written too.
+#[test]
+fn alpha_to_coverage_from_the_blend_description_drops_fragments_by_alpha() {
+    let Some(r) = Rig::new() else { return };
+    let color = r.target(Format::Rgba8Unorm, false);
+    let whole = |a| {
+        let c = [1.0, 0.0, 0.0, a];
+        [vertex(-1.0, -1.0, c), vertex(3.0, -1.0, c), vertex(-1.0, 3.0, c)]
+    };
+    let written = |on: bool, alpha: f32| {
+        let g = blend_with_alpha_to_coverage(on);
+        assert_eq!(g.raster().alpha_to_coverage, on);
+        let pso = r.pipeline(None, &g.color_state(), |d| d.raster = g.raster());
+        let mut l = r.list(&color, None, [0.0, 0.0, 1.0, 1.0]);
+        r.draw(&mut l, &pso, 0, &whole(alpha));
+        run(&r.h, &[&l]);
+        r.read(&color).as_chunks::<4>().0.iter().filter(|p| p[..3] == [255, 0, 0]).count()
+    };
+    assert_eq!(written(true, 0.25), 0, "alpha 0.25 covers no sample");
+    assert_eq!(written(true, 0.75), W * W, "alpha 0.75 covers the one sample");
+    assert_eq!(written(false, 0.25), W * W, "without alpha to coverage every fragment is written");
+
+    // A depth-only pipeline (no colour target, as a depth prepass): the pixel program's target 0
+    // alpha still decides whether the fragment writes depth. The second draw, at depth 0.75 with
+    // LESS, passes only where the first one wrote no depth.
+    let depth = r.target(Format::D32FloatS8, true);
+    let behind = r.pipeline(Some(Format::D32FloatS8), &[], |d| d.depth_test = Some((false, Compare::Less)));
+    let depth_written = |alpha: f32| {
+        let g = blend_with_alpha_to_coverage(true);
+        let prepass = r.pipeline(Some(Format::D32FloatS8), &[], |d| {
+            d.color = &[];
+            d.depth_test = Some((true, Compare::Always));
+            d.raster = g.raster();
+        });
+        let mut l = NativeList::default();
+        l.set_render_targets(&[], Some(&depth));
+        l.clear_depth_stencil(&depth, Some(1.0), Some(0));
+        l.set_heaps(Some(&r.vheap), Some(&r.sheap));
+        l.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
+        l.set_graphics_root_table(1, &r.vheap, 0);
+        l.set_graphics_root_table(2, &r.sheap, 0);
+        r.draw(&mut l, &prepass, 0, &whole(alpha));
+        let mut c = r.list(&color, None, [0.0, 0.0, 1.0, 1.0]);
+        c.set_render_targets(std::slice::from_ref(&color), Some(&depth));
+        c.set_graphics_root_constants(0, &[0.75f32.to_bits(), 0, 0, 0]);
+        r.draw(&mut c, &behind, 4096, &whole(1.0));
+        run(&r.h, &[&l, &c]);
+        r.read(&color).as_chunks::<4>().0.iter().filter(|p| **p == [0, 0, 255, 255]).count()
+    };
+    assert_eq!(depth_written(0.25), 0, "alpha 0.25 writes no depth");
+    assert_eq!(depth_written(0.75), W * W, "alpha 0.75 writes depth 0.5 everywhere");
+}
+
 /// Depth bias applies to a draw and resets to zero on the following draw in the same render pass.
 #[test]
 fn depth_bias_resets_between_draws_in_the_same_pass() {

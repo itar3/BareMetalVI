@@ -95,6 +95,8 @@ const APPEND_ALIGNED: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Graphics {
+    /// `D3D12_BLEND_DESC::AlphaToCoverageEnable`.
+    alpha_to_coverage: bool,
     independent: bool,
     blend: [TargetBlend; 8],
     fill: u32,
@@ -137,6 +139,7 @@ struct Guess {
 impl Default for Graphics {
     fn default() -> Self {
         Graphics {
+            alpha_to_coverage: false,
             independent: false,
             blend: [TargetBlend::default(); 8],
             fill: 3,
@@ -185,6 +188,7 @@ impl Graphics {
             match kind {
                 // D3D12_BLEND_DESC: alpha to coverage, independent blend, 8 targets of 10 words.
                 8 => {
+                    self.alpha_to_coverage = word(data, 0) != 0;
                     self.independent = word(data, 4) != 0;
                     for (i, t) in self.blend.iter_mut().enumerate() {
                         let w = |k: usize| word(data, 8 + i * 40 + k * 4);
@@ -609,8 +613,18 @@ impl Graphics {
             wireframe: self.fill == 2,
             depth_clip: self.depth_clip,
             depth_bias: (self.bias.0 as f32, self.bias.2, self.bias.1),
+            // Guess (#397): with one sample the console keeps or drops a fragment by its alpha
+            // as Metal does; its dither pattern, if it has one, is not known.
+            alpha_to_coverage: self.alpha_to_coverage && alpha_to_coverage_on(),
         }
     }
+}
+
+/// `BAREMETAL_ALPHA_TO_COVERAGE=0` makes pipelines whose blend description asks for alpha to
+/// coverage without it (every fragment covers its pixel whatever its alpha), as before #397.
+fn alpha_to_coverage_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_flag("BAREMETAL_ALPHA_TO_COVERAGE", true))
 }
 
 /// `D3D12_BLEND`.

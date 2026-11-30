@@ -3818,6 +3818,8 @@ impl crate::metal::Compiler {
         }
         pd.setVertexDescriptor(Some(&vd));
         color_attachments(&pd.colorAttachments(), d);
+        // Without a pixel stage there is no alpha to take coverage from (D3D12 leaves it undefined).
+        pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage && d.ps.is_some());
         if let Some(f) = d.depth {
             pd.setDepthAttachmentPixelFormat(pixel_format(f));
             if d.depth == Some(Format::D32FloatS8) {
@@ -6323,6 +6325,8 @@ impl crate::metal::Compiler {
             unsafe { pd.setFragmentFunction(Some(&pf)) };
         }
         color_attachments(&pd.colorAttachments(), d);
+        // Without a pixel stage there is no alpha to take coverage from (D3D12 leaves it undefined).
+        pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage && d.ps.is_some());
         if let Some(f) = d.depth {
             pd.setDepthAttachmentPixelFormat(pixel_format(f));
             if has_stencil { pd.setStencilAttachmentPixelFormat(pixel_format(f)); }

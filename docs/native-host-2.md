@@ -2054,6 +2054,7 @@ In the opening interior room, `77e145c1726c0912` (`8x8x1` threads, Wave32, two w
 - `BAREMETAL_COMPUTE_BUFFER_BARRIERS` adds a compute wave boundary when two statically known buffer ranges overlap and either dispatch writes the range. Raw and typed views can share backing memory, so the check uses GPU byte ranges. This setting applies to concurrent compute and is on by default. Set `BAREMETAL_COMPUTE_BUFFER_BARRIERS=0` to turn it off. It fixes the white picture in #329 at no measured FPS cost.
 - `BAREMETAL_COMPUTE_BATCH_GATES=0`: gate indirect compute dispatches one by one (`encode_gate`) instead of batching each barrier-free wave's records into a single `[64, 1, 1]` `encode_gates_into` dispatch. Batched wave gating is on by default (#129).
 - `BAREMETAL_FENCE_ON_BARRIER=1`: replace the single per-command-buffer `MTLFence` chain in `submit_passes` with two-wave fence lists so consecutive `Compute` and `Render` passes with no title barrier between them can overlap on the GPU (`Blit` and `ClearColorRects` still fence on both sides, and consecutive `Render` passes still fence to preserve D3D12 render-target draw order). Off by default (#129).
+- `BAREMETAL_ALPHA_TO_COVERAGE=0`: makes pipelines whose blend description asks for alpha to coverage without it, as before #397 (every fragment covers its pixel whatever its alpha); see "Alpha to coverage from the blend description" below. On by default.
 - `BAREMETAL_STALE_JOINS=1`: a translation switch: a join of data, a mask or a spill lane with a descriptor dword that has no host value is two variables sharing a register, and the dword's edge brings 0 (a guess; see "Joins of data with a stale descriptor dword" above). Off by default (#23, #54).
 
 ## A command list's upload memory is graphics memory (#54, #23)
@@ -2533,6 +2534,42 @@ Many pixel programs follow a discard (`s_andn2_b64 s_live, s_live, s_killed`, ma
 Verified:
 - Full corpus sweep (40,648 containers, against `dev` `5094c66b`): **+35 newly translated** (`39,649 -> 39,684` ok, `999 -> 964` refused: 26 `a lane mask holding lanes elsewhere read as data: not written by a scalar ALU instruction`, 6 `shifted on the host's lanes`, 3 `a program input`; all 35 are `Ps` programs with `s_cselect_b64 exec, exec, 0` after a discard), **0 regressions**, **0 refusal changes**, **110 changed outputs** (all 110 are `Ps` programs with the same post-discard `s_cselect_b64 exec, exec, 0` pattern where `dev` previously emitted a spurious ballot guard; **0 unexplained**). All **35/35** newly translated and **110/110** changed outputs convert cleanly through Apple's Metal Shader Converter (`145/145`).
 - Tests: `structure::tests::discard_cselect_and_cmov_use_discard_lane_mask_instead_of_uniform_scc` (positive `s_cselect_b64` and `s_cmov_b64` plus negative non-discard `s_andn2_b64`), and `emit::export_tests::pixel_discard_cselect_exec_translates_without_reading_live_mask_as_data` (refused as `"a lane mask holding lanes elsewhere read as data: a program input"` without the fix).
+
+## Alpha to coverage from the blend description (#397)
+
+A blend description (`D3D12_BLEND_DESC`, stream subobject type 8, and tag 2 of the console's
+derived-state records) starts with `AlphaToCoverageEnable`. `Graphics::read` began at the next
+word (independent blend), so a pipeline that asked for alpha to coverage covered its whole pixel
+whatever its alpha, and alpha-tested edges drew as solid quads. Now that word goes to
+`Raster::alpha_to_coverage` (`baremetal-backend`), which sets `alphaToCoverageEnabled` on the Metal
+descriptor, for vertex and mesh pipelines alike. It is part of the pipeline's key (`render_key`
+hashes the whole `Raster`), so the two forms of one pipeline are separate pipelines.
+`BAREMETAL_ALPHA_TO_COVERAGE=0` leaves it out again, for before/after runs.
+
+Metal's semantics: the alpha of the fragment's colour output 0 gives a coverage mask, which is
+ANDed with the rasterizer's coverage and the sample mask. That alpha is not changed (there is no
+alpha-to-one). The output's alpha is used even when the pipeline has no colour target (a depth
+prepass), and a fragment that covers no sample writes no depth or stencil either. D3D12 defines
+it the same way, from `SV_Target0`'s alpha.
+
+Guess: with one sample per pixel, the console and Metal give the same answer: below one half
+nothing is covered, at or above one half the pixel is. Graphics hardware may dither the mask over
+a small block of pixels. A test on Apple's GPU (below) sees no dithering at 0.25 and 0.75, and
+the console's dither pattern is not known.
+
+Not covered: base pipelines whose state is guessed from the register image
+(`Graphics::guess_from`, with `BAREMETAL_GUESS_GRAPHICS`). There the switch is `DB_ALPHA_TO_MASK`,
+which is not read, so those pipelines still cover whole pixels.
+
+How many pipelines it touches: in an older tree with the same change, one 540 s run on the prison
+route had 0 pipeline descriptions asking for it. It has not been counted on `dev`.
+
+Test (`baremetal-gpu`):
+`native::tests::state_tests::alpha_to_coverage_from_the_blend_description_drops_fragments_by_alpha`.
+It builds the pipeline from a blend subobject and draws the whole one-sample target. With the
+flag, alpha 0.25 writes 0 of 256 pixels and 0.75 writes 256. Without it, 0.25 writes 256. A
+depth-only pipeline with the flag writes no depth at alpha 0.25 and writes all 256 pixels'
+depth at 0.75. Before the change the 0.25 draw wrote all 256 pixels.
 
 ## Constant-`EXEC` branches and wave-1 LDS count broadcasts in mesh programs (#13, #12)
 
