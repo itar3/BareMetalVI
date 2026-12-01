@@ -67,7 +67,11 @@ fn active_now() -> bool {
             static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
             let window = START.get_or_init(std::time::Instant::now).elapsed().as_secs() / ALTERNATE_S;
             let on = window.is_multiple_of(2);
-            if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+            let was = LAST.swap(u8::from(on), Ordering::Relaxed);
+            if was != u8::from(on) {
+                if was < 2 {
+                    log_pieces(usize::from(was));
+                }
                 tracing::info!(on, window, "GPU texture probes: alternate");
             }
             on
@@ -152,6 +156,53 @@ static GAP_ZEROS: AtomicU64 = AtomicU64::new(0);
 static CPU_FOREIGN: AtomicU64 = AtomicU64::new(0);
 static CPU_WRAP: AtomicU64 = AtomicU64::new(0);
 
+/// Where the probes' time under the host's lock goes, per mode (0: CPU probes, 1: GPU probes), to
+/// tell what the GPU probes add there (s16: hold_sync +38 ms a frame with them on). Indices below;
+/// logged per submission and cleared at each alternate switch ([`log_pieces`]).
+static PIECES: [[AtomicU64; 9]; 2] = [const { [const { AtomicU64::new(0) }; 9] }; 2];
+const SUBS: usize = 0;
+const SNAPSHOT: usize = 1;
+const APPLY: usize = 2;
+const MISSES: usize = 3;
+const ASSEMBLE: usize = 4;
+const ENCODE: usize = 5;
+const JOBS: usize = 6;
+const JOB_KB: usize = 7;
+const BUSY: usize = 8;
+
+fn piece(mode: usize, at: usize, n: u64) {
+    PIECES[mode][at].fetch_add(n, Ordering::Relaxed);
+}
+
+fn piece_since(mode: usize, at: usize, since: std::time::Instant) {
+    piece(mode, at, since.elapsed().as_nanos() as u64);
+}
+
+fn piece_jobs(mode: usize, jobs: &[Job]) {
+    piece(mode, JOBS, jobs.len() as u64);
+    piece(mode, JOB_KB, jobs.iter().map(|j| j.size as u64).sum::<u64>() >> 10);
+}
+
+/// Logs mode `mode`'s pieces per submission (microseconds; jobs and KiB) and clears them.
+fn log_pieces(mode: usize) {
+    let p: Vec<u64> = PIECES[mode].iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    let subs = p[SUBS].max(1);
+    let us = |i: usize| p[i] / subs / 1000;
+    tracing::info!(
+        gpu = mode == 1,
+        submissions = p[SUBS],
+        snapshot_us = us(SNAPSHOT),
+        apply_us = us(APPLY),
+        misses_us = us(MISSES),
+        assemble_us = us(ASSEMBLE),
+        encode_us = us(ENCODE),
+        jobs = p[JOBS] / subs,
+        job_kb = p[JOB_KB] / subs,
+        busy = p[BUSY],
+        "GPU texture probes: pieces per submission"
+    );
+}
+
 /// What a title keeps of the GPU probes.
 #[derive(Default)]
 pub(in crate::native) struct GpuProbes {
@@ -163,6 +214,8 @@ pub(in crate::native) struct GpuProbes {
     rounds: u64,
     /// The backend made no round: the CPU probes from now on.
     unavailable: bool,
+    /// The mode of the last `gpu_probe_jobs` (1: GPU), for [`PIECES`].
+    mode: usize,
 }
 
 /// A round on the GPU.
@@ -241,6 +294,14 @@ fn cpu_sample(
     }
 }
 
+/// A probe's answer in short, for the log: a hash's first word, or the blank answer.
+fn sample_word(sample: ProbeSample) -> u64 {
+    match sample {
+        ProbeSample::Hot(h) | ProbeSample::Whole(h) => h.first_word(),
+        ProbeSample::Blank(written) => u64::from(written),
+    }
+}
+
 /// Whether `[at, at + size)` meets any of the sorted, merged ranges `changed`.
 fn meets(changed: &[(usize, usize)], at: usize, size: usize) -> bool {
     let end = at.saturating_add(size);
@@ -254,24 +315,39 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
     /// Returns the textures to sync now and the off-lock work.
     pub(in crate::native) fn gpu_probe_jobs(&mut self) -> (Vec<Job>, GpuProbeWork) {
         let active = active_now() && !self.gpu_probes.unavailable;
+        let mode = usize::from(active);
+        self.gpu_probes.mode = mode;
+        piece(mode, SUBS, 1);
         if !active {
             // The CPU probes, as without the switch; a round still running is let go.
             self.gpu_probes.pending = None;
+            let t = std::time::Instant::now();
             let (jobs, snapshot) = self.probe_jobs();
+            piece_since(0, SNAPSHOT, t);
+            piece_jobs(0, &jobs);
             return (jobs, GpuProbeWork { now: Some(snapshot), round: None });
         }
         let mut jobs = Vec::new();
+        let t = std::time::Instant::now();
         if let Some(results) = self.finished_gpu_round() {
             jobs = self.apply_probes(results);
         }
+        piece_since(1, APPLY, t);
         if self.gpu_probes.pending.is_some() {
+            let t = std::time::Instant::now();
             let mut keys: HashSet<usize> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(self.dirty_jobs().into_iter().filter(|j| keys.insert(j.key)));
+            piece_since(1, SNAPSHOT, t);
+            piece(1, BUSY, 1);
+            piece_jobs(1, &jobs);
             return (jobs, GpuProbeWork::default());
         }
+        let t = std::time::Instant::now();
         let (initial, mut snapshot) = self.probe_jobs();
+        piece_since(1, SNAPSHOT, t);
         let mut keys: HashSet<usize> = jobs.iter().map(|j| j.key).collect();
         jobs.extend(initial.into_iter().filter(|j| keys.insert(j.key)));
+        piece_jobs(1, &jobs);
         let glyphs = std::mem::take(&mut snapshot.glyphs);
         let (serial, frame, budget) = (snapshot.serial, snapshot.frame, snapshot.budget);
         let work = match self.hand_over_gpu_round(snapshot) {
@@ -312,7 +388,11 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
             p.cpu = Some(cpu);
             p.spent += spent;
         }
-        results.now.map(|r| self.apply_probes(r)).unwrap_or_default()
+        let (mode, t) = (self.gpu_probes.mode, std::time::Instant::now());
+        let jobs = results.now.map(|r| self.apply_probes(r)).unwrap_or_default();
+        piece_since(mode, APPLY, t);
+        piece_jobs(mode, &jobs);
+        jobs
     }
 
     /// The pending round's results in snapshot order, once the GPU is done with it (`None` while
@@ -357,7 +437,23 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
                                 _ => false,
                             };
                             if !same {
-                                MISMATCHES.fetch_add(1, Ordering::Relaxed);
+                                // The first ones by texture: a key that comes back round after
+                                // round disagrees for a reason, not a write between the reads.
+                                if MISMATCHES.fetch_add(1, Ordering::Relaxed) < 40 {
+                                    let windows = self.gpu_probes.cache.get(&job.key).and_then(|c| c.gpu.as_ref());
+                                    tracing::info!(
+                                        key = format_args!("{:#x}", job.key),
+                                        blank = r == 1,
+                                        at = format_args!("{:#x}", job.at),
+                                        size = job.size,
+                                        partial = job.partial,
+                                        windows = windows.map_or(0, |w| w.0.len()),
+                                        zero_windows = windows.map_or(0, |w| w.0.iter().filter(|x| x.zero != 0).count()),
+                                        gpu = ?sample_word(sample),
+                                        cpu = ?sample_word(c),
+                                        "GPU texture probes: disagreement"
+                                    );
+                                }
                             }
                         }
                         gpu += 1;
@@ -381,6 +477,9 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
         frame_time::count(Metric::ProbeReads, gpu + cpu_n);
         let n = ROUNDS.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_multiple_of(256) {
+            if mode() == 1 {
+                log_pieces(1);
+            }
             let (g, c) = (GPU_PROBES.load(Ordering::Relaxed), CPU_PROBES.load(Ordering::Relaxed));
             tracing::info!(
                 rounds = n,
@@ -427,6 +526,7 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
         if probes.cache.len() > CACHE_MAX {
             probes.cache.clear();
         }
+        let t_misses = std::time::Instant::now();
         // Textures not cached: their windows, resolved under one lock of the pool table.
         let mut wanted: Vec<(usize, usize)> = Vec::new();
         let mut misses: Vec<(usize, usize, usize)> = Vec::new();
@@ -489,6 +589,8 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
                 probes.cache.insert(job.key, Cached { serial: job.serial, at: job.at, size: job.size, blank: r == 1, gpu, foreign });
             }
         }
+        piece_since(1, MISSES, t_misses);
+        let t_assemble = std::time::Instant::now();
         // The round: GPU entries from the cache, the rest for the CPU.
         let (mut ranges, mut jobs) = (Vec::new(), Vec::new());
         let mut pools: Vec<(usize, usize, usize)> = Vec::new();
@@ -524,10 +626,14 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
         }
         let buffers: Vec<_> = pools.iter().filter_map(|&(id, base, len)| self.host.pool_buffer(id, base, len).ok()).collect();
         let refs: Vec<&B::Buffer> = buffers.iter().map(|b| &**b).collect();
+        piece_since(1, ASSEMBLE, t_assemble);
         if jobs.is_empty() {
             return HandOver::Cpu(snapshot);
         }
-        let Some(round) = self.host.backend.probe_hashes(&refs, &ranges, &jobs) else {
+        let t_encode = std::time::Instant::now();
+        let round = self.host.backend.probe_hashes(&refs, &ranges, &jobs);
+        piece_since(1, ENCODE, t_encode);
+        let Some(round) = round else {
             return HandOver::Unavailable(snapshot);
         };
         let probes = &mut self.gpu_probes;

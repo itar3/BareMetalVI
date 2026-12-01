@@ -23,6 +23,11 @@ impl Hash {
         self.0[0]
     }
 
+    /// Its first word (logs).
+    pub(crate) fn first_word(&self) -> u64 {
+        self.0[0]
+    }
+
     /// A hash from its two words, as the GPU probe hash (`baremetal_metal::probe_gpu`) writes it.
     pub(crate) fn from_words(words: [u64; 2]) -> Hash {
         Hash(words)
