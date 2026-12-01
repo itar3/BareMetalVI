@@ -8,8 +8,8 @@ Off.
 
 ## Values
 
-- `1`: the frame line. Its fields are described in
-  [native-host-diagnostics.md](../native-host-diagnostics.md) (search `BAREMETAL_TRACE_FRAME_TIME=1`).
+- `1`: the frame line. Its fields are described in `docs/native-host-diagnostics.md` (search
+  `BAREMETAL_TRACE_FRAME_TIME=1`).
 - `2`: the frame line plus the GPU idle split below.
 
 ## GPU idle split (`=2`)
