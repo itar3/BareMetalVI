@@ -100,6 +100,8 @@ pub(crate) struct Pumped {
     pub(crate) retired_waits: Vec<usize>,
     /// Waits with a comparison we do not know (taken as holding).
     pub(crate) unknown: u32,
+    /// Memory-value waits given to the GPU instead of held (`World::gpu`).
+    pub(crate) gpu_waits: u32,
     /// Heads found held for the first time in this pump: their queue and what holds them.
     pub(crate) held: Vec<(usize, HoldKind)>,
     /// Heads that had been held and went on in this pump: their queue, what held them and for
@@ -159,8 +161,13 @@ pub(crate) struct World<'a, S> {
     /// A fence's value.
     pub(crate) fence: &'a dyn Fn(usize) -> u64,
     /// Runs a piece (a queue, its segments in order) to completion, the
-    /// bottom-of-pipe writes included.
-    pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>),
+    /// bottom-of-pipe writes included; the waits are memory-value waits the
+    /// piece's first segment makes on the GPU (see `gpu`), empty otherwise.
+    pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>, Vec<ValueWait>),
+    /// `BAREMETAL_GPU_VALUE_WAITS`: whether a memory-value wait that does not hold yet can be
+    /// made on the GPU (a fence the writes to its address signal) instead of holding its segment
+    /// on the CPU until the value is in memory. `None`: every wait holds on the CPU.
+    pub(crate) gpu: Option<&'a mut dyn FnMut(&ValueWait) -> bool>,
     /// Attempts a signal or ordered action; false leaves it at the FIFO head for retry.
     pub(crate) signal: &'a mut dyn FnMut(usize, u64) -> bool,
 }
@@ -183,6 +190,8 @@ impl<S> Held<S> {
             let mut moved = false;
             for (queue, items) in &mut self.queues {
                 let mut piece = Vec::new();
+                // The GPU waits of the piece's first segment.
+                let mut piece_waits: Vec<ValueWait> = Vec::new();
                 loop {
                     let ready = match items.front_mut() {
                         None => false,
@@ -194,6 +203,19 @@ impl<S> Held<S> {
                                     Some(false) => unmet.push(*wait),
                                     None => done.unknown += 1,
                                 }
+                            }
+                            // Waits the GPU can make: the piece so far runs first, and this
+                            // segment starts a piece whose command buffer waits on the GPU.
+                            let on_gpu = !unmet.is_empty()
+                                && w.gpu.as_mut().is_some_and(|g| unmet.iter().all(|u| g(u)));
+                            if on_gpu {
+                                if !piece.is_empty() {
+                                    (w.run)(*queue, std::mem::take(&mut piece), std::mem::take(&mut piece_waits));
+                                    done.pieces += 1;
+                                }
+                                done.gpu_waits += unmet.len() as u32;
+                                // Released below like a wait that held (counted once).
+                                piece_waits = std::mem::take(&mut unmet);
                             }
                             let ok = unmet.is_empty();
                             if !ok {
@@ -211,7 +233,7 @@ impl<S> Held<S> {
                         // it runs first.
                         Some((Item::Signal(token, value), _, held_since)) => {
                             if !piece.is_empty() {
-                                (w.run)(*queue, std::mem::take(&mut piece));
+                                (w.run)(*queue, std::mem::take(&mut piece), std::mem::take(&mut piece_waits));
                                 done.pieces += 1;
                             }
                             let ok = (w.signal)(*token, *value);
@@ -238,7 +260,7 @@ impl<S> Held<S> {
                     }
                 }
                 if !piece.is_empty() {
-                    (w.run)(*queue, piece);
+                    (w.run)(*queue, piece, piece_waits);
                     done.pieces += 1;
                 }
             }
@@ -390,7 +412,7 @@ mod tests {
     fn pump(held: &mut Held<&'static str>, fake: &RefCell<Fake>) -> Pumped {
         let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
         let fence = |f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
-        let mut run = |q: usize, segments: Vec<&'static str>| {
+        let mut run = |q: usize, segments: Vec<&'static str>, _: Vec<ValueWait>| {
             let mut f = fake.borrow_mut();
             for s in &segments {
                 for (a, v) in f.writes.get(s).cloned().unwrap_or_default() {
@@ -405,7 +427,7 @@ mod tests {
             f.log.push(format!("signal {fence} {value}"));
             true
         };
-        held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal })
+        held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal, gpu: None })
     }
 
     #[cfg(target_os = "macos")]
@@ -434,8 +456,9 @@ mod tests {
                 checked.borrow_mut().push(token);
                 value.get()
             },
-            run: &mut |_, _| unreachable!(),
+            run: &mut |_, _, _| unreachable!(),
             signal: &mut |_, _| unreachable!(),
+            gpu: None,
         };
         for _ in 0..2 {
             assert!(held.pump(&mut world).retired_waits.is_empty());
@@ -459,13 +482,13 @@ mod tests {
         held.push(2, Item::Segment("independent", vec![]));
         let log = RefCell::new(Vec::new());
         let ready = std::cell::Cell::new(false);
-        let mut run = |_, pieces: Vec<&'static str>| log.borrow_mut().extend(pieces);
+        let mut run = |_, pieces: Vec<&'static str>, _: Vec<ValueWait>| log.borrow_mut().extend(pieces);
         let mut signal = |_, _| {
             if !ready.get() { return false; }
             log.borrow_mut().push("present");
             true
         };
-        let mut world = World { read: &|_, _| None, fence: &|_| 0, run: &mut run, signal: &mut signal };
+        let mut world = World { read: &|_, _| None, fence: &|_| 0, run: &mut run, signal: &mut signal, gpu: None };
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["render", "independent"]);
         ready.set(true);
@@ -488,7 +511,7 @@ mod tests {
         let log = RefCell::new(Vec::new());
         let completed = std::cell::Cell::new(0);
         let failing = std::cell::Cell::new(true);
-        let mut run = |_, pieces: Vec<&'static str>| log.borrow_mut().extend(pieces);
+        let mut run = |_, pieces: Vec<&'static str>, _: Vec<ValueWait>| log.borrow_mut().extend(pieces);
         let mut signal = |fence, value| {
             assert_eq!((fence, value), (10, 7));
             if failing.get() { return false; }
@@ -497,7 +520,7 @@ mod tests {
             true
         };
         let fence = |_| completed.get();
-        let mut world = World { read: &|_, _| None, fence: &fence, run: &mut run, signal: &mut signal };
+        let mut world = World { read: &|_, _| None, fence: &fence, run: &mut run, signal: &mut signal, gpu: None };
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["producer", "independent"]);
         assert!(held.holds_work(1) && held.holds_work(2));
@@ -530,13 +553,14 @@ mod tests {
         let mut ran = Vec::new();
         let read = |_, _| None;
         let fence = |_| 0;
-        let mut run = |q, segs: Vec<&'static str>| ran.push((q, segs));
+        let mut run = |q, segs: Vec<&'static str>, _: Vec<ValueWait>| ran.push((q, segs));
         let mut signal = |_, _| true;
         let p = held.pump(&mut World {
             read: &read,
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
+            gpu: None,
         });
         assert_eq!((p.pieces, p.segments, p.unknown), (0, 0, 0));
         assert!(ran.is_empty());
@@ -575,6 +599,36 @@ mod tests {
         let p = pump(&mut held, &fake);
         assert_eq!(fake.borrow().log, ["q2: a b"], "one piece");
         assert_eq!((p.pieces, p.waited.len()), (1, 0));
+    }
+
+    /// `BAREMETAL_GPU_VALUE_WAITS`: a wait the GPU can make does not hold its segment: the piece
+    /// before it runs first, and the segment starts a piece that carries the wait (for its command
+    /// buffer to wait on the GPU); a wait the GPU cannot make still holds its queue.
+    #[test]
+    fn a_wait_the_gpu_can_make_runs_at_once_and_carries_its_wait() {
+        let mut held: Held<&'static str> = Held::default();
+        held.push(2, Item::Segment("before", vec![]));
+        held.push(2, Item::Segment("consumer", vec![ge(0x100, 7)]));
+        held.push(2, Item::Segment("after", vec![]));
+        held.push(3, Item::Segment("cpu held", vec![ge(0x200, 1)]));
+        let ran = RefCell::new(Vec::new());
+        let mut run = |q: usize, segs: Vec<&'static str>, waits: Vec<ValueWait>| ran.borrow_mut().push((q, segs, waits));
+        let mut signal = |_: usize, _: u64| true;
+        let mut gpu = |w: &ValueWait| w.address == 0x100;
+        let p = held.pump(&mut World {
+            read: &|_, _| Some(0),
+            fence: &|_| 0,
+            run: &mut run,
+            signal: &mut signal,
+            gpu: Some(&mut gpu),
+        });
+        assert_eq!(
+            *ran.borrow(),
+            [(2, vec!["before"], vec![]), (2, vec!["consumer", "after"], vec![ge(0x100, 7)])]
+        );
+        assert_eq!((p.pieces, p.segments, p.gpu_waits), (2, 3, 1));
+        assert!(held.holds_work(3), "the wait the GPU cannot make holds");
+        assert!(!held.holds_work(2));
     }
 
     /// A list's second segment waits for a value the other queue writes
@@ -761,13 +815,13 @@ mod tests {
         held.push(4, Item::Signal(7, 1));
         assert!(held.break_held_at(Instant::now() + Duration::from_secs(60), Duration::ZERO).is_empty(), "nothing found held yet");
         let read = |_: u64, _: u8| Some(0);
-        let mut run = |q: usize, segments: Vec<&'static str>| fake.borrow_mut().log.push(format!("q{q}: {}", segments.join(" ")));
+        let mut run = |q: usize, segments: Vec<&'static str>, _: Vec<ValueWait>| fake.borrow_mut().log.push(format!("q{q}: {}", segments.join(" ")));
         let mut refuse = |_, _| false;
-        held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse });
+        held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse, gpu: None });
         let broken = held.break_held_at(Instant::now() + Duration::from_secs(21), Duration::from_secs(20));
         let kinds: Vec<_> = broken.iter().map(|b| (b.queue, b.kind.clone())).collect();
         assert_eq!(kinds, [(2, HoldKind::Value(vec![ge(0x100, 1)])), (3, HoldKind::Fence { token: 9, value: 4 })]);
-        let p = held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse });
+        let p = held.pump(&mut World { read: &read, fence: &|_| 0, run: &mut run, signal: &mut refuse, gpu: None });
         assert_eq!(fake.borrow().log, ["q2: value", "q3: after fence"]);
         assert!(p.retired_waits.is_empty(), "the broken fence wait was handed back by the break, not retired by the pump");
         assert!(held.holds_work(4) && !held.holds_work(2) && !held.holds_work(3), "the signal stays held for retry");

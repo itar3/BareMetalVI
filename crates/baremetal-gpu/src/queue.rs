@@ -238,7 +238,7 @@ fn pump(held: &mut Holding, why: Why) {
     let fence = |f: usize| crate::fence::value(f as This);
     let started = std::time::Instant::now();
     let mut ran = std::time::Duration::ZERO;
-    let mut run = |_: usize, segments: Vec<std::sync::Arc<crate::host::HostList>>| {
+    let mut run = |_: usize, segments: Vec<std::sync::Arc<crate::host::HostList>>, _: Vec<crate::hold::ValueWait>| {
         let lists: Vec<&crate::host::HostList> = segments.iter().map(|s| &**s).collect();
         let at = std::time::Instant::now();
         host.execute(&lists);
@@ -256,6 +256,7 @@ fn pump(held: &mut Holding, why: Why) {
         fence: &fence,
         run: &mut run,
         signal: &mut signal,
+        gpu: None,
     });
     if pumped.segments > 0 || pumped.unknown > 0 {
         let mut a = account();

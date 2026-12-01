@@ -47,6 +47,92 @@ impl From<Wait> for ValueWait {
     }
 }
 
+/// `BAREMETAL_GPU_VALUE_WAITS=1` (off by default): a memory-value wait (`Wait32/64BitValueX`,
+/// greater-or-equal, whole word) on a word that lists write (`Write32/64BitValueBottomOfPipeX`) is
+/// made on the GPU instead of holding its segment on the CPU until the value is in memory. The
+/// title's queues wait for each other this way dozens of times a frame (decision 0007); held on the
+/// CPU, each wait is a round trip: the producer's command buffer completes, the pump reads the
+/// value, the consumer is committed and only then starts (~16 ms a hop in s28, 1 Dec). Here the
+/// word is a fence: each list write of it signals the fence after its command buffer, and the
+/// consumer is committed at once with a GPU wait for the reference. The pump still reads memory:
+/// a value that arrives without a signal (written before the word was known, paid on the CPU)
+/// signals the fence from the CPU ([`Title::check_gpu_value_waits`]).
+pub(super) fn gpu_value_waits_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BAREMETAL_GPU_VALUE_WAITS").as_deref() == Ok("1");
+        if on {
+            tracing::info!("memory-value waits on the GPU (BAREMETAL_GPU_VALUE_WAITS)");
+        }
+        on
+    })
+}
+
+/// D3D12 `GREATER_EQUAL`, the only comparison a fence wait can make.
+const VALUE_WAIT_GREATER_EQUAL: u32 = 7;
+/// At most this many words become fences.
+const VALUE_SLOTS_MAX: usize = 4096;
+/// A GPU value wait whose value neither its fence nor memory shows after this long is released
+/// from the CPU and logged as an error: a stuck GPU wait would stall its queue for good, where a
+/// held one only holds (no console behaviour; longer than the pipeline-compile waits).
+const GPU_VALUE_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether a wait compares the whole word (`bytes` 4 or 8) with greater-or-equal.
+fn fence_like(w: &ValueWait) -> bool {
+    let whole = match w.bytes {
+        8 => w.mask == u64::MAX,
+        4 => w.mask & 0xFFFF_FFFF == 0xFFFF_FFFF,
+        _ => false,
+    };
+    whole && w.comparison == VALUE_WAIT_GREATER_EQUAL
+}
+
+/// A memory word lists wait on, as a fence ([`gpu_value_waits_on`]).
+pub(super) struct ValueSlot<B: PresentBackend> {
+    fence: Rc<B::Fence>,
+    bytes: u8,
+    /// The last value a list wrote (or memory held when the word became a slot).
+    last: u64,
+    /// Every list write so far went up; one that did not turns the GPU waits off for the word.
+    rising: bool,
+    /// A list write has signalled the fence: only then is a wait made on the GPU.
+    signalled: bool,
+}
+
+/// A value wait given to the GPU, until its fence or memory shows the value.
+pub(super) struct GpuValueWait<B: PresentBackend> {
+    address: u64,
+    bytes: u8,
+    mask: u64,
+    reference: u64,
+    fence: Rc<B::Fence>,
+    since: std::time::Instant,
+}
+
+/// The values `list` writes (`write_value`: one-byte fills in a row, little endian) at the words
+/// of `slots`, in order.
+fn slot_writes<B: PresentBackend>(list: &NativeList<B>, slots: &HashMap<u64, ValueSlot<B>>) -> Vec<(u64, u64)> {
+    use super::list::Cmd;
+    let cmds = &list.cmds;
+    let mut out = Vec::new();
+    for (i, c) in cmds.iter().enumerate() {
+        let Cmd::Fill { dst, len: 1, .. } = c else { continue };
+        let Some(slot) = slots.get(dst) else { continue };
+        let mut v = 0u64;
+        let whole = (0..usize::from(slot.bytes)).all(|k| match cmds.get(i + k) {
+            Some(Cmd::Fill { dst: d, len: 1, value }) if *d == dst + k as u64 => {
+                v |= u64::from(*value) << (8 * k);
+                true
+            }
+            _ => false,
+        });
+        if whole {
+            out.push((*dst, v));
+        }
+    }
+    out
+}
+
 /// A title list: the recording [`NativeList`] plus the segments cut off it at waits recorded after
 /// commands, each with the waits at its start.
 pub struct TitleList<B: GraphicsBackend> {
@@ -156,6 +242,13 @@ impl<B: GraphicsBackend> TitleList<B> {
     /// A wait recorded at the current position: at the start of the segment if it has no commands
     /// yet, else the segment ends here and the wait starts the next one (state carries over).
     pub fn wait(&mut self, w: Wait) {
+        // Local measurement only, never upstream: `BAREMETAL_EXPERIMENT_SKIP_VALUE_WAITS=1` records no
+        // value wait at all (wrong ordering: the picture may break), to see how much frame time the
+        // CPU-held value waits cost at most before making them GPU-side waits.
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SKIP.get_or_init(|| std::env::var("BAREMETAL_EXPERIMENT_SKIP_VALUE_WAITS").as_deref() == Ok("1")) {
+            return;
+        }
         #[cfg(target_os = "macos")]
         let has_fast = self.fast.segment_has_cmds(self.done.len());
         #[cfg(not(target_os = "macos"))]
@@ -541,6 +634,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// How long a queue head may stay held before its wait is broken (`BAREMETAL_HOLD_LIMIT`,
     /// seconds; unset or `0`, the default, never breaks). See [`Self::pump`].
     pub(super) hold_limit: Option<std::time::Duration>,
+    /// `BAREMETAL_GPU_VALUE_WAITS`: the memory words lists wait on and write, as fences.
+    value_slots: HashMap<u64, ValueSlot<B>>,
+    /// Value waits given to the GPU, until their fence or memory shows the value.
+    gpu_value_waits: Vec<GpuValueWait<B>>,
     pub stats: Stats,
 }
 
@@ -663,6 +760,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             ghosts: HashMap::new(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
+            value_slots: HashMap::new(),
+            gpu_value_waits: Vec::new(),
             #[cfg(target_os = "macos")]
             timer_pump_handoff: Default::default(),
             actions: HashMap::new(),
@@ -840,6 +939,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
+            if gpu_value_waits_on() {
+                for w in &waits {
+                    self.note_value_slot(w);
+                }
+            }
             self.held.push(queue, Item::Segment(Rc::new(list), waits));
         }
         // After the lists: what they wrote into objects that placed views of other formats read.
@@ -848,6 +952,60 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.held.push(queue, Item::Segment(Rc::new(copies), Vec::new()));
         }
         self.pump();
+    }
+
+    /// [`gpu_value_waits_on`]: the word a greater-or-equal wait reads becomes a fence, at the
+    /// value memory holds now; waits on it go to the GPU once a list write has signalled it.
+    fn note_value_slot(&mut self, w: &ValueWait) {
+        if !fence_like(w) || self.value_slots.contains_key(&w.address) || self.value_slots.len() >= VALUE_SLOTS_MAX {
+            return;
+        }
+        let memory = self.host.memory();
+        let now = read_title(&memory, w.address, w.bytes).map_or(0, |v| v & w.mask);
+        match self.host.backend.create_fence(now) {
+            Ok(fence) => {
+                let slot = ValueSlot { fence: Rc::new(fence), bytes: w.bytes, last: now, rising: true, signalled: false };
+                self.value_slots.insert(w.address, slot);
+            }
+            Err(e) => tracing::warn!(error = %e, "a value wait's fence could not be made; it holds on the CPU"),
+        }
+    }
+
+    /// The CPU side of the GPU value waits: one whose fence reached its value is done; one whose
+    /// value is in memory without a signal (a write made before its word was a slot, or paid on
+    /// the CPU) is signalled from here; one that neither shows after [`GPU_VALUE_WAIT_LIMIT`] is
+    /// released from here and logged as an error.
+    fn check_gpu_value_waits(&mut self) {
+        if self.gpu_value_waits.is_empty() {
+            return;
+        }
+        static PAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static BROKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let memory = self.host.memory();
+        let backend = &self.host.backend;
+        self.gpu_value_waits.retain(|w| {
+            if backend.completed(&w.fence) >= w.reference {
+                return false;
+            }
+            match read_title(&memory, w.address, w.bytes).map(|v| v & w.mask) {
+                Some(v) if v >= w.reference => {
+                    backend.signal(&w.fence, v);
+                    let n = PAID.fetch_add(1, Relaxed) + 1;
+                    if n <= 8 || n.is_power_of_two() {
+                        tracing::info!(address = format!("{:#x}", w.address), value = v, paid = n, "GPU value wait: value in memory without a signal, signalled from the CPU");
+                    }
+                    false
+                }
+                _ if w.since.elapsed() >= GPU_VALUE_WAIT_LIMIT => {
+                    backend.signal(&w.fence, w.reference);
+                    let n = BROKEN.fetch_add(1, Relaxed) + 1;
+                    tracing::error!(address = format!("{:#x}", w.address), reference = w.reference, broken = n, "GPU value wait: no value after {:?}; released from the CPU", GPU_VALUE_WAIT_LIMIT);
+                    false
+                }
+                _ => true,
+            }
+        });
     }
 
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head
@@ -968,12 +1126,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn timer_needed(&self) -> bool {
         !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending() || self.host.holds_fills()
+            || !self.gpu_value_waits.is_empty()
     }
 
     /// Work that can become ready without a Metal callback keeps the short retry.
     #[cfg(target_os = "macos")]
     pub(super) fn timer_poll_needed(&self) -> bool {
         self.held.has_polling_head() || !self.unmade.waits.is_empty() || self.host.holds_fills()
+            || !self.gpu_value_waits.is_empty()
     }
 
     /// A timer pass may publish fences without running a queue pump. Failed
@@ -981,6 +1141,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn timer_should_pump(&mut self, submit_imminent: bool) -> bool {
         self.host.holds_fills()
+            || !self.gpu_value_waits.is_empty()
             || (!self.held.is_empty()
                 && self.timer_pump_handoff.should_run(submit_imminent && self.hold_limit.is_none()))
     }
@@ -998,6 +1159,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         // Value writes of a submission that never committed, held for a fence value (#484).
         self.host.pay_held_fills();
+        self.check_gpu_value_waits();
         if self.held.is_empty() {
             return;
         }
@@ -1030,8 +1192,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             retired_epoch,
             queue_fences,
             pending_epochs,
+            value_slots,
+            gpu_value_waits,
             ..
         } = self;
+        // BAREMETAL_GPU_VALUE_WAITS: the slots, read by the GPU-wait test and written by `run`.
+        let gpu_on = gpu_value_waits_on();
+        let slots = std::cell::RefCell::new(std::mem::take(value_slots));
+        let opened: std::cell::RefCell<Vec<GpuValueWait<B>>> = std::cell::RefCell::new(Vec::new());
         let memory = host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
         let fence_of =
@@ -1070,7 +1238,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let trace_heap = super::textures::bake::tracing_heap_draws();
         #[cfg(target_os = "macos")]
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>, waits: Vec<ValueWait>| {
             stats.pieces += 1;
             // A queue the title released while its work was held, or one that could not be made
             // when the work came, is made now: dropped, the work lost its value writes (#532).
@@ -1111,7 +1279,48 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
-            match host.execute(&q, &refs, &[], &signals) {
+            // BAREMETAL_GPU_VALUE_WAITS: the slot words these lists write signal their fences
+            // after the command buffer; the piece's first segment waits for its slots on the GPU.
+            let mut slot_signals: Vec<(Rc<B::Fence>, u64)> = Vec::new();
+            let mut gpu_waits: Vec<(Rc<B::Fence>, u64)> = Vec::new();
+            if gpu_on && !slots.borrow().is_empty() {
+                let mut sl = slots.borrow_mut();
+                for l in &refs {
+                    for (address, value) in slot_writes(l, &sl) {
+                        let Some(s) = sl.get_mut(&address) else { continue };
+                        if !s.rising {
+                            continue;
+                        }
+                        if value <= s.last {
+                            // Memory was ahead when the word became a slot, or the title went back:
+                            // after a signal, the word's waits hold on the CPU from now on.
+                            if s.signalled {
+                                s.rising = false;
+                            }
+                            continue;
+                        }
+                        s.last = value;
+                        s.signalled = true;
+                        slot_signals.push((s.fence.clone(), value));
+                    }
+                }
+                for w in &waits {
+                    if let Some(s) = sl.get(&w.address) {
+                        gpu_waits.push((s.fence.clone(), w.reference));
+                        opened.borrow_mut().push(GpuValueWait {
+                            address: w.address,
+                            bytes: w.bytes,
+                            mask: w.mask,
+                            reference: w.reference,
+                            fence: s.fence.clone(),
+                            since: std::time::Instant::now(),
+                        });
+                    }
+                }
+            }
+            signals.extend(slot_signals.iter().map(|(f, v)| (&**f, *v)));
+            let wait_refs: Vec<(&Rc<B::Fence>, u64)> = gpu_waits.iter().map(|(f, v)| (f, *v)).collect();
+            match host.execute(&q, &refs, &wait_refs, &signals) {
                 Ok(()) => {
                     back.submitted(host, textures, ours);
                     if let Some(named) = executed_named {
@@ -1177,12 +1386,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             actions.remove(&n);
             true
         };
+        let mut gpu_serve = |w: &ValueWait| -> bool {
+            fence_like(w)
+                && slots.borrow().get(&w.address).is_some_and(|s| s.rising && s.signalled && s.bytes == w.bytes)
+        };
         let done = held.pump(&mut World {
             read: &read,
             fence: &fence,
             run: &mut run,
             signal: &mut signal,
+            gpu: if gpu_on { Some(&mut gpu_serve) } else { None },
         });
+        *value_slots = slots.into_inner();
+        gpu_value_waits.extend(opened.into_inner());
+        if done.gpu_waits > 0 {
+            static GPU_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let before = GPU_WAITS.fetch_add(u64::from(done.gpu_waits), std::sync::atomic::Ordering::Relaxed);
+            let after = before + u64::from(done.gpu_waits);
+            if before == 0 || before / 20_000 != after / 20_000 {
+                tracing::info!(gpu_waits = after, slots = value_slots.len(), open = gpu_value_waits.len(), "memory-value waits made on the GPU so far");
+            }
+        }
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]
         for (_, kind, held_for) in &done.released {
