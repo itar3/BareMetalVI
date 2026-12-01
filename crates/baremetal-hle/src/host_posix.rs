@@ -573,7 +573,23 @@ struct ThreadState {
     exit_code: u32,
 }
 
-static HANDLES: LazyLock<Mutex<HashMap<usize, Object>>> = LazyLock::new(Default::default);
+static HANDLES: LazyLock<std::sync::RwLock<HashMap<usize, Object>>> = LazyLock::new(Default::default);
+
+/// The table under the exclusive lock, for the rarer users outside this file.
+fn handles_exclusive() -> std::sync::RwLockWriteGuard<'static, HashMap<usize, Object>> {
+    HANDLES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Handle lookups under a shared lock (`BAREMETAL_HANDLES_RWLOCK=1`), so the title's many threads
+/// signalling and waiting do not queue on the table; off, readers take the exclusive lock as before.
+fn handle_get<R>(handle: *mut c_void, f: impl FnOnce(Option<&Object>) -> R) -> R {
+    static SHARED: LazyLock<bool> = LazyLock::new(|| baremetal_core::env_on("BAREMETAL_HANDLES_RWLOCK"));
+    if *SHARED {
+        f(HANDLES.read().unwrap_or_else(|e| e.into_inner()).get(&(handle as usize)))
+    } else {
+        f(HANDLES.write().unwrap_or_else(|e| e.into_inner()).get(&(handle as usize)))
+    }
+}
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 fn new_handle(object: Object) -> *mut c_void {
@@ -602,7 +618,7 @@ fn new_handle(object: Object) -> *mut c_void {
         }
         tracing::warn!("handle {handle:#x} ({kind}) made at image+ {chain:x?}");
     }
-    lock(&HANDLES).insert(handle, object);
+    HANDLES.write().unwrap_or_else(|e| e.into_inner()).insert(handle, object);
     handle as *mut c_void
 }
 
@@ -622,10 +638,10 @@ pub extern "system" fn CreateEventW(
 }
 
 fn event_of(handle: *mut c_void) -> Option<Arc<Event>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    handle_get(handle, |o| match o {
         Some(Object::Event(e)) => Some(e.clone()),
         _ => None,
-    }
+    })
 }
 
 pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
@@ -678,10 +694,10 @@ pub extern "system" fn ReleaseSemaphore(
     previous: *mut i32,
 ) -> i32 {
     watched(handle as usize, "release", count as u32);
-    let semaphore = match lock(&HANDLES).get(&(handle as usize)) {
+    let semaphore = handle_get(handle, |o| match o {
         Some(Object::Semaphore(s)) => Some(s.clone()),
         _ => None,
-    };
+    });
     let Some(s) = semaphore else {
         tracing::warn!("ReleaseSemaphore on {handle:p}: not a semaphore");
         set_error(ERROR_INVALID_HANDLE);
@@ -719,14 +735,14 @@ pub(crate) enum Waitable {
 
 impl Waitable {
     fn of(handle: *mut c_void) -> Option<Waitable> {
-        match lock(&HANDLES).get(&(handle as usize)) {
+        handle_get(handle, |o| match o {
             Some(Object::Event(e)) => Some(Waitable::Event(e.clone())),
             Some(Object::Thread(t)) => Some(Waitable::Event(t.done.clone())),
             Some(Object::Semaphore(s)) => Some(Waitable::Semaphore(s.clone())),
             Some(Object::Mutex(m)) => Some(Waitable::Mutex(m.clone())),
             Some(Object::Timer(t)) => Some(Waitable::Event(t.event.clone())),
             _ => None,
-        }
+        })
     }
 
     fn wait(&self, timeout: Option<Duration>) -> bool {
@@ -854,7 +870,7 @@ pub extern "system" fn WaitForMultipleObjectsEx(
 }
 
 pub extern "system" fn CloseHandle(handle: *mut c_void) -> i32 {
-    if lock(&HANDLES).remove(&(handle as usize)).is_none() {
+    if HANDLES.write().unwrap_or_else(|e| e.into_inner()).remove(&(handle as usize)).is_none() {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     }
@@ -863,10 +879,7 @@ pub extern "system" fn CloseHandle(handle: *mut c_void) -> i32 {
 
 fn is_current_process(handle: *mut c_void) -> bool {
     handle as isize == -1
-        || matches!(
-            lock(&HANDLES).get(&(handle as usize)),
-            Some(Object::Process)
-        )
+        || handle_get(handle, |o| matches!(o, Some(Object::Process)))
 }
 
 pub extern "system" fn DuplicateHandle(
@@ -897,7 +910,7 @@ pub extern "system" fn DuplicateHandle(
         -1 => Object::Process,
         -2 => Object::Thread(current_thread_object()),
         _ => {
-            let mut handles = lock(&HANDLES);
+            let mut handles = HANDLES.write().unwrap_or_else(|e| e.into_inner());
             let found = if options & DUPLICATE_CLOSE_SOURCE != 0 {
                 handles.remove(&(source_handle as usize))
             } else {
@@ -1015,10 +1028,10 @@ pub extern "system" fn ExitThread(code: u32) -> ! {
 }
 
 fn thread_of(handle: *mut c_void) -> Option<Arc<ThreadObject>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    handle_get(handle, |o| match o {
         Some(Object::Thread(t)) => Some(t.clone()),
         _ => None,
-    }
+    })
 }
 
 /// Where a thread is when Mach stops it should be title code, or it could
