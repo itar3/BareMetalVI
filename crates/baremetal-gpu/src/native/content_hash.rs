@@ -167,3 +167,59 @@ mod tests {
         println!("content_hash {:.2} GB/s, blake3 {:.2} GB/s ({x:x} {y:x})", gbs(fast), gbs(slow));
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod gpu_tests {
+    //! The GPU probe hash (`baremetal_metal::probe_gpu`, step 2b of `BAREMETAL_GPU_TEXTURE_SYNC`)
+    //! against this hash: the same ranges of the same random memory, split in many ways, with some
+    //! ranges read as zeros, must hash alike bit for bit.
+    use super::*;
+
+    #[test]
+    fn the_gpu_probe_hash_equals_the_content_hash() {
+        let Ok(metal) = baremetal_metal::metal::Metal::new() else {
+            eprintln!("no Metal device: skipped");
+            return;
+        };
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mem: Vec<u8> = (0..(1usize << 20)).map(|_| next() as u8).collect();
+        let mut probes = Vec::new();
+        let mut expected = Vec::new();
+        for p in 0..400 {
+            let ranges_n = 1 + (next() % 12) as usize;
+            let mut ranges = Vec::new();
+            let mut h = Hasher::new();
+            for _ in 0..ranges_n {
+                let len = match p % 4 {
+                    0 => 256,
+                    1 => (next() % 64) as usize,
+                    2 => 1 + (next() % 5000) as usize,
+                    _ => 32,
+                };
+                let off = (next() as usize) % (mem.len() - len);
+                let zero = next() % 7 == 0;
+                if zero {
+                    h.update(&vec![0u8; len]);
+                } else {
+                    h.update(&mem[off..off + len]);
+                }
+                ranges.push((off as u64, len as u32, zero));
+            }
+            expected.push(h.finalize().0);
+            probes.push(ranges);
+        }
+        probes.push(Vec::new());
+        expected.push(Hasher::new().finalize().0);
+        let got = metal.probe_hashes_on_gpu(&mem, &probes).expect("GPU probe hashes");
+        for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(g, e, "probe {i}: {:?}", probes[i]);
+        }
+        eprintln!("GPU probe hash: {} probes equal to the content hash", got.len());
+    }
+}
