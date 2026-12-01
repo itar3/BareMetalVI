@@ -9,10 +9,11 @@
 //! TSD base, loads System V argument registers and the stack arguments
 //! (up to 12 integer or pointer arguments), calls, switches GS back and
 //! returns. The result is in `rax`, or `xmm0` for a float, in both ABIs, so
-//! it passes through. Host functions with float or double arguments cannot
-//! be remapped without their signature, so they are written
-//! `extern "win64"` and bound through `baremetal_bridge_win64`, which swaps
-//! GS and nothing else. See [`declare_win64`].
+//! it passes through (kept across a traced stub's logging). Host functions
+//! with float or double arguments cannot be remapped without their
+//! signature, so they are written `extern "win64"` and bound through
+//! `baremetal_bridge_win64`, which swaps GS and nothing else. See
+//! [`declare_win64`].
 //!
 //! **Host to title.** [`call_win64`] puts arguments where the Windows ABI
 //! wants them (four registers, 32 bytes of shadow space, the rest on the
@@ -34,6 +35,11 @@ use super::teb::{self, OFF_HOST_TSD};
 /// The macOS machdep call that sets the calling thread's GS base. Rosetta
 /// implements it; native x86-64 macOS does too.
 pub(crate) const SET_GS_BASE: u32 = 0x300_0003;
+
+/// How far below its `rbp` `baremetal_bridge_to_host` keeps the title's `rcx` (`rdx` is the
+/// next qword up): six pushes and `sub rsp, 0x100`, slot `[rsp + 0x30]`. The thread dump reads
+/// the arguments there (`bridge_frame_keeps_rcx_and_rdx_where_the_dump_reads_them`).
+pub(crate) const RCX_BELOW_RBP: usize = 0x100;
 
 core::arch::global_asm!(
     ".p2align 4",
@@ -115,6 +121,9 @@ core::arch::global_asm!(
     "xor eax, eax",
     "call r13",
     "mov r13, rax",
+    // A float result: `trace_ret` and the GS switch may clobber xmm0 (#492). It is kept
+    // where the stack arguments were: dead now, and `trace_ret` takes none.
+    "movaps [rsp], xmm0",
     "mov qword ptr [r12 + {in_host}], 0",
     "test r14, 1",
     "jz 8f",
@@ -130,6 +139,7 @@ core::arch::global_asm!(
     "mov eax, {set_gs}",
     "syscall",
     "mov rax, r13",
+    "movaps xmm0, [rsp]",
     "movaps xmm6, [rsp + 0x50]",
     "movaps xmm7, [rsp + 0x60]",
     "movaps xmm8, [rsp + 0x70]",
@@ -405,6 +415,14 @@ pub(crate) fn traced_name(context: usize) -> Option<(&'static str, &'static str,
 }
 
 extern "C" fn trace_ret(info: &Traced, hr: i32, this: usize, ret: usize, start: u64, args: *const u64) {
+    // The System V ABI lets this clobber xmm0, and its own code does today (without this, the
+    // #492 test still fails if the stub's save is removed). A guard: in tests xmm0 is always
+    // clobbered here, so the test keeps checking the save if this function stops clobbering it.
+    #[cfg(test)]
+    // SAFETY: overwrites a register the ABI leaves to the callee.
+    unsafe {
+        core::arch::asm!("pcmpeqd xmm0, xmm0", out("xmm0") _)
+    };
     if callbacks_enabled() {
         note_callbacks(info, args);
     }
@@ -904,5 +922,78 @@ pub fn report_callbacks() {
     tracing::warn!("callbacks: {} registered, {yes} called by the host, {} never", map.len(), never.len());
     for line in never {
         tracing::warn!("never called: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn one_and_a_half() -> f64 {
+        1.5
+    }
+
+    /// Calls the Windows x64 function `f` and stores the `xmm0` it returns at `out`.
+    #[unsafe(naked)]
+    extern "win64" fn call_keeping_xmm0(f: usize, out: *mut u64) {
+        core::arch::naked_asm!(
+            "push rbx",
+            "mov rbx, rdx",
+            "sub rsp, 0x20",
+            "call rcx",
+            "movq [rbx], xmm0",
+            "add rsp, 0x20",
+            "pop rbx",
+            "ret",
+        )
+    }
+
+    use std::sync::atomic::AtomicUsize;
+
+    static SEEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+    /// Records the qwords where the thread dump looks for the title's `rcx` and `rdx`.
+    extern "C" fn read_spilled_args() -> usize {
+        // SAFETY: in a host call the TEB holds the bridge's `rbp`, and its frame is below it.
+        unsafe {
+            let rbp = teb::current().add(teb::OFF_IN_HOST_RBP).cast::<usize>();
+            for (i, seen) in SEEN.iter().enumerate() {
+                let at = (rbp.read() - RCX_BELOW_RBP + 8 * i) as *const usize;
+                seen.store(at.read(), Ordering::Relaxed);
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn bridge_frame_keeps_rcx_and_rdx_where_the_dump_reads_them() {
+        let mut block = StubBlock::new(1).unwrap();
+        let target = read_spilled_args as *const () as usize;
+        let stub = block.emit(target, 0, false).unwrap();
+        block.seal().unwrap();
+        // SAFETY: the stub bridges to a host function that ignores its arguments.
+        unsafe { call_win64(stub, &[0x1234, 0x5678]) };
+        let seen = SEEN.each_ref().map(|s| s.load(Ordering::Relaxed));
+        assert_eq!(seen, [0x1234, 0x5678]);
+    }
+
+    #[test]
+    fn traced_import_keeps_a_float_result_in_xmm0() {
+        let context = traced_import("api-ms-win-crt-convert-l1-1-0.dll", "strtod");
+        let mut block = StubBlock::new(1).unwrap();
+        let stub = block
+            .emit(one_and_a_half as *const () as usize, context, false)
+            .unwrap();
+        block.seal().unwrap();
+        let mut out = 0u64;
+        // SAFETY: `call_keeping_xmm0` is a Windows x64 function of two arguments, and the
+        // stub bridges to a host function of none.
+        unsafe {
+            call_win64(
+                call_keeping_xmm0 as *const () as usize,
+                &[stub as u64, (&raw mut out) as u64],
+            )
+        };
+        assert_eq!(f64::from_bits(out), 1.5);
     }
 }

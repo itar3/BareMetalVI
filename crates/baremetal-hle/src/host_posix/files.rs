@@ -15,7 +15,7 @@
 //! returns, which is a legal outcome.
 //!
 //! Not done: the C runtime's file functions (`fopen`, `_wopen`, `_stat64`,
-//! ...), `MoveFileEx`, `GetDiskFreeSpace`, `CreateFile2`, file mappings,
+//! ...), `GetDiskFreeSpace`, `CreateFile2`, file mappings,
 //! share modes and locking, and `dstorage.rs` (see `docs/native-host.md`).
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]

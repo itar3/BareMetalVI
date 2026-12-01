@@ -12,7 +12,7 @@
 //! The C runtime (`api-ms-win-crt-*`) is not here.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2331,17 +2331,26 @@ pub extern "system" fn GetFileTime(
     1
 }
 
-// shortcut: times and attributes are not changed (the host's own stay).
+// shortcut: times and attributes are not changed (the host's own stay), so a read-back after a
+// set returns the old values; each call says so once in the log.
 pub extern "system" fn SetFileTime(
     _handle: *mut c_void,
     _created: *const u64,
     _accessed: *const u64,
     _written: *const u64,
 ) -> i32 {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("SetFileTime changes nothing (shortcut): the host's times stay");
+    }
     1
 }
 
 pub extern "system" fn SetFileAttributesW(_path: *const u16, _attributes: u32) -> i32 {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("SetFileAttributesW changes nothing (shortcut): the host's attributes stay");
+    }
     1
 }
 
@@ -2376,17 +2385,70 @@ pub extern "system" fn GetTempPathW(size: u32, out: *mut u16) -> u32 {
     (text.len() - 1) as u32
 }
 
-pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, _flags: u32) -> i32 {
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// Without `MOVEFILE_REPLACE_EXISTING` an existing destination fails the move with
+/// `ERROR_ALREADY_EXISTS` and nothing moves, as Win32's `MoveFileExW` documents; with it the
+/// destination is replaced. The other flags change nothing here: `MOVEFILE_WRITE_THROUGH` (the
+/// rename is done when the call returns), `MOVEFILE_COPY_ALLOWED` (a move between host volumes
+/// still fails, `ERROR_NOT_SAME_DEVICE`; the drives are folders on one volume in practice),
+/// `MOVEFILE_DELAY_UNTIL_REBOOT` and the rest.
+pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
     let (Some(from), Some(to)) = (files::wide_path(from), files::wide_path(to)) else {
         set_error(ERROR_FILE_NOT_FOUND);
         return 0;
     };
-    match std::fs::rename(&from, &to) {
+    let moved = if flags & MOVEFILE_REPLACE_EXISTING != 0 {
+        std::fs::rename(&from, &to)
+    } else {
+        rename_exclusive(&from, &to)
+    };
+    match moved {
         Ok(()) => 1,
         Err(e) => {
-            set_error(files::win32_error(&e, &from));
+            set_error(match e.kind() {
+                std::io::ErrorKind::AlreadyExists => ERROR_ALREADY_EXISTS,
+                _ => files::win32_error(&e, &from),
+            });
             0
         }
+    }
+}
+
+/// `rename` that fails with `EEXIST` when `to` exists: `renamex_np(RENAME_EXCL)`, so no other
+/// thread can create `to` between a check and the rename. A rename onto the same file under its
+/// one name (a case change on a case-insensitive volume) is allowed, as on Windows; two hard
+/// links to one file are two names, so that is a collision. A volume without exclusive renames
+/// (`ENOTSUP`, exFAT) gets a check, then `rename`.
+fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let c = |p: &std::path::Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (c_from, c_to) = (c(from)?, c(to)?);
+    // SAFETY: two NUL-terminated paths.
+    if unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    // `to` names `from`'s file, which has no other name: `to` is `from` in another case. (POSIX
+    // `rename` between two hard links of one file does nothing and succeeds.)
+    let same_name = || {
+        let id = |p: &std::path::Path| {
+            std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino(), m.nlink()))
+        };
+        matches!((id(from), id(to)), (Ok(a), Ok(b)) if a == b && a.2 == 1)
+    };
+    match e.raw_os_error() {
+        Some(libc::EEXIST) if same_name() => std::fs::rename(from, to),
+        Some(libc::ENOTSUP) if std::fs::symlink_metadata(to).is_ok() && !same_name() => {
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        }
+        Some(libc::ENOTSUP) => std::fs::rename(from, to),
+        _ => Err(e),
     }
 }
 
@@ -2408,18 +2470,59 @@ pub extern "system" fn CreateFile2(
     )
 }
 
+const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x1;
+
+/// `parameters` is a `COPYFILE2_EXTENDED_PARAMETERS` (`dwSize`, `dwCopyFlags`, then the cancel
+/// flag, progress routine and its context) or null. With `COPY_FILE_FAIL_IF_EXISTS` an existing
+/// destination fails the copy with `HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)` and is left alone,
+/// as Win32's `CopyFile2` documents; without it the destination is overwritten. The other copy
+/// flags change nothing, and the progress routine is never called.
 pub extern "system" fn CopyFile2(
     from: *const u16,
     to: *const u16,
-    _parameters: *const c_void,
+    parameters: *const c_void,
 ) -> i32 {
     let (Some(from), Some(to)) = (files::wide_path(from), files::wide_path(to)) else {
         return 0x8007_0002_u32 as i32; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
     };
-    match std::fs::copy(&from, &to) {
-        Ok(_) => 0,
+    let flags = if parameters.is_null() {
+        0
+    } else {
+        // SAFETY: the title's COPYFILE2_EXTENDED_PARAMETERS: `dwSize`, then `dwCopyFlags`.
+        let [size, flags] = unsafe { parameters.cast::<[u32; 2]>().read_unaligned() };
+        // A `dwSize` below 8 is read as no flags (Windows would return E_INVALIDARG).
+        if size >= 8 { flags } else { 0 }
+    };
+    let copied = if flags & COPY_FILE_FAIL_IF_EXISTS != 0 {
+        copy_new(&from, &to)
+    } else {
+        std::fs::copy(&from, &to).map(drop)
+    };
+    match copied {
+        Ok(()) => 0,
         Err(e) => 0x8007_0000_u32 as i32 | files::win32_error(&e, &from) as i32,
     }
+}
+
+/// `std::fs::copy` into a file it creates: `EEXIST` if `to` exists, with no window between a
+/// check and the create (`O_EXCL`). A failed copy removes what it created.
+fn copy_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        // As `std::fs::copy`, which copies only files.
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut destination = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let copied = std::io::copy(&mut source, &mut destination)
+        .and_then(|_| destination.set_permissions(metadata.permissions()));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    copied
 }
 
 pub extern "system" fn CreateHardLinkW(
@@ -3826,5 +3929,121 @@ mod console_mode_tests {
         );
         assert_eq!((got, kind, size), (0, 4, 4));
         assert_eq!(value, crate::modules::xsystem::console_mode(baremetal_gpu::console::current()));
+    }
+}
+
+#[cfg(test)]
+mod file_collision_tests {
+    use super::*;
+
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.to_str().unwrap().encode_utf16().chain([0]).collect()
+    }
+
+    /// `MoveFileExW` replaces an existing destination only with `MOVEFILE_REPLACE_EXISTING`;
+    /// without it the move fails with `ERROR_ALREADY_EXISTS` and both files stay (#497).
+    #[test]
+    fn move_file_ex_replaces_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.dat"), dir.path().join("b.dat"));
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"old").unwrap();
+
+        set_error(0);
+        assert_eq!(MoveFileExW(wide(&a).as_ptr(), wide(&b).as_ptr(), 0), 0);
+        assert_eq!(super::super::GetLastError(), 183, "ERROR_ALREADY_EXISTS");
+        assert_eq!(std::fs::read(&a).unwrap(), b"new");
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+
+        // MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH change nothing about a collision.
+        assert_eq!(MoveFileExW(wide(&a).as_ptr(), wide(&b).as_ptr(), 0xA), 0);
+        assert_eq!(super::super::GetLastError(), 183);
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+
+        assert_eq!(MoveFileExW(wide(&a).as_ptr(), wide(&b).as_ptr(), 0x1), 1);
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+
+        // A free destination needs no flag.
+        let c = dir.path().join("c.dat");
+        assert_eq!(MoveFileExW(wide(&b).as_ptr(), wide(&c).as_ptr(), 0), 1);
+        assert!(!b.exists());
+        assert_eq!(std::fs::read(&c).unwrap(), b"new");
+
+        // A case change is a move onto the same file (on a case-insensitive volume): allowed.
+        let upper = dir.path().join("C.DAT");
+        assert_eq!(MoveFileExW(wide(&c).as_ptr(), wide(&upper).as_ptr(), 0), 1);
+        assert_eq!(std::fs::read(&upper).unwrap(), b"new");
+        assert_eq!(MoveFileExW(wide(&upper).as_ptr(), wide(&c).as_ptr(), 0), 1);
+
+        // Two hard links to one file are two names: a collision, and both stay.
+        let link = dir.path().join("link.dat");
+        std::fs::hard_link(&c, &link).unwrap();
+        set_error(0);
+        assert_eq!(MoveFileExW(wide(&c).as_ptr(), wide(&link).as_ptr(), 0), 0);
+        assert_eq!(super::super::GetLastError(), 183);
+        assert!(c.exists() && link.exists());
+        std::fs::remove_file(&link).unwrap();
+
+        // A missing source is still that, flag or not.
+        set_error(0);
+        assert_eq!(MoveFileExW(wide(&a).as_ptr(), wide(&c).as_ptr(), 0), 0);
+        assert_eq!(super::super::GetLastError(), 2, "ERROR_FILE_NOT_FOUND");
+        assert_eq!(std::fs::read(&c).unwrap(), b"new");
+    }
+
+    /// `COPYFILE2_EXTENDED_PARAMETERS`: `dwSize`, `dwCopyFlags`, then pointers.
+    #[repr(C)]
+    struct CopyParameters {
+        size: u32,
+        flags: u32,
+        cancel: *const i32,
+        progress: *const c_void,
+        context: *const c_void,
+    }
+
+    /// `CopyFile2` with `COPY_FILE_FAIL_IF_EXISTS` leaves an existing destination alone and
+    /// returns `HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)`; without it (or without parameters) it
+    /// overwrites (#497).
+    #[test]
+    fn copy_file2_fails_on_an_existing_file_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.dat"), dir.path().join("b.dat"));
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"old").unwrap();
+        let parameters = |flags| CopyParameters {
+            size: size_of::<CopyParameters>() as u32,
+            flags,
+            cancel: std::ptr::null(),
+            progress: std::ptr::null(),
+            context: std::ptr::null(),
+        };
+        let copy = |p: Option<&CopyParameters>| {
+            let p = p.map_or(std::ptr::null(), |p| std::ptr::from_ref(p).cast());
+            CopyFile2(wide(&a).as_ptr(), wide(&b).as_ptr(), p)
+        };
+
+        let fail = parameters(0x1);
+        assert_eq!(copy(Some(&fail)) as u32, 0x8007_0050, "ERROR_FILE_EXISTS");
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+
+        // A free destination is made.
+        std::fs::remove_file(&b).unwrap();
+        assert_eq!(copy(Some(&fail)), 0);
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+
+        std::fs::write(&b, b"old").unwrap();
+        assert_eq!(copy(Some(&parameters(0))), 0);
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+
+        std::fs::write(&b, b"old").unwrap();
+        assert_eq!(copy(None), 0);
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+
+        // A missing source wins over an existing destination, as before.
+        std::fs::remove_file(&a).unwrap();
+        let missing = copy(Some(&fail)) as u32;
+        assert_eq!(missing, 0x8007_0002, "ERROR_FILE_NOT_FOUND");
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
     }
 }
