@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// Classified before prewarming can release the container.
     #[cfg(target_os = "macos")]
     builder: bool,
+    /// A builder program of the copy shape (`native::bvh_copy_trace`).
+    #[cfg(target_os = "macos")]
+    builder_copy: bool,
     #[cfg(target_os = "macos")]
     ambient: Option<crate::native::ambient::Role>,
     /// Shared source container. Native graphics retains it for rectangle-list translation
@@ -181,11 +184,29 @@ fn prewarm(shader: &Arc<Shader>) {
 /// the same parser as translation. Malformed/unknown containers still get the usual refusal.
 #[cfg(target_os = "macos")]
 fn is_builder_container(bytes: &[u8]) -> bool {
-    use baremetal_shader::{Container, FourCC, NativeProgram};
-    let Ok(c) = Container::parse(bytes) else { return false };
-    c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))
+    builder_container(bytes).0
+}
+
+/// Whether the container holds a BVH builder program, and one of the copy shape (#496). The
+/// translator lists no root views for the builder, so the shape comes from the used descriptors.
+#[cfg(target_os = "macos")]
+fn builder_container(bytes: &[u8]) -> (bool, bool) {
+    use crate::native::list::View;
+    use baremetal_shader::{Container, FourCC, NativeProgram, ResourceType, RootType};
+    let Ok(c) = Container::parse(bytes) else { return (false, false) };
+    let Some(programs) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))
         .and_then(|part| baremetal_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(NativeProgram::is_spilled))
+    else {
+        return (false, false);
+    };
+    let copy = |p: &NativeProgram| {
+        let kind = |k| match k { ResourceType::Srv => View::Srv, ResourceType::Uav => View::Uav, _ => View::Cbv };
+        let used = p.used.iter().filter(|u| u.root == RootType::Descriptor);
+        let views: Vec<(u8, View)> = used.map(|u| (u.slot, kind(u.kind))).collect();
+        crate::native::bvh_copy_trace::is_copy_shape(&views)
+    };
+    let builder = programs.iter().any(NativeProgram::is_spilled);
+    (builder, programs.iter().any(|p| p.is_spilled() && copy(p)))
 }
 
 /// The list of first binds ([`crate::prewarm::FirstBinds`]), read from the cache folder on first use.
@@ -205,6 +226,8 @@ impl Shader {
         let hash = digest.to_hex()[..16].to_owned();
         #[cfg(target_os = "macos")]
         let ambient = crate::native::ambient::role(stage, bytes, &hash);
+        #[cfg(target_os = "macos")]
+        let builder = if stage == "compute" { builder_container(bytes) } else { (false, false) };
         Shader {
             stage,
             hash,
@@ -212,7 +235,9 @@ impl Shader {
             digest: *digest.as_bytes(),
             size: bytes.len(),
             #[cfg(target_os = "macos")]
-            builder: stage == "compute" && is_builder_container(bytes),
+            builder: stage == "compute" && builder.0,
+            #[cfg(target_os = "macos")]
+            builder_copy: stage == "compute" && builder.1,
             #[cfg(target_os = "macos")]
             ambient,
             #[cfg(any(windows, test, target_os = "macos"))]
@@ -613,6 +638,8 @@ struct Pipeline {
     shaders: Vec<Arc<Shader>>,
     #[cfg(target_os = "macos")]
     builder: bool,
+    #[cfg(target_os = "macos")]
+    builder_copy: bool,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
@@ -629,6 +656,12 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 #[cfg(target_os = "macos")]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+/// Whether this pipeline is a builder program of the copy shape (`native::bvh_copy_trace`).
+#[cfg(target_os = "macos")]
+pub(crate) fn is_builder_copy(this: This) -> bool {
+    !this.is_null() && pipeline(this).builder_copy
 }
 
 #[cfg(target_os = "macos")]
@@ -910,6 +943,8 @@ fn hand_out(
         graphics,
         #[cfg(target_os = "macos")]
         builder: matches!(shaders.as_slice(), [shader] if shader.builder),
+        #[cfg(target_os = "macos")]
+        builder_copy: matches!(shaders.as_slice(), [shader] if shader.builder_copy),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1487,11 +1522,10 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null() && object::refs(this) == 1 {
+    object::release_boxed_with::<Pipeline>(this, |_| {
+        #[cfg(target_os = "macos")]
         crate::native::glue::pipeline_released(this);
-    }
-    object::release_boxed::<Pipeline>(this)
+    })
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.
@@ -2021,6 +2055,47 @@ mod pieces_tests {
             assert_eq!(release(out), 0);
         }
         assert!(!is_builder(std::ptr::null()));
+    }
+
+    /// A root-descriptor record of the test container: `kind` (0 SRV, 3 UAV) in root parameter
+    /// `slot`, at user data `user_data`.
+    fn descriptor(kind: u8, slot: u8, user_data: u8) -> [u8; 32] {
+        let mut r = [0u8; 32];
+        r[0] = 0x41;
+        r[4..6].copy_from_slice(&[kind, 1]);
+        r[20..23].copy_from_slice(&[4, user_data, slot]);
+        r
+    }
+
+    /// The BVH builder's copy programs (#496) take a root SRV in parameter 0, a root UAV in
+    /// parameter 1 and root constants: the tag comes from the descriptors the program uses, since
+    /// the translation lists no root views for programs that read title memory.
+    #[test]
+    fn a_builder_program_of_the_copy_shape_is_tagged() {
+        let mut constants = [0u8; 32];
+        constants[0] = 0x41;
+        constants[4..6].copy_from_slice(&[2, 0]);
+        constants[16] = 4;
+        constants[20..23].copy_from_slice(&[4, 20, 2]);
+        let copy = container_of(&[0xBF81_0000], &[descriptor(0, 0, 16), descriptor(3, 1, 18), constants]);
+        assert_eq!(builder_container(&copy), (true, true));
+        let shader = shader("compute", &copy);
+        assert!(shader.builder && shader.builder_copy);
+        let mut out = std::ptr::null();
+        assert_eq!(hand_out(vec![shader.clone()], None, &PIPELINE_IIDS[0], &mut out), object::S_OK);
+        assert!(is_builder(out) && is_builder_copy(out));
+        assert_eq!(release(out), 0);
+        assert!(!is_builder_copy(std::ptr::null()));
+        // Two writable views (the builder's node writers' shape) or the views swapped: a builder
+        // program, not a copy.
+        let two_uavs = container_of(&[0xBF81_0000], &[descriptor(3, 0, 16), descriptor(3, 1, 18), constants]);
+        assert_eq!(builder_container(&two_uavs), (true, false));
+        let swapped = container_of(&[0xBF81_0000], &[descriptor(3, 0, 16), descriptor(0, 1, 18), constants]);
+        assert_eq!(builder_container(&swapped), (true, false));
+        // The copy shape without the builder's spilled parameters is not the builder's.
+        let low = container_of(&[0xBF81_0000], &[descriptor(0, 0, 0), descriptor(3, 1, 2)]);
+        assert_eq!(builder_container(&low), (false, false));
+        assert_eq!(builder_container(b"malformed"), (false, false));
     }
 
     /// On the native host's path (the container made from the title's pieces, translated with

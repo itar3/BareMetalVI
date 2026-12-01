@@ -96,7 +96,7 @@ memory and whether a placed view there shares its host texture.
   it also clears the entries of cold heap-shown copies once their last table-named submission
   retired, and heap-indexed reads name no table. Its sharing of identical textures by pool
   offset would lower memory under any rule.
-* `BAREMETAL_PLACED_AT_ONCE=keep` (pragya #539) keeps a rewritten slot's old view until the new
+* A placed-at-once switch (pragya #539) kept a rewritten slot's old view until the new
   texture is ready. The native host makes and registers a placed texture when the record is
   mirrored and uploads it before the work that reads it runs, so it has no such gap; its nulls
   come from covered-clear and the budget, which `BAREMETAL_BAKE_SOURCES` answers for the draws it

@@ -143,6 +143,23 @@ mod tests {
     }
 
     #[test]
+    fn enabling_stencil_does_not_inherit_inactive_back_masks() {
+        let mut image = [0; 64];
+        let blend = 0xd0 / 4;
+        image[1] = 4;
+        image[blend..blend + 8].fill(0x8000_0000);
+        image[blend + 8] = u32::MAX;
+        image[blend - 6] = 0x80; // BACKFACE_ENABLE is set while stencil is disabled.
+        image[blend - 4] = 0x0000_ff00;
+        image[blend - 3] = 0x0000_ff00;
+        let reset = record(0, &[0, 0, 8, 1, 0xffff, 1, 1, 3, 8, 1, 1, 3, 8]);
+        let mut graphics = Graphics::guess_from(&image);
+        assert!(graphics.stencil().is_none());
+        assert!(apply(&mut graphics, &reset).is_empty());
+        assert_eq!(graphics.stencil().unwrap().back_masks, (0xff, 0xff));
+    }
+
+    #[test]
     fn raster_record_sets_culling() {
         let mut g = Graphics::default();
         // Solid, no culling, front counter-clockwise, depth clip.

@@ -10,7 +10,7 @@ The current host uses upstream's shared texture copies, covered-placement releas
 budget (`BAREMETAL_METAL_TEXTURE_BUDGET_MB`), including its R9G9B9E5 view over an R32_UINT object
 (widened since: "Interior lighting after the merge" above).
 The earlier `aliases`/`owns_placed` owner-selection mechanism, reverse-realization takeover,
-placed overlap rule A, `BAREMETAL_PLACED_OVERLAP`, `BAREMETAL_PLACED_IDLE` and the separate
+placed overlap rule A, the overlap and idle switches and the separate
 `texture memory:` line are retired. The historical notes below describe their experiments;
 upstream's budget trace describes current retention. `forget_resource` retains heap entries
 as upstream does; `release_resource` and budget eviction clear entries at their own boundary.
@@ -146,7 +146,7 @@ Their full mesh and amplification reflection, output linking, consecutive output
 mesh and amplification bytes and root layouts. Upstream's `metal::within`,
 `Archive::mesh` and `compile_mesh` now own off-frame compilation, archive lookup/add, the
 60-second compile deadline and remembered compiler crashes. The separate
-`mesh_pipeline_state` timeout, `BAREMETAL_PIPELINE_TIMEOUT_S` and per-run archive writer are
+`mesh_pipeline_state` timeout, the per-pipeline timeout switch and per-run archive writer are
 retired. A timeout alone is refused for the run; upstream remembers a reported compiler crash,
 including one reported after the deadline. Existing per-run archive files are no longer read.
 
@@ -176,8 +176,8 @@ refusals now retain `MeshRefusal::OverLimit`, so dispatch counters keep the spec
 3D compute image checks (2026-11-27): `native/volume_tests.rs` assembles synthetic GFX10 programs with 4 x 4 x 4 threads in wave64 and 3 x 2 x 3 groups, checking every texel of 12 x 8 x 12 title textures in DXGI 24, 26, 42 and 10. Stores use xyz-dependent values; SRV and UAV loads and point `image_sample_lz` at texel centres read CPU-uploaded volumes into a raw buffer, independently of image stores, including mip-1 views and preservation of mip 0. Code inspection found that object TEXTURE3D views bypassed mip decoding (now shared with placed views), while image loads/stores always annotated float components even for integer storage (now selected from the existing per-view format-kind bits, with integer DXIL operations for UINT/SINT and distinct cached handles for each component type). R32_UINT sampling is included as a diagnostic value test but still uses the existing float-typed sample lowering; its result needs the coordinator's GPU run. The 3D DXIL resource kind, xyz lowering, Metal type/depth, and whole-mip backend transfers already preserve depth; no MSC texture-type override was found. FirstWSlice/WSize are not array layers: W sub-ranges remain unsupported and expose the full selected 3D mip, covered by descriptor tests rather than a misleading sub-range GPU test. The flow tracer previously allocated one slice for a whole-volume backend read, which was rejected and left a zero-filled buffer; compute snapshots also copied only one slice into a 2D texture. Late statistics and snapshots now include every level-0 depth slice, print `depth N`, use the full-volume slice pitch/copy depth, and skip volumes exceeding `1 << 22` texels. GPU execution is pending; the diagnostic zero buffer alone does not establish that the volume store failed.
 
 Historical placed texture reclamation, retired at b998bb65 (2026-11-27): `texture memory:` beside the 64-frame draw counters reports tracked placed/object/target counts and `info.size` host-byte estimates, aliases, tracked placed title-range sum/union/overlap, pending descriptions, overlap/idle releases and bytes, idle re-realizations and bytes, and `ping_pong` (these estimates exclude Metal padding and in-flight retains).
-`BAREMETAL_PLACED_OVERLAP=0` disables the default overlap-reuse guess: a different-start placement retires intersecting placed copies through a sorted coverage index, preserving owners and same-owner aliases; reverse displacement exempts that pair, with 4096 recent displacements retained and up to 4096 persistent exemptions (only exhaustion of the exemption budget stops overlap eviction), and forgetting a resource now nulls its retained heap views and drops mirror stamps, including the old same-address path.
-`BAREMETAL_PLACED_IDLE=<frames>` optionally evicts non-target placed copies after more than that many presented frames without a bound draw/dispatch table reaching them (unset: off); cached per-resource frame cells avoid rehashing unchanged records, and queued bound tables restore evicted descriptions and upload their bytes before execution, including records copied without another device view call.
+A retired switch disabled the default overlap-reuse guess: a different-start placement retires intersecting placed copies through a sorted coverage index, preserving owners and same-owner aliases; reverse displacement exempts that pair, with 4096 recent displacements retained and up to 4096 persistent exemptions (only exhaustion of the exemption budget stops overlap eviction), and forgetting a resource now nulls its retained heap views and drops mirror stamps, including the old same-address path.
+Another retired switch optionally evicted non-target placed copies after more than that many presented frames without a bound draw/dispatch table reaching them (unset: off); cached per-resource frame cells avoid rehashing unchanged records, and queued bound tables restore evicted descriptions and upload their bytes before execution, including records copied without another device view call.
 
 ## Follow-ups to the integration at b998bb65
 

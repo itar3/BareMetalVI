@@ -1,8 +1,18 @@
-// Optional AppKit overlay. All methods run on the window's main thread.
+// AppKit overlays. The window updates them on its main thread.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
 #import <sys/resource.h>
 #import <sys/sysctl.h>
+
+void bm_prewarm_colors(NSAppearance *appearance, CALayer *track, CALayer *fill, CATextLayer *text) {
+    [appearance performAsCurrentDrawingAppearance:^{
+        CGColorRef foreground = NSColor.labelColor.CGColor;
+        text.foregroundColor = foreground;
+        fill.backgroundColor = foreground;
+        track.backgroundColor = NSColor.separatorColor.CGColor;
+    }];
+}
 
 static NSString *hardware(const char *key) {
     char value[256] = {0};

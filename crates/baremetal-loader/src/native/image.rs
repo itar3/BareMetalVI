@@ -792,7 +792,7 @@ mod tests {
         let events: Vec<(u32, u8, u8)> = log[..total]
             .iter()
             .map(|&w| (w >> 16, (w >> 8) as u8, w as u8))
-            .filter(|&(_, id, _)| matches!(id, 0xA | 0xB | 0xC | 0xD))
+            .filter(|&(_, id, _)| matches!(id, 0xA..=0xD))
             .collect();
 
         // DLL A was silenced before registration, so zero 0xA events fired;
@@ -892,7 +892,7 @@ mod tests {
             0x4D, 0x89, 0x10, // +26: mov [r8], r10
             0xC3, // +29: ret
         ];
-        text[0x00..0x00 + fn0.len()].copy_from_slice(&fn0);
+        text[..fn0.len()].copy_from_slice(&fn0);
         text[0x40..0x40 + fn1.len()].copy_from_slice(&fn1);
         text[0x80..0x80 + fn2.len()].copy_from_slice(&fn2);
         text[0xC0..0xC0 + fn3.len()].copy_from_slice(&fn3);

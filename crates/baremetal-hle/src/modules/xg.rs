@@ -150,16 +150,19 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
     };
-    let texture = Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array),
-        mips: u32::from(desc.mips),
-        format: desc.format,
-        samples: desc.samples.max(1),
-        swizzle,
-    })
+    let texture = Texture::new_for(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array),
+            mips: u32::from(desc.mips),
+            format: desc.format,
+            samples: desc.samples.max(1),
+            swizzle,
+        },
+        baremetal_gpu::console::current().texture_pipes(),
+    )
     .ok()?;
     // The layout struct has room for 15 mips.
     (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
@@ -673,6 +676,16 @@ mod tests {
         assert_eq!(bit, 0);
         assert_eq!(offset(c, 0, 0, 128, 0, 0, 0, std::ptr::null_mut()), 0);
         slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+    }
+
+    #[test]
+    fn texture_computer_uses_series_x_pipes_by_default() {
+        type Offset = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        let c = create(&desc(256, 256, 1, 41, 0x11b));
+        let offset: Offset = slot(c, 6);
+        let actual = offset(c, 0, 0, 21, 57, 0, 0, std::ptr::null_mut());
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        assert_eq!(actual, 0x4554);
     }
 
     #[test]

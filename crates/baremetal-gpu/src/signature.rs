@@ -78,7 +78,6 @@ pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
 
 /// What one `ExecuteIndirect` record does, for the signatures the native host runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum Command {
     /// `D3D12_DRAW_ARGUMENTS`, 16 bytes.
     Draw,
@@ -114,7 +113,6 @@ const DISPATCH_THREADS: u32 = 0x20;
 /// buffers, or a `DISPATCH_L2` whose flags make its counts threads (the gate reads them as groups;
 /// the title's signatures pass no flags). Its other flags (wave32, cache and ordering hints) leave
 /// the record as it is; a wave32 program says so in its own header.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn command(stride: u32, arguments: &[[u32; 4]]) -> Option<Command> {
     let command = match arguments {
         [[0, ..]] => Command::Draw,

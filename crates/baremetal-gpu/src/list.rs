@@ -511,11 +511,10 @@ extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) 
     object::answer(ALLOCATOR, iid, found, out)
 }
 extern "system" fn allocator_release(this: This) -> u32 {
-    #[cfg(not(windows))]
-    if !this.is_null() && object::refs(this) == 1 {
+    object::release_boxed_with::<Allocator>(this, |_| {
+        #[cfg(not(windows))]
         allocator_frees(this as usize);
-    }
-    object::release_boxed::<Allocator>(this)
+    })
 }
 /// Commands are recorded elsewhere; what lists recorded with it handed out (upload memory) goes.
 extern "system" fn allocator_reset(this: This) -> HRESULT {
@@ -542,33 +541,33 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
-    // A queue may still hold some of its host lists; they are its own, and
-    // the last of them takes what the list owned.
-    #[cfg(windows)]
-    if !this.is_null() && object::refs(this) == 1 {
-        // SAFETY: the title passes one of our lists.
-        let list = unsafe { &*this.cast::<List>() };
-        let held = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().rfind(|h| std::sync::Arc::strong_count(h) > 1).cloned();
-        if held.is_some() {
-            EARLY_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::debug!("a list released while a queue still holds part of it: that part runs on its own");
-            let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-            leave(held, uploads, state);
+    object::release_boxed_with::<List>(this, |list| {
+        // A queue may still hold some of its host lists; they are its own, and
+        // the last of them takes what the list owned.
+        #[cfg(windows)]
+        {
+            let held = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().rfind(|h| std::sync::Arc::strong_count(h) > 1).cloned();
+            if held.is_some() {
+                EARLY_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::debug!("a list released while a queue still holds part of it: that part runs on its own");
+                let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+                let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+                leave(held, uploads, state);
+            }
         }
-    }
-    #[cfg(not(windows))]
-    if !this.is_null() && object::refs(this) == 1 {
-        // SAFETY: the title passes one of our lists.
-        let list = unsafe { &*this.cast::<List>() };
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        give_to_allocator(list.allocator.load(std::sync::atomic::Ordering::Relaxed), uploads);
-    }
-    // Its recording holds `Rc`s of the native host: dropped under the host's lock.
-    #[cfg(target_os = "macos")]
-    return crate::native::glue::locked(|| object::release_boxed::<List>(this));
-    #[cfg(not(target_os = "macos"))]
-    return object::release_boxed::<List>(this);
+        #[cfg(not(windows))]
+        {
+            let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+            give_to_allocator(list.allocator.load(std::sync::atomic::Ordering::Relaxed), uploads);
+        }
+        // Its recording holds `Rc`s of the native host: dropped under the host's lock.
+        // Uploads were moved out above so `Upload::drop` never runs under `TITLE`.
+        #[cfg(target_os = "macos")]
+        crate::native::glue::locked(|| {
+            let recording = std::mem::take(&mut *list.native.lock().unwrap_or_else(|e| e.into_inner()));
+            drop(recording);
+        });
+    })
 }
 extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
@@ -3001,5 +3000,160 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// Teardown on `Release` must run only after the atomic `1 -> 0` decrement,
+    /// never while `refs` is still live (otherwise a racing `AddRef` keeps a
+    /// torn-down object alive).
+    #[cfg(not(windows))]
+    #[test]
+    fn allocator_release_tears_down_only_after_last_ref_decrement() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static SEEN_REFS: AtomicU32 = AtomicU32::new(u32::MAX);
+        fn probe_free(at: *mut u8) {
+            let allocator: This = at.cast();
+            let current = crate::object::refs(allocator);
+            SEEN_REFS.store(current, Ordering::SeqCst);
+            if current != 0 {
+                // The object is still alive: a concurrent `AddRef` keeps it
+                // alive past the teardown that already freed its uploads.
+                crate::object::add_ref(allocator);
+            }
+        }
+
+        SEEN_REFS.store(u32::MAX, Ordering::SeqCst);
+        let mut allocator = std::ptr::null();
+        assert_eq!(
+            create_allocator(std::ptr::null(), 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        give_to_allocator(
+            allocator as usize,
+            vec![Upload {
+                block: Vec::new(),
+                graphics: Some((allocator.cast_mut().cast(), probe_free)),
+            }],
+        );
+        let release = slot::<extern "system" fn(This) -> u32>(allocator, 0x10);
+        let remaining = release(allocator);
+        let seen = SEEN_REFS.load(Ordering::SeqCst);
+        if remaining > 0 {
+            // Release the extra reference taken during the buggy teardown so the
+            // allocator box is not leaked if the assertion below fails.
+            assert_eq!(release(allocator), 0);
+        }
+        assert_eq!(
+            seen, 0,
+            "allocator teardown ran while refs was still {seen} (remaining after Release: {remaining})"
+        );
+        assert_eq!(remaining, 0);
+    }
+
+    /// Two threads concurrently releasing the last two references of a list or
+    /// allocator must still run teardown once on the `1 -> 0` transition
+    /// (neither skipping teardown when both observe `refs == 2`).
+    #[cfg(not(windows))]
+    #[test]
+    fn concurrent_list_and_allocator_release_always_runs_teardown() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        fn count_free(_: *mut u8) {
+            FREED.fetch_add(1, Ordering::SeqCst);
+        }
+
+        const ROUNDS: usize = 500;
+        let start = Barrier::new(2);
+        let done = Barrier::new(2);
+        let target = AtomicUsize::new(0);
+        let worker_ret = AtomicU32::new(u32::MAX);
+        let mut failure: Option<String> = None;
+
+        std::thread::scope(|s| {
+            s.spawn(|| loop {
+                start.wait();
+                let ptr = target.load(Ordering::Acquire);
+                if ptr == 0 {
+                    break;
+                }
+                let obj = ptr as This;
+                let release = slot::<extern "system" fn(This) -> u32>(obj, 0x10);
+                worker_ret.store(release(obj), Ordering::Release);
+                done.wait();
+            });
+
+            for round in 0..ROUNDS {
+                FREED.store(0, Ordering::SeqCst);
+                let null = std::ptr::null();
+                let mut allocator = null;
+                assert_eq!(
+                    create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+                    S_OK
+                );
+                let mut list = null;
+                assert_eq!(
+                    create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+                    S_OK
+                );
+                // SAFETY: `list` is one of our lists.
+                unsafe { &(*list.cast::<List>()).uploads }
+                    .lock()
+                    .unwrap()
+                    .push(Upload {
+                        block: Vec::new(),
+                        graphics: Some((std::ptr::null_mut(), count_free)),
+                    });
+                assert_eq!(crate::object::add_ref(list), 2);
+                assert_eq!(crate::object::add_ref(allocator), 2);
+
+                // Race the final two `Release` calls on `list`.
+                target.store(list as usize, Ordering::Release);
+                let list_release_fn = slot::<extern "system" fn(This) -> u32>(list, 0x10);
+                start.wait();
+                let main_ret = list_release_fn(list);
+                done.wait();
+                let mut rets = [main_ret, worker_ret.load(Ordering::Acquire)];
+                rets.sort_unstable();
+                assert_eq!(rets, [0, 1]);
+                let freed_after_list = FREED.load(Ordering::SeqCst);
+                if freed_after_list != 0 {
+                    // Clean up the allocator before failing.
+                    let alloc_rel = slot::<extern "system" fn(This) -> u32>(allocator, 0x10);
+                    assert_eq!(alloc_rel(allocator), 1);
+                    assert_eq!(alloc_rel(allocator), 0);
+                    failure = Some(format!(
+                        "round {round}: list upload was dropped on list Release instead of handed to allocator (freed={freed_after_list})"
+                    ));
+                    break;
+                }
+
+                // Race the final two `Release` calls on `allocator`.
+                target.store(allocator as usize, Ordering::Release);
+                let alloc_release_fn = slot::<extern "system" fn(This) -> u32>(allocator, 0x10);
+                start.wait();
+                let main_ret = alloc_release_fn(allocator);
+                done.wait();
+                let mut rets = [main_ret, worker_ret.load(Ordering::Acquire)];
+                rets.sort_unstable();
+                assert_eq!(rets, [0, 1]);
+                let freed_after_alloc = FREED.load(Ordering::SeqCst);
+                if freed_after_alloc != 1 {
+                    allocator_frees(allocator as usize);
+                    failure = Some(format!(
+                        "round {round}: allocator teardown was skipped on concurrent Release (freed={freed_after_alloc})"
+                    ));
+                    break;
+                }
+            }
+
+            target.store(0, Ordering::Release);
+            start.wait();
+        });
+
+        if let Some(msg) = failure {
+            panic!("{msg}");
+        }
     }
 }

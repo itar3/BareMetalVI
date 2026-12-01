@@ -36,8 +36,9 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     );
     let threads = jobs.unwrap_or_else(cores);
     let started = Instant::now();
-    let ([cached, translated, refused, damaged, _], _) =
-        translate(&files, threads, true, &Progress::new(), false);
+    let ([cached_ok, translated, refused, damaged, cached_refused], _) =
+        translate(&files, threads, true, &Progress::new(), false, &[]);
+    let cached = cached_ok + cached_refused;
     println!("cache        {}", cache.display());
     println!(
         "containers   {} in {:.1} s: {cached} already cached, {translated} translated, {refused} refused, {damaged} damaged",
@@ -99,6 +100,173 @@ fn cores() -> usize {
 /// list per run if that ever matters.
 const RECENT: Duration = Duration::from_secs(6 * 3600);
 
+const SIZE_LIMITS_KIB: [u64; 8] = [16, 32, 64, 96, 112, 128, 160, u64::MAX];
+
+#[derive(Clone, Copy)]
+struct TranslationJob {
+    index: usize,
+    group: usize,
+    representative: bool,
+}
+
+struct TranslationGroup {
+    class: usize,
+    remaining: usize,
+    estimated_misses_left: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Timings {
+    total: Duration,
+    samples: usize,
+}
+
+impl Timings {
+    fn record(&mut self, elapsed: Duration) {
+        self.total += elapsed;
+        self.samples += 1;
+    }
+
+    fn mean(self) -> Option<f64> {
+        (self.samples != 0).then(|| self.total.as_secs_f64() / self.samples as f64)
+    }
+}
+
+struct TranslationEta {
+    groups: Vec<TranslationGroup>,
+    cached: Timings,
+    translated: [Timings; SIZE_LIMITS_KIB.len()],
+    representative: [Timings; SIZE_LIMITS_KIB.len()],
+    pending_representatives: [usize; SIZE_LIMITS_KIB.len()],
+    workers: usize,
+}
+
+impl TranslationEta {
+    /// Probe early and late entries of each size so a partial cache can differ across the queue.
+    /// Start representative misses first to learn the costs on this machine. All other jobs keep
+    /// their original order. The probes are ordinary translations and count toward completion.
+    fn plan(
+        sizes: &[u64],
+        workers: usize,
+        cached: impl Fn(usize) -> bool,
+    ) -> (Vec<TranslationJob>, Self) {
+        let mut by_size: [Vec<usize>; SIZE_LIMITS_KIB.len()] = std::array::from_fn(|_| Vec::new());
+        for (index, size) in sizes.iter().enumerate() {
+            let class = SIZE_LIMITS_KIB.partition_point(|limit| size / 1024 >= *limit);
+            by_size[class].push(index);
+        }
+        let mut groups = Vec::new();
+        let mut jobs = vec![
+            TranslationJob {
+                index: 0,
+                group: 0,
+                representative: false
+            };
+            sizes.len()
+        ];
+        let mut probes: [Vec<usize>; SIZE_LIMITS_KIB.len()] = std::array::from_fn(|_| Vec::new());
+        for (class, indices) in by_size.into_iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            for chunk in indices.chunks(indices.len().div_ceil(4)) {
+                let samples = chunk.len().min(4);
+                let misses = (0..samples)
+                    .map(|sample| chunk[(2 * sample + 1) * chunk.len() / (2 * samples)])
+                    .filter(|&index| !cached(index));
+                let before = probes[class].len();
+                probes[class].extend(misses);
+                let misses = probes[class].len() - before;
+                for &index in chunk {
+                    jobs[index] = TranslationJob {
+                        index,
+                        group: groups.len(),
+                        representative: false,
+                    };
+                }
+                groups.push(TranslationGroup {
+                    class,
+                    remaining: chunk.len(),
+                    estimated_misses_left: chunk.len() as f64 * misses as f64 / samples as f64,
+                });
+            }
+            for &index in &probes[class] {
+                jobs[index].representative = true;
+            }
+        }
+
+        let mut early = vec![false; jobs.len()];
+        let mut ordered = Vec::with_capacity(jobs.len());
+        for fraction in [1, 3, 5, 7] {
+            for probes in probes.iter().rev().filter(|probes| !probes.is_empty()) {
+                let index = probes[fraction * probes.len() / 8];
+                if !early[index] {
+                    ordered.push(jobs[index]);
+                    early[index] = true;
+                }
+            }
+        }
+        ordered.extend(jobs.into_iter().filter(|job| !early[job.index]));
+
+        (
+            ordered,
+            Self {
+                groups,
+                cached: Timings::default(),
+                translated: Default::default(),
+                representative: Default::default(),
+                pending_representatives: probes.map(|probes| probes.len()),
+                workers,
+            },
+        )
+    }
+
+    fn complete(&mut self, job: TranslationJob, hit: Option<bool>, elapsed: Duration) {
+        let group = &mut self.groups[job.group];
+        group.remaining -= 1;
+        if job.representative {
+            self.pending_representatives[group.class] -= 1;
+        }
+        match hit {
+            Some(true) => self.cached.record(elapsed),
+            Some(false) => {
+                group.estimated_misses_left = (group.estimated_misses_left - 1.0).max(0.0);
+                self.translated[group.class].record(elapsed);
+                if job.representative {
+                    self.representative[group.class].record(elapsed);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn seconds(&self) -> Option<u64> {
+        let mut worker_seconds = 0.0;
+        for group in self.groups.iter().filter(|group| group.remaining != 0) {
+            let remaining = group.remaining as f64;
+            // Completed hits do not predict the next jobs: they finish before slower misses.
+            let misses = group.estimated_misses_left.min(remaining);
+            let hits = remaining - misses;
+            if hits > 0.0 {
+                worker_seconds += hits * self.cached.mean()?;
+            }
+            if misses > 0.0 {
+                let class = group.class;
+                let time = self.representative[class].mean().or_else(|| {
+                    let ordinary = self.translated[class];
+                    if ordinary.samples >= 2 || self.pending_representatives[class] == 0 {
+                        ordinary.mean()
+                    } else {
+                        None
+                    }
+                })?;
+                worker_seconds += misses * time;
+            }
+        }
+        Some((worker_seconds / self.workers as f64).ceil() as u64)
+    }
+}
+
 /// Where the prewarm before the title is, for the window: the step (0 none, 1 translating, 2
 /// compiling compute pipelines), how many of how many are done, how many were refused, since when.
 pub struct Progress {
@@ -106,14 +274,12 @@ pub struct Progress {
     total: AtomicUsize,
     done: AtomicUsize,
     refused: AtomicUsize,
+    translation: Mutex<Option<TranslationEta>>,
     since: Mutex<Option<Instant>>,
-    /// `(when, done)` every [`SAMPLE`], back to [`WINDOW`]: the time left follows the recent rate.
+    /// `(when, done)` every [`SAMPLE`], back to [`WINDOW`], for the compute pipeline ETA.
     marks: Mutex<VecDeque<(Instant, usize)>>,
 }
 
-/// The first shaders of a cold cache are the big ones (17 to 95 s each, about 4 a second against
-/// about 150 later, 29/11): a rate averaged from the start overstates the time left for minutes,
-/// then collapses, which read as the warm-up speeding up when the window came to the front.
 const SAMPLE: Duration = Duration::from_secs(5);
 const WINDOW: Duration = Duration::from_secs(30);
 
@@ -126,25 +292,46 @@ impl Progress {
             total: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
+            translation: Mutex::new(None),
             since: Mutex::new(None),
             marks: Mutex::new(VecDeque::new()),
         }
     }
 
-    fn start(&self, step: usize, total: usize) {
-        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    fn start(&self, step: usize, total: usize, translation: Option<TranslationEta>) {
+        let mut since = self.since.lock().unwrap_or_else(|e| e.into_inner());
         self.marks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.done.store(0, Ordering::Relaxed);
         self.refused.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
+        *self.translation.lock().unwrap_or_else(|e| e.into_inner()) = translation;
         self.step.store(step, Ordering::Relaxed);
+        *since = Some(Instant::now());
     }
 
     /// What to show, and how far along the bar is (0 to 1); `None` when nothing is being prepared.
     pub fn shown(&self) -> Option<(String, f64)> {
-        let elapsed = (*self.since.lock().unwrap_or_else(|e| e.into_inner()))?.elapsed();
+        let since = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        let elapsed = (*since)?.elapsed();
         let [step, done, total, refused] =
             [&self.step, &self.done, &self.total, &self.refused].map(|a| a.load(Ordering::Relaxed));
+        let remaining = total.saturating_sub(done);
+        if step == 1 {
+            let translation = self.translation.lock().unwrap_or_else(|e| e.into_inner());
+            let eta = translation.as_ref()?;
+            let finishing = remaining <= eta.workers;
+            let left = if finishing { None } else { eta.seconds() };
+            return progress_text(step, done, total, refused, left).map(|(mut text, fraction)| {
+                if remaining != 0 && left.is_none() {
+                    text += if finishing {
+                        ", finishing last shaders"
+                    } else {
+                        ", estimating time"
+                    };
+                }
+                (text, fraction)
+            });
+        }
         let now = Instant::now();
         let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
         if marks.back().is_none_or(|m| now - m.0 >= SAMPLE) {
@@ -155,20 +342,36 @@ impl Progress {
             marks.pop_front();
         }
         let recent = marks.front().map(|m| (done.saturating_sub(m.1), now - m.0));
-        progress_text(step, done, total, refused, elapsed, recent)
+        progress_text(
+            step,
+            done,
+            total,
+            refused,
+            compute_eta(done, total, elapsed, recent),
+        )
     }
 }
 
-/// "Preparing shaders: 5000 / 21596, 12 refused, about 40 s left": the ETA once a fiftieth is done,
-/// from `recent` (done in the last stretch, and how long it was) once it covers 10 s with some
-/// done, else from the average since the start.
+fn compute_eta(
+    done: usize,
+    total: usize,
+    elapsed: Duration,
+    recent: Option<(usize, Duration)>,
+) -> Option<u64> {
+    (done > 0 && done < total && done * 50 >= total).then(|| {
+        let (n, span) = recent
+            .filter(|(n, span)| *n > 0 && *span >= Duration::from_secs(10))
+            .unwrap_or((done, elapsed));
+        (span.as_secs_f64() * (total - done) as f64 / n as f64).ceil() as u64
+    })
+}
+
 fn progress_text(
     step: usize,
     done: usize,
     total: usize,
     refused: usize,
-    elapsed: Duration,
-    recent: Option<(usize, Duration)>,
+    left: Option<u64>,
 ) -> Option<(String, f64)> {
     let what = match step {
         1 => "Preparing shaders",
@@ -180,13 +383,12 @@ fn progress_text(
     if refused > 0 {
         text += &format!(", {refused} refused");
     }
-    if done > 0 && done < total && done * 50 >= total {
-        let (n, span) = match recent {
-            Some((n, span)) if n > 0 && span >= Duration::from_secs(10) => (n, span),
-            _ => (done, elapsed),
-        };
-        let left = span.as_secs_f64() * (total - done) as f64 / n as f64;
-        text += &format!(", about {} s left", left.ceil() as u64);
+    if let Some(left) = left {
+        if left >= 60 {
+            text += &format!(", about {} min {:02} s left", left / 60, left % 60);
+        } else {
+            text += &format!(", about {left} s left");
+        }
     }
     Some((
         text,
@@ -200,16 +402,16 @@ fn progress_text(
 
 /// The kept containers to prepare before the title: those used within [`RECENT`] of the newest,
 /// the ones in the list of first binds (`first`, in its order) first, then the others by name.
-fn select(files: Vec<(PathBuf, SystemTime)>, first: &[&str]) -> Vec<PathBuf> {
+fn select(files: Vec<(PathBuf, SystemTime, u64)>, first: &[&str]) -> Vec<(PathBuf, u64)> {
     let Some(newest) = files.iter().map(|f| f.1).max() else {
         return Vec::new();
     };
     let rank: std::collections::HashMap<&str, usize> =
         first.iter().enumerate().map(|(i, h)| (*h, i)).collect();
-    let mut recent: Vec<(usize, PathBuf)> = files
+    let mut recent: Vec<_> = files
         .into_iter()
         .filter(|f| newest.duration_since(f.1).is_ok_and(|age| age <= RECENT))
-        .map(|(p, _)| {
+        .map(|(p, _, size)| {
             (
                 p.file_name()
                     .and_then(|n| n.to_str())
@@ -217,11 +419,12 @@ fn select(files: Vec<(PathBuf, SystemTime)>, first: &[&str]) -> Vec<PathBuf> {
                     .copied()
                     .unwrap_or(usize::MAX),
                 p,
+                size,
             )
         })
         .collect();
     recent.sort();
-    recent.into_iter().map(|(_, p)| p).collect()
+    recent.into_iter().map(|(_, p, size)| (p, size)).collect()
 }
 
 /// Before a run starts the title (`BAREMETAL_PREWARM_FIRST=0` turns it off): the containers the
@@ -234,21 +437,26 @@ pub fn before_title() {
         tracing::info!("no prewarm before the title (BAREMETAL_PREWARM_FIRST=0)");
         return;
     }
-    let dated = shaders::kept()
-        .into_iter()
-        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)));
+    let dated = shaders::kept().into_iter().filter_map(|p| {
+        let metadata = std::fs::metadata(&p).ok()?;
+        Some((p, metadata.modified().ok()?, metadata.len()))
+    });
     let first = baremetal_gpu::shader_cache::first_binds_file()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
     let first: Vec<&str> = first.lines().map(str::trim).collect();
-    let files = select(dated.map(|(t, p)| (p, t)).collect(), &first);
+    let (files, sizes): (Vec<_>, Vec<_>) = select(dated.collect(), &first).into_iter().unzip();
     if files.is_empty() {
         return;
     }
     let started = Instant::now();
-    PROGRESS.start(1, files.len());
+    let workers = cores().min(files.len());
+    let (jobs, eta) = TranslationEta::plan(&sizes, workers, |i| {
+        shaders::read_kept(&files[i]).is_some_and(|container| shaders::cached(&container))
+    });
+    PROGRESS.start(1, files.len(), Some(eta));
     let ([cached_ok, translated, refused, damaged, cached_refused], mut compute) =
-        translate(&files, cores(), true, &PROGRESS, true);
+        translate(&files, workers, true, &PROGRESS, true, &jobs);
     // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
     // shaders it registers, and the others cost about 1 s of Metal's compiler each.
     let bound: std::collections::HashSet<&str> = first.iter().copied().collect();
@@ -267,7 +475,7 @@ pub fn before_title() {
         "shaders translated before the title"
     );
     let compiling = Instant::now();
-    PROGRESS.start(2, compute.len());
+    PROGRESS.start(2, compute.len(), None);
     let p = baremetal_gpu::native::prepare_compute(&compute, &PROGRESS.done);
     *PROGRESS.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!(
@@ -294,6 +502,7 @@ fn translate(
     log: bool,
     progress: &Progress,
     compute: bool,
+    jobs: &[TranslationJob],
 ) -> ([usize; 5], Vec<(String, HostShader)>) {
     let counts = [const { AtomicUsize::new(0) }; 5];
     let next = AtomicUsize::new(0);
@@ -303,15 +512,22 @@ fn translate(
         let workers: Vec<_> = (0..threads.clamp(1, files.len().max(1)))
             .map(|_| {
                 s.spawn(|| {
-                    while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let job = jobs.get(index);
+                        let Some(file) = files.get(job.map_or(index, |job| job.index)) else {
+                            break;
+                        };
+                        let measurement = job.map(|job| (*job, Instant::now()));
                         let k = match shaders::read_kept(file) {
                             None => 3,
                             Some(container) => {
-                                let cached = shaders::cached(&container);
-                                if cached && !compute {
+                                if !compute && shaders::cached(&container) {
                                     0
                                 } else {
-                                    match shaders::translate(&container) {
+                                    let (translation, cached) =
+                                        shaders::translate_with_cache_status(&container);
+                                    match translation {
                                         Ok(h) => {
                                             if compute && h.stage == HwStage::Cs {
                                                 let name = file
@@ -334,6 +550,17 @@ fn translate(
                         counts[k].fetch_add(1, Ordering::Relaxed);
                         if k >= 2 {
                             progress.refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Some((job, started)) = measurement {
+                            let elapsed = started.elapsed();
+                            if let Some(eta) = progress
+                                .translation
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_mut()
+                            {
+                                eta.complete(job, (k != 3).then_some(matches!(k, 0 | 4)), elapsed);
+                            }
                         }
                         progress.done.fetch_add(1, Ordering::Relaxed);
                     }
@@ -372,7 +599,8 @@ mod tests {
     fn the_warm_up_translates_what_a_run_kept() {
         let dir = std::env::temp_dir().join(format!("baremetal-warm-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        baremetal_gpu::shader_cache::use_native_cache(dir.clone()).expect("a cache folder");
+        let build_dir =
+            baremetal_gpu::shader_cache::use_native_cache(dir.clone()).expect("a cache folder");
 
         // A synthetic pixel program: v_mov_b32 v0, 1; an export; s_endpgm.
         let code: Vec<u8> = [0x7E00_0281u32, 0xF800_180F, 0x0000_0000, 0xBF81_0000]
@@ -399,7 +627,9 @@ mod tests {
 
         assert!(!shaders::cached(&container));
         let progress = Progress::new();
-        let (counts, compute) = translate(&files, 2, false, &progress, true);
+        let (jobs, eta) = TranslationEta::plan(&[1024; 3], 2, |_| false);
+        progress.start(1, files.len(), Some(eta));
+        let (counts, compute) = translate(&files, 2, false, &progress, true, &jobs);
         assert_eq!(counts, [0, 1, 1, 1, 0]);
         assert!(compute.is_empty(), "a pixel shader");
         assert_eq!(
@@ -407,18 +637,61 @@ mod tests {
             3,
             "every file counts once"
         );
+        assert_eq!(
+            progress
+                .translation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .seconds(),
+            Some(0)
+        );
         assert!(
             shaders::cached(&container),
             "where a run's `translate` looks"
         );
+        let (jobs, eta) = TranslationEta::plan(&[1024; 3], 2, |_| true);
+        progress.start(1, files.len(), Some(eta));
         assert_eq!(
-            translate(&files, 2, false, &progress, true).0,
+            translate(&files, 2, false, &progress, true, &jobs).0,
             [1, 0, 0, 1, 1],
             "the next startup finds both the translation and the refusal"
         );
         assert_eq!(
-            translate(&files, 2, false, &progress, false).0,
+            progress
+                .translation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .cached
+                .samples,
+            2,
+            "reusing a refusal is a cache hit for the ETA"
+        );
+        assert_eq!(
+            translate(&files, 2, false, &progress, false, &[]).0,
             [2, 0, 0, 1, 0]
+        );
+        let entries = walkdir::WalkDir::new(build_dir.join("translated"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            std::fs::write(entry.path(), b"cut short").unwrap();
+        }
+        assert!(shaders::cached(&container) && shaders::cached(unsupported));
+        assert_eq!(
+            translate(&files, 2, false, &progress, true, &[]).0,
+            [0, 1, 1, 1, 0],
+            "unreadable entries require fresh translations or refusals"
+        );
+        assert_eq!(
+            translate(&files, 2, false, &progress, true, &[]).0,
+            [1, 0, 0, 1, 1]
         );
 
         // A pair a run linked: a pixel program in the mesh's place, so the link is refused, and
@@ -432,7 +705,11 @@ mod tests {
         let found = shaders::linked_pairs();
         assert_eq!(found.len(), 2);
         assert_eq!(link(&found, 2), [0, 0, 1, 1]);
-        assert_eq!(link(&found, 2), [1, 0, 0, 1], "the second warm-up finds it cached");
+        assert_eq!(
+            link(&found, 2),
+            [1, 0, 0, 1],
+            "the second warm-up finds it cached"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -442,7 +719,8 @@ mod tests {
     fn the_last_runs_containers_go_first_binds_first() {
         let now = SystemTime::now();
         let hour = Duration::from_secs(3600);
-        let file = |name: &str, age: u32| (PathBuf::from("kept").join(name), now - hour * age);
+        let file =
+            |name: &str, age: u32| (PathBuf::from("kept").join(name), now - hour * age, 1024);
         let files = vec![
             file("00000000000000dd", 0),
             file("00000000000000aa", 1),
@@ -456,7 +734,7 @@ mod tests {
             &["00000000000000cc", "00000000000000ee", "00000000000000bb"],
         )
         .iter()
-        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
         assert_eq!(
             names,
@@ -477,55 +755,157 @@ mod tests {
     }
 
     #[test]
+    fn shader_eta_tracks_this_machines_measured_translation_speed() {
+        let mut sizes = vec![8 * 1024; 33];
+        sizes.extend([120 * 1024; 33]);
+        let estimate = |slow_time_ms, fast_time_ms| {
+            let (jobs, mut eta) = TranslationEta::plan(&sizes, 2, |_| false);
+            assert!(jobs[0].index >= 33 && jobs[1].index < 33);
+            eta.complete(jobs[1], Some(false), Duration::from_millis(fast_time_ms));
+            let easy_outlier = *jobs
+                .iter()
+                .find(|job| job.index >= 33 && !job.representative)
+                .unwrap();
+            eta.complete(
+                easy_outlier,
+                Some(false),
+                Duration::from_millis(fast_time_ms),
+            );
+            assert_eq!(
+                eta.seconds(),
+                None,
+                "the cheap completion cannot predict heavy shaders"
+            );
+            eta.complete(jobs[0], Some(false), Duration::from_millis(slow_time_ms));
+            eta.seconds()
+        };
+        assert_eq!(estimate(9000, 1000), Some(156));
+        assert_eq!(estimate(4500, 500), Some(78));
+    }
+
+    #[test]
+    fn shader_eta_samples_cached_and_uncached_work_across_the_queue() {
+        let sizes = vec![120 * 1024; 64];
+        let (jobs, mut eta) = TranslationEta::plan(&sizes, 8, |i| i < 32);
+        let representative = jobs[0];
+        assert!(
+            representative.index >= 32,
+            "a cache hit would not calibrate translation"
+        );
+        assert!(
+            jobs[4..]
+                .windows(2)
+                .all(|pair| pair[0].index < pair[1].index)
+        );
+        eta.complete(representative, Some(false), Duration::from_secs(2));
+        eta.complete(jobs[4], Some(true), Duration::from_millis(10));
+        assert_eq!(eta.seconds(), Some(8));
+
+        let (jobs, mut warm) = TranslationEta::plan(&sizes, 8, |_| true);
+        assert_eq!(jobs[0].index, 0, "no work to bring forward on a warm cache");
+        warm.complete(jobs[0], Some(true), Duration::from_millis(10));
+        assert_eq!(warm.seconds(), Some(1));
+    }
+
+    #[test]
+    fn early_cache_hits_leave_the_remaining_misses_in_the_estimate() {
+        let (jobs, mut eta) = TranslationEta::plan(&[120 * 1024; 128], 8, |i| i < 16 || i >= 32);
+        let first_miss = jobs[0];
+        assert!((16..32).contains(&first_miss.index));
+        eta.complete(first_miss, Some(false), Duration::from_secs(30));
+        for job in jobs.into_iter().filter(|job| job.index < 16) {
+            eta.complete(job, Some(true), Duration::from_millis(1));
+        }
+        assert_eq!(
+            eta.seconds(),
+            Some(57),
+            "15 remaining misses at 30 s on eight workers"
+        );
+    }
+
+    #[test]
+    fn ordinary_timings_can_provisionally_estimate_before_the_probes_finish() {
+        let (jobs, mut eta) = TranslationEta::plan(&[120 * 1024; 32], 4, |_| false);
+        let mut ordinary = jobs.iter().copied().filter(|job| !job.representative);
+        eta.complete(
+            ordinary.next().unwrap(),
+            Some(false),
+            Duration::from_secs(2),
+        );
+        assert_eq!(eta.seconds(), None);
+        eta.complete(
+            ordinary.next().unwrap(),
+            Some(false),
+            Duration::from_secs(2),
+        );
+        assert_eq!(eta.seconds(), Some(15));
+        eta.complete(jobs[0], Some(false), Duration::from_secs(4));
+        assert_eq!(
+            eta.seconds(),
+            Some(29),
+            "prefer the representative timing once available"
+        );
+    }
+
+    #[test]
     fn progress_counts_shows_refusals_and_a_time_left() {
         let secs = Duration::from_secs;
-        assert_eq!(progress_text(0, 0, 0, 0, secs(0), None), None);
-        // No time left before a fiftieth is done.
+        assert_eq!(progress_text(0, 0, 0, 0, None), None);
+        assert_eq!(compute_eta(10, 1000, secs(1), None), None);
+        for (seconds, expected) in [
+            (59, "59 s"),
+            (60, "1 min 00 s"),
+            (530, "8 min 50 s"),
+            (1426, "23 min 46 s"),
+        ] {
+            for step in [1, 2] {
+                assert!(
+                    progress_text(step, 1, 2, 0, Some(seconds))
+                        .unwrap()
+                        .0
+                        .ends_with(&format!("about {expected} left"))
+                );
+            }
+        }
         assert_eq!(
-            progress_text(1, 10, 1000, 0, secs(1), None).unwrap(),
-            ("Preparing shaders: 10 / 1000".to_owned(), 0.01)
-        );
-        assert_eq!(
-            progress_text(1, 250, 1000, 3, secs(10), None).unwrap(),
+            progress_text(1, 250, 1000, 3, Some(30)).unwrap(),
             (
                 "Preparing shaders: 250 / 1000, 3 refused, about 30 s left".to_owned(),
                 0.25
             )
         );
-        // A slow start then a fast stretch: the time left follows the last stretch.
         assert_eq!(
-            progress_text(1, 1500, 21500, 0, secs(120), Some((3000, secs(20)))).unwrap().0,
-            "Preparing shaders: 1500 / 21500, about 134 s left",
-            "20000 left at 150 a second, not at the 12.5 a second of the whole run"
+            compute_eta(3500, 23500, secs(120), Some((3000, secs(20)))),
+            Some(134)
         );
-        // A stretch too short, or with nothing done (one big shader), falls back to the average.
         for recent in [Some((100, secs(5))), Some((0, secs(30)))] {
-            assert_eq!(
-                progress_text(1, 250, 1000, 0, secs(10), recent).unwrap().0,
-                "Preparing shaders: 250 / 1000, about 30 s left"
-            );
+            assert_eq!(compute_eta(250, 1000, secs(10), recent), Some(30));
         }
         assert_eq!(
-            progress_text(2, 40, 40, 0, secs(5), None).unwrap(),
+            progress_text(2, 40, 40, 0, None).unwrap(),
             ("Compiling compute pipelines: 40 / 40".to_owned(), 1.0)
         );
         assert_eq!(
-            progress_text(2, 0, 0, 0, secs(0), None).unwrap().1,
+            progress_text(2, 0, 0, 0, None).unwrap().1,
             1.0,
             "nothing to compile is done"
         );
         // A running count shown with the step it belongs to.
         let p = Progress::new();
         assert_eq!(p.shown(), None, "not started");
-        p.start(1, 4);
+        let (_, eta) = TranslationEta::plan(&[1024; 4], 2, |_| false);
+        p.start(1, 4, Some(eta));
         p.done.fetch_add(1, Ordering::Relaxed);
-        assert!(
-            p.shown()
-                .unwrap()
-                .0
-                .starts_with("Preparing shaders: 1 / 4, about ")
+        assert_eq!(
+            p.shown().unwrap().0,
+            "Preparing shaders: 1 / 4, estimating time"
         );
-        p.start(2, 2);
+        p.done.store(2, Ordering::Relaxed);
+        assert_eq!(
+            p.shown().unwrap().0,
+            "Preparing shaders: 2 / 4, finishing last shaders"
+        );
+        p.start(2, 2, None);
         assert_eq!(p.shown().unwrap().0, "Compiling compute pipelines: 0 / 2");
     }
 }

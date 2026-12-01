@@ -139,24 +139,10 @@ fn a_wholly_unlaunched_group_returns_before_any_exchange_or_body_load() {
 
 #[test]
 fn round_switches_are_independent_and_part_of_the_options_cache_key() {
-    #[allow(dead_code)]
-    mod predicated {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/predicated_cases.rs"
-        ));
-    }
-    #[allow(dead_code)]
-    mod communicating {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/communicating_cases.rs"
-        ));
-    }
     let bodies = [
-        predicated::READ_LANE.to_vec(),
+        super::predicate_tests::READ_LANE.to_vec(),
         cases::counter(0, 12, false),
-        communicating::producer(true),
+        super::communicating_tests::producer(true),
     ];
     let mut keys = std::collections::HashSet::new();
     for flags in 0..8 {

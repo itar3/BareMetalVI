@@ -1,39 +1,51 @@
 ## What this changes
 
-<!-- One change per pull request, against `main`. Name the issue it is for: Refs #123 (or Closes #123). -->
+<!-- One issue per pull request, against `main`, at most 400 changed non-test lines. -->
 
-## How it was tested
-
-- [ ] `cargo test --target x86_64-apple-darwin -p baremetal-hle -p baremetal-loader -p baremetal`
-- [ ] `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings`
-- [ ] Ran the game (say how far it got), or not needed
-
-## Switch
-
-<!-- The `BAREMETAL_*` variable that turns this change on, and its default. New behaviour starts off by default.
-     Write "none" if the change needs no switch (a plain fix, a test, docs). -->
-
-- Variable: `BAREMETAL_...`
-- Default: off
-
-## Measurement
-
-<!-- For a performance change. Otherwise write "not a performance change". -->
-
-| | Before | After |
-| --- | --- | --- |
-| Scene or save | | |
-| Duration of the run | | |
-| FPS | | |
-| GPU ms per frame | | |
+Refs #<issue>
 
 ## Evidence
 
-<!-- A log excerpt, a run summary or a Metal capture summary that shows the result.
-     No game content: no screenshots of the game, no game files, no dumps. -->
+<!-- Without evidence the pull request stays a draft. Keep the one that applies and delete the rest.
+     Pictures stay on your machine: no screenshots, no game files, no dumps. See CONTRIBUTING.md, "Evidence". -->
+
+- **Picture change:** `BENCH_PROFILES=<dir> tools/macos/bench.sh <scene> <game folder>` on the scene `<name>`, 3 runs before and 3 after. Until the M0 picture score exists, paste the bench rows and say in words what changed in the picture:
+
+  | | Before | After |
+  | --- | --- | --- |
+  | Bench rows, run 1 / 2 / 3 | | |
+
+- **Speed change:** median fps of 3 runs before and after, and the run-to-run spread from docs/status.md:
+
+  | | Before | After |
+  | --- | --- | --- |
+  | Median fps | | |
+
+- **Stability change:** runs and minutes without the failure signature, against the baseline rate:
+- **Translator change:** corpus sweep compare, no regression; every changed output explained:
+- **Bug found by reading code:** the unit test that fails without the fix:
+- **Exempt:** tests-only or docs-only (say which):
+
+## Commands run and the tail of each output
+
+<!-- Paste the command and the last lines of its output. At least the checks in CONTRIBUTING.md. -->
+
+```
+$ cargo test --workspace --locked --no-run
+...
+$ tools/macos/clippy-macos.sh
+...
+$ cargo xtask policy
+...
+```
+
+## Switch
+
+<!-- A new `BAREMETAL_*` switch needs a row in the switch registry (crates/baremetal-core): kind, default, owner issue and, for a kill switch or experiment, the expiry date. See CONTRIBUTING.md, "Switches".
+     Write "none" if the change adds no switch. -->
 
 ## Checklist
 
-- [ ] No game files, game code, disassembly listings or SDK files are included
-- [ ] Guesses about undocumented console behaviour are marked in the code and in docs/native-host.md
-- [ ] New diagnostics are behind a `BAREMETAL_*` variable and documented
+- [ ] No game files, game code, disassembly listings, dumps or SDK files are included
+- [ ] I read the diff myself (agent-written code included), and no review is left unanswered
+- [ ] Guesses about undocumented console behaviour are marked in the code with a comment that cites an issue number

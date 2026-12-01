@@ -59,8 +59,9 @@ fn every() -> Option<u64> {
     })
 }
 
+/// This trace or `bvh_copy_trace` (#496), which runs from these hooks.
 pub(super) fn is_enabled() -> bool {
-    every().is_some()
+    every().is_some() || super::bvh_copy_trace::is_enabled()
 }
 
 /// A view copied on the GPU into row `row` of the snapshot texture: `skip` bytes from the row's
@@ -117,6 +118,7 @@ pub(super) fn table_slot(pso: &ComputePso<Metal>, sgpr: u32) -> Option<usize> {
 
 /// Right after a compute dispatch on `l` (its pipeline `pso`).
 pub(super) fn after(t: &mut MetalTitle, l: &mut MetalList, pso: &ComputePso<Metal>) {
+    super::bvh_copy_trace::after(t, l);
     let Some(every) = every() else { return };
     let Some((stages, _)) = crate::pipeline::native_stages(l.pipeline as This) else { return };
     let Some(hash) = stages.first().map(|(_, s)| s.hash.clone()) else { return };
@@ -199,6 +201,7 @@ pub(super) fn after(t: &mut MetalTitle, l: &mut MetalList, pso: &ComputePso<Meta
 
 /// At each present: read back the snapshots the GPU is done with (two presents ago) and log them.
 pub(super) fn present(t: &mut MetalTitle) {
+    super::bvh_copy_trace::present(t);
     if every().is_none() {
         return;
     }

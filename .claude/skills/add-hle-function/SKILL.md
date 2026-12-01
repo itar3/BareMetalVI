@@ -21,6 +21,6 @@ The game's imports are bound to Rust implementations in `crates/baremetal-hle`. 
 ## Rules
 
 - Implement what the game actually uses, found from a trace, not the whole API. Log anything unexpected once (`warn_once`-style), never silently.
-- Document behaviour you had to infer in `docs/native-host.md`, and mark it in the code.
+- Mark behaviour you had to infer in the code, with a comment that cites the issue number; put the investigation notes in the issue.
 - Add a unit test for the behaviour; there is a probe harness in `crates/baremetal-hle/tests/native_probe.rs` for running a call the way the title does.
-- Check: `cargo test -p baremetal-hle -p baremetal` and `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnullvm -- -D warnings`.
+- Check: `cargo test -p baremetal-hle -p baremetal` and `tools/macos/clippy-macos.sh`.

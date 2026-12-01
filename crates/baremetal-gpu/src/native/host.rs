@@ -1161,9 +1161,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        let (generation, maps) = self.mapping_list();
-        let Some(i) = maps.partition_point(|m| m.at <= addr).checked_sub(1) else { return Ok(None) };
-        let m = maps[i];
+        // One lookup in the pool table, not a snapshot of all of it (`mapping_list`): streaming
+        // changes the table between draws, and a snapshot made again per change cost about a
+        // fifth of the remirror time in the world (#537). `generation` was read before the
+        // lookup, so a change after it only makes the hit below stale, never wrong.
+        let Some(m) = self.memory.mapping_at(addr) else { return Ok(None) };
         if !fits(&m) { return Ok(None); } // multi-mapping runs/spans use the established resolver
         let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize)?;
         let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
@@ -5974,6 +5976,30 @@ mod tests {
         h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x4000);
         assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
         assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
+        assert!(h.maps.borrow().is_none());
+    }
+
+    #[test]
+    fn a_pool_view_resolves_without_rebuilding_the_mapping_list() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        let base = mem.as_ptr() as usize;
+        let pool = PoolInfo { id: 1, base, len: mem.len(), memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+
+        let (_, ptr, _) = h.resolve_pool_followed(0x7000_0180, 16).unwrap().expect("mapped");
+        assert_eq!(ptr as usize, base + 0x2180);
+        assert!(h.maps.borrow().is_none(), "a resolve should not snapshot all mappings");
+
+        // Streaming maps another range and changes the generation: the next resolve finds it,
+        // still without a snapshot, and an address in neither range resolves to nothing.
+        h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x1_0000);
+        let (_, ptr, _) = h.resolve_pool_followed(0x7002_0040, 16).unwrap().expect("mapped");
+        assert_eq!(ptr as usize, base + 0x1_0040);
+        assert!(h.resolve_pool_followed(0x7001_5000, 16).unwrap().is_none());
+        // A view running past its mapping goes to the multi-mapping resolver.
+        assert!(h.resolve_pool_followed(0x7000_fff8, 16).unwrap().is_none());
         assert!(h.maps.borrow().is_none());
     }
 }

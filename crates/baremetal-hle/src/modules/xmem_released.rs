@@ -32,10 +32,8 @@ struct Release {
 
 static RECENT: Mutex<VecDeque<Release>> = Mutex::new(VecDeque::new());
 
-/// Whether releases are kept (always in tests, as owners are).
-pub(crate) fn on() -> bool {
-    cfg!(test) || fault_stack::on()
-}
+/// Whether the fault-stack diagnostic keeps releases.
+pub(crate) use fault_stack::on;
 
 /// Lets the dispatcher ask about faulting addresses, if the switch is on.
 pub(crate) fn install() {
@@ -206,7 +204,22 @@ mod tests {
     /// A fault on memory the title released with `VirtualFree` names that release and the call
     /// it was made in; while the region lived, the region was named instead.
     #[test]
-    fn a_released_range_is_described() {
+    fn release_history_follows_the_fault_stack_switch() {
+        // The switch is cached for the life of the process. Exercise both settings
+        // through VirtualFree without changing the environment of other tests.
+        const CHILD: &str = "TEST_RELEASE_HISTORY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for setting in ["0", "1"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "modules::xmem_released::tests::release_history_follows_the_fault_stack_switch"])
+                    .env(CHILD, "1")
+                    .env(baremetal_core::switches::FAULT_STACK.name, setting)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "fault-stack setting {setting}");
+            }
+            return;
+        }
         let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use crate::host_posix::{VirtualAlloc, VirtualFree};
         const MEM_COMMIT: u32 = 0x1000;
@@ -228,6 +241,10 @@ mod tests {
         );
         assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
         let got = describe_settled(at);
+        if !baremetal_core::switches::FAULT_STACK.on() {
+            assert!(got.starts_with("no region released=[]"), "{got}");
+            return;
+        }
         let want = format!(
             "no region released=[\"VirtualFree release {:#x}+0x10000 ",
             p as usize

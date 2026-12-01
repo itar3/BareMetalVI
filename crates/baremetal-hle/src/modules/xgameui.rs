@@ -147,9 +147,8 @@ fn ask(title: &str, _: &str, _: &str, _: u32) -> Option<String> {
 #[cfg(windows)]
 mod dialog {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, DLGTEMPLATE};
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     const EDIT: i32 = 100;
     // Edit control messages (the controls headers).
@@ -165,8 +164,10 @@ mod dialog {
     /// The description, an edit box with the default text, OK and Cancel,
     /// from an in-memory template (dialog units, the system font); Enter
     /// accepts, Esc cancels.
-    #[allow(dead_code)] // unused in test builds
+    #[cfg(not(test))]
     pub(super) fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
         let mut t: Vec<u16> = Vec::new();
         fn dword(t: &mut Vec<u16>, v: u32) {
             t.extend([v as u16, (v >> 16) as u16]);
@@ -218,7 +219,7 @@ mod dialog {
         unsafe {
             wm::DialogBoxIndirectParamW(
                 GetModuleHandleW(std::ptr::null()),
-                template.as_ptr().cast::<DLGTEMPLATE>(),
+                template.as_ptr().cast::<wm::DLGTEMPLATE>(),
                 std::ptr::null_mut(),
                 Some(procedure),
                 (&raw mut entry) as LPARAM,

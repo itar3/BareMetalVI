@@ -360,8 +360,9 @@ impl Graphics {
         // Front, then back (the front's unless BACKFACE_ENABLE): fail, pass and depth fail ops.
         let front = (stencil & 0xfff, depth >> 8 & 7);
         let back = if depth & 0x80 != 0 { (stencil >> 12 & 0xfff, depth >> 20 & 7) } else { front };
-        // Its masks too: STENCILMASK and STENCILWRITEMASK, as in the front's register.
-        if depth & 0x80 != 0 {
+        // A disabled stencil test has no back-face masks to inherit when a
+        // derived pipeline enables stencil with a shared mask.
+        if g.stencil_enable && depth & 0x80 != 0 {
             g.back_stencil_masks = Some(((back_refmask >> 8) as u8, (back_refmask >> 16) as u8));
         }
         for (face, (ops, func)) in g.stencil_faces.iter_mut().zip([front, back]) {

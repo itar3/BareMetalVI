@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use baremetal_formats::texture::PipeConfig;
+
 const GIB: usize = 1 << 30;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -23,6 +25,14 @@ impl Console {
         match self {
             Console::SeriesX => (10 * GIB, 7 * GIB / 2),
             Console::SeriesS => (0, 7_776 << 20),
+        }
+    }
+
+    /// Pipe and packer counts used by the console's XOR texture layouts.
+    pub const fn texture_pipes(self) -> PipeConfig {
+        match self {
+            Console::SeriesX => PipeConfig::SERIES_X,
+            Console::SeriesS => PipeConfig::SERIES_S,
         }
     }
 

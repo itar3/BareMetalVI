@@ -1217,7 +1217,7 @@ fn a_dump_makes_its_folder_and_reports_a_write_it_cannot_make() {
 
 /// `BAREMETAL_DUMP_TARGETS=<dir>,<seconds>`: once, at the first present after that many seconds,
 /// every 8-bit colour target drawn to since the last present is written as `<dir>/t<n>.ppm`; HDR
-/// and 10-bit targets (DXGI 2, 10, 24, 26) are tone-mapped into `..._f<format>.ppm`, their range logged.
+/// and packed colour targets (DXGI 2, 10, 24, 26, 67) are tone-mapped into `..._f<format>.ppm`, their range logged.
 fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     use std::sync::atomic::AtomicBool;
     static DONE: AtomicBool = AtomicBool::new(false);
@@ -1245,10 +1245,9 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
         for (n, key) in stats.keys().enumerate() {
             let Some(info) = crate::resource::texture_info(*key as This) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
-            if matches!(info.format, 2 | 10 | 24 | 26) {
-                // HDR and 10-bit targets: tone-mapped to 8 bits, with their range logged.
+            if let Some(bpp) = hdr_target_bpp(info.format) {
+                // HDR and packed colour targets: tone-mapped to 8 bits, with their range logged.
                 let Some(tex) = t.texture_of(*key) else { continue };
-                let bpp = match info.format { 2 => 16, 10 => 8, _ => 4 };
                 let mut raw = vec![0u8; w * h * bpp];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
                 let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
@@ -1322,7 +1321,17 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     });
 }
 
-/// One texel of an HDR or 10-bit colour target (DXGI 2, 10, 24, 26) as linear RGB.
+/// Bytes per texel for HDR and packed colour targets decoded by [`decode_hdr`].
+fn hdr_target_bpp(format: u32) -> Option<usize> {
+    match format {
+        2 => Some(16),
+        10 => Some(8),
+        24 | 26 | 67 => Some(4),
+        _ => None,
+    }
+}
+
+/// One texel of an HDR or packed colour target (DXGI 2, 10, 24, 26, 67) as linear RGB.
 fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
     let word = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
     // The magnitude of a small float with `mbits` mantissa bits and a 5-bit exponent.
@@ -1343,6 +1352,13 @@ fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
             if h >> 15 == 1 { -v } else { v }
         }),
         24 => [0, 10, 20].map(|s| ((word(0) >> s) & 0x3ff) as f32 / 1023.0),
+        // RGB9E5: 9-bit mantissas (no implicit leading 1) with one shared 5-bit exponent (bias 15);
+        // no infinities or NaNs.
+        67 => {
+            let v = word(0);
+            let scale = 2f32.powi((v >> 27) as i32 - 24);
+            [0, 9, 18].map(|s| ((v >> s) & 0x1ff) as f32 * scale)
+        }
         _ => {
             let v = word(0);
             [small(v & 0x7ff, 6), small((v >> 11) & 0x7ff, 6), small(v >> 22, 5)]
@@ -1371,6 +1387,29 @@ fn hdr_dump_preserves_non_finite_channels() {
     assert!(g.is_nan());
     assert_eq!(b, f32::INFINITY);
     assert_eq!(rgb11(0x3c0, 1, 0x1c0), [1.0, 2f32.powi(-20), 0.5]);
+}
+
+#[test]
+fn hdr_dump_decodes_rgb9e5() {
+    assert_eq!(hdr_target_bpp(2), Some(16));
+    assert_eq!(hdr_target_bpp(10), Some(8));
+    assert_eq!(hdr_target_bpp(24), Some(4));
+    assert_eq!(hdr_target_bpp(26), Some(4));
+    assert_eq!(hdr_target_bpp(67), Some(4));
+    assert_eq!(hdr_target_bpp(28), None);
+
+    let rgb9 = |exp: u32, r: u32, g: u32, b: u32| {
+        decode_hdr(67, &((exp << 27) | (b << 18) | (g << 9) | r).to_le_bytes())
+    };
+
+    // Channel order and shared-exponent scaling.
+    assert_eq!(rgb9(16, 256, 128, 64), [1.0, 0.5, 0.25]);
+    assert_eq!(rgb9(24, 1, 2, 3), [1.0, 2.0, 3.0]);
+    // Exponent boundaries: smallest positive (2^-24), zero at max exponent, largest finite (511 * 2^7).
+    assert_eq!(rgb9(0, 1, 0, 0), [2f32.powi(-24), 0.0, 0.0]);
+    assert_eq!(rgb9(31, 0, 0, 0), [0.0; 3]);
+    assert_eq!(rgb9(31, 0, 0, 511), [0.0, 0.0, 65_408.0]);
+    assert_eq!(decode_hdr(67, &u32::MAX.to_le_bytes()), [65_408.0; 3]);
 }
 
 /// A texture operation the native host does not do (copies, resolves), counted by the trace.
@@ -3143,7 +3182,14 @@ fn pass_present(resource: This) {
         for key in keys {
             let Some(info) = pass_info(key, |k| t.info_of(k).cloned()) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
-            let bpp = match info.format { 2 => 16, 10 | 11 | 16 => 8, 24 | 26 | 28 | 29 | 34 | 41 | 42 | 67 | 87 | 91 => 4, 49 | 54 | 56 | 57 => 2, 61 | 62 | 65 => 1, _ => 0 };
+            let hdr_bpp = hdr_target_bpp(info.format);
+            let bpp = hdr_bpp.unwrap_or(match info.format {
+                11 | 16 => 8,
+                28 | 29 | 34 | 41 | 42 | 87 | 91 => 4,
+                49 | 54 | 56 | 57 => 2,
+                61 | 62 | 65 => 1,
+                _ => 0,
+            });
             // A 3D texture (a colour grading table) is read whole, and a 2D array (a noise or
             // dither table whose layer a shader may pick by frame) layer by layer: either is
             // written as one image of its slices stacked top to bottom.
@@ -3173,7 +3219,7 @@ fn pass_present(resource: This) {
             let mut out = format!("P6\n{w} {}\n255\n", h * d).into_bytes();
             let mut extra = String::new();
             match info.format {
-                2 | 10 | 24 | 26 => {
+                _ if hdr_bpp.is_some() => {
                     let rgb: Vec<[f32; 3]> = raw.chunks_exact(bpp).map(|p| decode_hdr(info.format, p)).collect();
                     // Keep the existing raw half-component count, including alpha.
                     let infnan16 = if info.format == 10 {
@@ -4634,11 +4680,7 @@ fn flow_image(address: usize, format: u32, [w, h, _]: [usize; 3], raw: &[u8], bp
     let texel = |p: &[u8]| -> [u8; 3] {
         let word = || u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
         match (format, bpp) {
-            (42 | 67, 4) => {
-                let v = word();
-                let scale = 2f32.powi((v >> 27) as i32 - 24);
-                [v & 0x1ff, (v >> 9) & 0x1ff, (v >> 18) & 0x1ff].map(|m| tone(m as f32 * scale))
-            }
+            (42 | 67, 4) => decode_hdr(67, p).map(tone),
             (10 | 26, _) => decode_hdr(format, p).map(tone),
             (24, 4) => decode_hdr(24, p).map(|v| (v * 255.0) as u8),
             (41, 4) => [tone(f32::from_bits(word()).abs()); 3],

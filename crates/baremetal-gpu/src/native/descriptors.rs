@@ -425,7 +425,15 @@ fn texture_view(
             }
             (Some(ViewDim::D2Array), std_mips, Some(std_layers))
         }
-        (_, TEXTURE_2D) => (Some(ViewDim::D2), std_mips, Some((0, 1))),
+        // A format the host has no equivalent for is refused for every dimension: bound with the
+        // texture's own format instead, a signed or integer view of a float or UNORM texture
+        // reads reinterpreted values (#485).
+        (_, TEXTURE_2D) => {
+            if bad_format {
+                return None;
+            }
+            (Some(ViewDim::D2), std_mips, Some((0, 1)))
+        }
         (_, TEXTURE_2D_ARRAY) => {
             // An empty or unrepresentable array view must not fall back to the whole texture.
             if std_layers.1 == 0 || std_mips.1 == 0 || bad_format {
@@ -433,7 +441,12 @@ fn texture_view(
             }
             (Some(ViewDim::D2Array), std_mips, Some(std_layers))
         }
-        (_, TEXTURE_2D_MS) => (Some(ViewDim::D2), (0, 1), Some((0, 1))),
+        (_, TEXTURE_2D_MS) => {
+            if bad_format {
+                return None;
+            }
+            (Some(ViewDim::D2), (0, 1), Some((0, 1)))
+        }
         (_, TEXTURE_2D_MS_ARRAY) => {
             let layers = if unordered { (d[2], d[3]) } else { (d[4], d[5]) };
             if layers.1 == 0 || bad_format {
@@ -442,6 +455,9 @@ fn texture_view(
             (Some(ViewDim::D2Array), (0, 1), Some(layers))
         }
         (_, TEXTURE_3D) => {
+            if bad_format {
+                return None;
+            }
             // TEXTURE3D UAV's d[3..5] are FirstWSlice/WSize, not array layers or a
             // plane. Metal's 3D mip view keeps the full depth. W sub-ranges are not
             // implemented: they currently expose the whole selected mip.
@@ -1022,6 +1038,48 @@ mod tests {
                         assert_eq!(mips, Some((1, if unordered { 1 } else { u32::MAX })));
                         assert_eq!(slices, Some((2, count)));
                     }
+                }
+            }
+        }
+    }
+
+    /// A 2D, multisampled 2D or 3D view that names a format the host does not map is refused,
+    /// as the array, cube and multisampled array arms already refuse theirs, rather than bound
+    /// with the texture's own format (#485): a signed or integer view of a float or UNORM texture
+    /// would read reinterpreted values, which `BAREMETAL_TRACE_FORMATS` alone would show.
+    #[test]
+    fn texture_views_naming_an_unmapped_format_are_refused() {
+        // 0xFFFF maps to nothing (`format` falls through to `note_unmapped`).
+        const UNMAPPED: u32 = 0xFFFF;
+        let mut resource = [0; 14];
+        resource[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        let arms: [(bool, &[u32]); 2] = [(false, &[TEXTURE_2D, TEXTURE_2D_MS, TEXTURE_3D]), (true, &[TEXTURE_2D, TEXTURE_3D])];
+        for (unordered, dims) in arms {
+            for &dim in dims {
+                let mut words = [0; 10];
+                (words[0], words[1]) = (UNMAPPED, dim);
+                // A view of one mip and one slice, in the words each dimension keeps them in.
+                if unordered {
+                    (words[2], words[3], words[4]) = (1, 0, 1);
+                } else {
+                    (words[4], words[5]) = (0, 1);
+                }
+                let object = if unordered { View::Unordered(7, 0, Some(words)) } else { View::Shader(7, Some(words)) };
+                let mut placed = [0; 16];
+                placed[..10].copy_from_slice(&words);
+                for view in [object, View::Placed(unordered, resource, placed)] {
+                    assert_eq!(decode(&view, &Resources::new()), None, "dimension {dim}");
+                }
+                // No format named at all keeps the texture's own (`format: None`), which is the
+                // whole resource's format rather than a reinterpretation.
+                words[0] = 0;
+                placed[..10].copy_from_slice(&words);
+                let object = if unordered { View::Unordered(7, 0, Some(words)) } else { View::Shader(7, Some(words)) };
+                for view in [object, View::Placed(unordered, resource, placed)] {
+                    let Some(Decoded::Image { format, .. }) = decode(&view, &Resources::new()) else {
+                        panic!("a view without a format must keep the texture's, dimension {dim}");
+                    };
+                    assert_eq!(format, None, "dimension {dim}");
                 }
             }
         }

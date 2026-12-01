@@ -88,11 +88,10 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null() && object::refs(this) == 1 {
+    object::release_boxed_with::<Fence>(this, |_| {
+        #[cfg(target_os = "macos")]
         crate::native::glue::fence_released(this);
-    }
-    object::release_boxed::<Fence>(this)
+    })
 }
 
 /// The value the fence was made with.

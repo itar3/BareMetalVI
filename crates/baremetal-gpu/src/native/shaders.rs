@@ -120,6 +120,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, options())
 }
 
+/// A translation and whether it came from a valid cache entry. A repaired entry is a miss.
+pub fn translate_with_cache_status(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let translated = AtomicBool::new(false);
+    let result = translate_cached_on_miss(container, options(), || {
+        translated.store(true, Ordering::Relaxed);
+    });
+    (result, !translated.load(Ordering::Relaxed))
+}
+
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
@@ -185,12 +196,23 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 /// [`baremetal_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
 /// `o` is part of the key.
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_shader(container, &settings(&o), |c| {
+    translate_cached_on_miss(container, o, || {})
+}
+
+fn translate_cached_on_miss(
+    container: &[u8],
+    o: Options,
+    on_miss: impl Fn() + Send + Sync,
+) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        on_miss();
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
-    });
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    // The speed stack keys translations by `settings` (with BAREMETAL_SHADER_OPT), not `{o:?}` alone.
+    return crate::shader_cache::native_shader(container, &settings(&o), translate);
     #[cfg(not(any(windows, target_os = "macos")))]
-    return baremetal_shader::emit::translate_with(container, o).map_err(|e| e.to_string());
+    return translate(container);
 }
 
 /// A compute shader's container translated for dispatches of thread counts

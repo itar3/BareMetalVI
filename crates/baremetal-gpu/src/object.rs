@@ -86,6 +86,7 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 }
 
 /// An object's reference count.
+#[cfg(test)]
 pub(crate) fn refs(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.load(Ordering::Acquire)
@@ -228,10 +229,21 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_with::<T>(this, |_| {})
+}
+
+/// Release for objects made by [`hand_out`]: runs `on_last` on the `1 -> 0`
+/// transition before clearing private data and freeing the box.
+pub(crate) fn release_boxed_with<T>(this: This, on_last: impl FnOnce(&T)) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            // SAFETY: that was the last reference to a `Box<T>`.
+            on_last(unsafe { &*this.cast::<T>() });
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
@@ -242,7 +254,7 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
                     data.remove(&key);
                 }
             }
-            // SAFETY: that was the last reference to a `Box<T>`.
+            // SAFETY: that was the last reference to a `Box<T>`, and `on_last` has returned.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             0
         }
@@ -660,6 +672,135 @@ mod tests {
             assert_eq!(set_private_data(this, &id, 1, b"a".as_ptr()), S_OK);
         }
         assert_eq!(release_boxed::<OwnedObject>(this), 0);
+    }
+
+    #[test]
+    fn release_boxed_with_runs_teardown_once_after_decrement_and_before_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        #[repr(C)]
+        struct Tracked {
+            object: Object,
+            stage: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                assert_eq!(
+                    self.stage.fetch_add(1, Ordering::SeqCst),
+                    1,
+                    "on_last must run before Drop"
+                );
+            }
+        }
+
+        // Null pointer is a no-op and never invokes `on_last`.
+        let mut called = false;
+        assert_eq!(
+            release_boxed_with::<Tracked>(std::ptr::null(), |_| called = true),
+            0
+        );
+        assert!(!called);
+
+        static TABLE: Table<0> = Table::new("test", []);
+        let stage = Arc::new(AtomicUsize::new(0));
+        let this: This = Box::into_raw(Box::new(Tracked {
+            object: Object::new(&TABLE),
+            stage: stage.clone(),
+        }))
+        .cast();
+        assert_eq!(add_ref(this), 1);
+        assert_eq!(add_ref(this), 2);
+
+        // Non-final release decrements without running `on_last` or dropping.
+        let mut on_last_calls = 0usize;
+        assert_eq!(
+            release_boxed_with::<Tracked>(this, |_| on_last_calls += 1),
+            1
+        );
+        assert_eq!(on_last_calls, 0);
+        assert_eq!(stage.load(Ordering::SeqCst), 0);
+
+        // Final release transitions 1 -> 0 first, runs `on_last`, then drops.
+        assert_eq!(
+            release_boxed_with::<Tracked>(this, |tracked| {
+                assert_eq!(refs(this), 0);
+                assert_eq!(tracked.stage.fetch_add(1, Ordering::SeqCst), 0);
+                on_last_calls += 1;
+            }),
+            0
+        );
+        assert_eq!(on_last_calls, 1);
+        assert_eq!(stage.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn release_boxed_with_concurrent_releases_run_teardown_exactly_once() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+
+        #[repr(C)]
+        struct Shared {
+            object: Object,
+            teardowns: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Shared {
+            fn drop(&mut self) {
+                assert_eq!(self.teardowns.load(Ordering::SeqCst), 1);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        static TABLE: Table<0> = Table::new("test", []);
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 500;
+        let start = Barrier::new(THREADS);
+        let done = Barrier::new(THREADS);
+        let target = AtomicUsize::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..THREADS - 1 {
+                s.spawn(|| loop {
+                    start.wait();
+                    let ptr = target.load(Ordering::Acquire);
+                    if ptr == 0 {
+                        break;
+                    }
+                    release_boxed_with::<Shared>(ptr as This, |shared| {
+                        shared.teardowns.fetch_add(1, Ordering::SeqCst);
+                    });
+                    done.wait();
+                });
+            }
+
+            for _ in 0..ROUNDS {
+                let teardowns = Arc::new(AtomicUsize::new(0));
+                let drops = Arc::new(AtomicUsize::new(0));
+                let this: This = Box::into_raw(Box::new(Shared {
+                    object: Object::new(&TABLE),
+                    teardowns: teardowns.clone(),
+                    drops: drops.clone(),
+                }))
+                .cast();
+                for _ in 0..THREADS {
+                    add_ref(this);
+                }
+                target.store(this as usize, Ordering::Release);
+                start.wait();
+                release_boxed_with::<Shared>(this, |shared| {
+                    shared.teardowns.fetch_add(1, Ordering::SeqCst);
+                });
+                done.wait();
+                assert_eq!(teardowns.load(Ordering::SeqCst), 1);
+                assert_eq!(drops.load(Ordering::SeqCst), 1);
+            }
+
+            target.store(0, Ordering::Release);
+            start.wait();
+        });
     }
 
     #[test]

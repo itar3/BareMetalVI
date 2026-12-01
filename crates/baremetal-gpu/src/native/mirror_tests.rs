@@ -317,6 +317,48 @@ fn fresh_ring_mirror_benchmark() {
     println!("fresh ring N={N} M={M}: median {:.1} ns/mirror; samples {samples:.1?}", samples[3]);
 }
 
+/// Fresh ring entries while the title keeps mapping pages elsewhere, as streaming does in the
+/// world: every table is checked under a new pool-table generation, among a few thousand
+/// mappings.
+#[test]
+#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+fn fresh_ring_while_streaming_benchmark() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    const N: usize = 20_000;
+    const M: usize = 2_000;
+    const MAPS: usize = 4_096;
+    let mut samples = Vec::new();
+    for _ in 0..7 {
+        let h = NativeHost::new(Recording::default());
+        let mut bytes = vec![0u32; 32768];
+        let pool = PoolInfo { id: 1, base: bytes.as_mut_ptr() as usize, len: bytes.len() * 4, memory_entry: None };
+        h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+        // Streamed pages of another pool, one page each; never resolved here.
+        let other = PoolInfo { id: 2, base: 0x2000_0000, len: (MAPS + 1) * 0x1000, memory_entry: None };
+        for i in 0..MAPS {
+            h.memory.mapped(0x9000_0000 + i * 0x2000, 0x1000, &other, i * 0x1000);
+        }
+        let mut records = vec![0u32; N * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        for i in 0..N {
+            crate::descriptor::record(start + (i * 32) as u64,
+                crate::descriptor::View::Constant(0x7000_0000 + ((i % M) * 32) as u64, 32));
+        }
+        let before = Instant::now();
+        for at in (0..N).step_by(NativeHost::<Recording>::TABLE_CHECK) {
+            // A streamed page mapped again between tables: a new generation each time.
+            h.memory.mapped(0x8000_0000, 0x1000, &other, MAPS * 0x1000);
+            h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), at))]), None);
+        }
+        samples.push(before.elapsed().as_nanos() as f64 / N as f64);
+        assert_eq!(h.backend.writes.get(), N as u64);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!("fresh ring while streaming N={N} M={M} maps={MAPS}: median {:.1} ns/mirror; samples {samples:.1?}", samples[3]);
+}
+
 /// Stable bound tables between draws, with a first scan at each submission boundary.
 #[test]
 #[ignore = "CPU benchmark: run --release --ignored --nocapture"]

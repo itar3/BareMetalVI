@@ -108,7 +108,6 @@ pub fn vertex_container() -> Vec<u8> {
     ])
 }
 
-#[allow(dead_code)]
 pub fn pixel_container() -> Vec<u8> {
     let words = [
         0xc808_0000u32,

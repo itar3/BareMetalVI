@@ -7,6 +7,8 @@ mod cases {
     ));
 }
 
+pub(super) use cases::producer;
+
 #[test]
 fn lds_consumers_wait_for_other_waves_scalar_loops_and_partial_exec() {
     for loops in [false, true] {

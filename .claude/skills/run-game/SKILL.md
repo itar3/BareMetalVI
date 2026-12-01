@@ -29,14 +29,7 @@ BAREMETAL_GUESS_GRAPHICS=1 BAREMETAL_KEYS="$(seq 4 2 80 | sed 's/$/:Enter/' | pa
 
 When several agents share a machine, wrap the run in `/usr/bin/lockf -k <dir>/game.lock ...` so only one game runs at a time.
 
-Native presentation composites two known texture planes, scaling both linearly to the window.
-Guess about console order: plane 1 (UI/HUD) goes over plane 0 (scene), based on the measured
-title run. The composite is opaque even when the scene's alpha is zero. For diagnostics,
-`BAREMETAL_PRESENT_TOP=0` swaps the planes, `BAREMETAL_PRESENT_PREMULTIPLIED=1` uses premultiplied
-instead of straight UI alpha, and `BAREMETAL_PRESENT_PLANE=<n>` shows only that plane without
-compositing (an out-of-range index falls back to the largest). Leave these unset normally.
-One plane retains its existing presentation behavior. See `docs/native-host.md`, "Native
-present planes", for the equations and trace fields.
+Native presentation composites two known texture planes, scaling both linearly to the window: plane 1 (UI/HUD) over plane 0 (scene), a guess about console order based on the measured title run. The composite is opaque even when the scene's alpha is zero. `BAREMETAL_PRESENT_PLANE=<n>` shows only that plane without compositing (an out-of-range index falls back to the largest); leave it unset normally. See `docs/native-host.md`, "Native present planes", for the equations and trace fields.
 
 ## Scripted input (`BAREMETAL_KEYS`)
 
@@ -48,12 +41,12 @@ The game saves setup choices in `~/.cache/baremetal/data/7952987A/storage`. Once
 
 ## Reading the log
 
-- `frame presented ... frame=N`: frames keep coming (about 30 fps).
+- `frame presented ... frame=N`: frames keep coming (the rates to expect are in `docs/status.md`).
 - `native draws so far ... recorded= encoded=`: equal numbers mean no draws were dropped.
 - `native host drops work: ...` and unknown-format warnings: logged once per kind.
 - `dstorage: last 12.5 s requests= mb_per_s=`: loading throughput. `a status entry is still pending` means a DirectStorage request isn't completing.
 - `unhandled exception` or `fatal runtime error`: a crash. The lines just before it say where.
 
-## Milestones so far
+## Where the run gets to
 
-Boot movie, "press A", FINISH SETUP, Brightness, UI TEXT SIZE, LEGAL NOTICES, then the story load (currently stalls on a grey loading screen; see docs/ROADMAP.md).
+For the state of the port, see `docs/status.md` (numbers) and `docs/ROADMAP.md` (milestones). For a number that goes in a pull request, use `tools/macos/bench.sh`, not a hand-run.

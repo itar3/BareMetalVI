@@ -456,15 +456,13 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
 mod tests {
     use super::*;
 
-    /// The test binary itself is a real MSVC-linked PE32+ image.
-    fn own_image() -> Vec<u8> {
-        std::fs::read(std::env::current_exe().unwrap()).unwrap()
-    }
+    include!("../tests/fixtures/image.rs");
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
+    #[cfg(windows)]
     fn parses_own_test_binary() {
-        let info = ImageInfo::parse(&own_image()).unwrap();
+        let data = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let info = ImageInfo::parse(&data).unwrap();
         assert_eq!(info.machine, MACHINE_AMD64);
         assert!(!info.is_dll());
         assert!(info.entry_rva != 0);
@@ -482,18 +480,16 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
     fn rva_to_file_offset_maps_entry_point() {
-        let data = own_image();
+        let data = test_executable();
         let info = ImageInfo::parse(&data).unwrap();
         let off = info.rva_to_file_offset(info.entry_rva).unwrap() as usize;
-        assert!(off < data.len());
+        assert_eq!(off, 0x300);
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
     fn rva_to_file_offset_rejects_offsets_past_4_gib() {
-        let mut info = ImageInfo::parse(&own_image()).unwrap();
+        let mut info = ImageInfo::parse(&test_executable()).unwrap();
         let rva = info.sections[0].rva + 0x20;
         assert!(info.rva_to_file_offset(rva).is_some());
         // Used to overflow (a panic in debug builds, a wrong offset in
@@ -506,15 +502,14 @@ mod tests {
     fn rejects_garbage_without_panicking() {
         assert!(ImageInfo::parse(b"").is_err());
         assert!(ImageInfo::parse(b"MZ not really").is_err());
-        let mut truncated = own_image();
+        let mut truncated = test_executable();
         truncated.truncate(0x200);
         assert!(ImageInfo::parse(&truncated).is_err());
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "reads its own test binary as a PE file")]
     fn rejects_iat_outside_image() {
-        let mut data = own_image();
+        let mut data = test_executable();
         let dd = layout::data_directory_offset(&data, dir::IMPORT).unwrap();
         let import_rva = layout::read_u32(&data, dd).unwrap();
         let desc = ImageInfo::parse(&data)
@@ -528,38 +523,6 @@ mod tests {
             Err(PeError::Malformed(_))
         ));
     }
-    /// A minimal PE32+ image: one section at RVA 0x1000 holding `body`, with
-    /// the export directory (RVA 0x1000, 0x80 bytes) pointing at it.
-    fn synthetic_image(body: &[u8]) -> Vec<u8> {
-        let mut d = vec![0u8; 0x200];
-        d[0..2].copy_from_slice(b"MZ");
-        d[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
-        d[0x40..0x44].copy_from_slice(b"PE\0\0");
-        d[0x44..0x46].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
-        d[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // sections
-        d[0x54..0x56].copy_from_slice(&240u16.to_le_bytes()); // optional header size
-        d[0x56..0x58].copy_from_slice(&0x2022u16.to_le_bytes()); // DLL, large address aware
-        let opt = 0x58;
-        d[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
-        d[opt + 24..opt + 32].copy_from_slice(&0x1_8000_0000u64.to_le_bytes());
-        d[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
-        d[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
-        d[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
-        d[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
-        d[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
-        d[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes());
-        d[opt + 116..opt + 120].copy_from_slice(&0x80u32.to_le_bytes());
-        let sec = opt + 240;
-        d[sec..sec + 6].copy_from_slice(b".edata");
-        d[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes()); // virtual size
-        d[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
-        d[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // raw size
-        d[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // raw offset
-        d.extend_from_slice(body);
-        d.resize(0x400, 0);
-        d
-    }
-
     fn synthetic_tls_image(terminated: bool) -> Vec<u8> {
         let mut data = synthetic_image(&[]);
         let opt = 0x58;

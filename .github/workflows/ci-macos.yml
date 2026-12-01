@@ -2,7 +2,15 @@ name: CI
 
 # GitHub-hosted macOS (Apple Silicon) runners. Hosted minutes are free on a public repository, so
 # draft pull requests run too. Nothing here needs the title, a GPU or Apple's Metal Shader
-# Converter: the GPU and converter suites still run locally with `tools/macos/verify.sh full`.
+# Converter. `test` compiles every test target in the workspace (`--no-run`, so GPU test code is
+# compile-checked) and runs the suites that need no Metal device and no converter. `clippy-windows`
+# lints the macOS target (with the shrink-only allow list in tools/macos/clippy-allow.txt) and the
+# Windows target. `test-mac` runs the suites that need a Mac; it is not a required check. Running
+# the baremetal-gpu suite and the converter suites stays local with `tools/macos/verify.sh full`.
+#
+# The ruleset requires exactly three check names: "Format, policy and scripts", "Clippy (Windows
+# target)" and "Unit tests (no GPU, no converter)". Keep those job names; put new gating work in
+# steps of those jobs, and anything that may fail on hosted runners in a separate job.
 #
 # The file is not called ci.yml: the self-hosted workflow of that name was deleted in #394, and
 # GitHub keeps that path in the deleted state, so a new ci.yml on a branch does not run.
@@ -72,6 +80,12 @@ jobs:
           rustfmt --edition 2024 --check $added
       - name: Asset policy
         run: cargo xtask policy
+      - name: Clippy allow list may only shrink
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then echo "not a pull request"; exit 0; fi
+          sh tools/macos/tests/clippy-allow-shrinks.sh HEAD^1 HEAD
       # Advisory for now (#513): lists switch names the registry lacks and entries nothing reads,
       # and whether docs/switches.md is up to date. It never fails the job.
       - name: Switch registry (advisory)
@@ -100,6 +114,8 @@ jobs:
       - name: Corpus sweep comparison self-test (Bash 3.2)
         run: /bin/bash tools/corpus/compare.sh --self-test
 
+  # The name is kept because the ruleset requires the check "Clippy (Windows target)", although the
+  # job now lints the macOS target as well.
   clippy-windows:
     name: Clippy (Windows target)
     runs-on: macos-15
@@ -111,12 +127,18 @@ jobs:
       - name: Toolchain
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
-          rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnullvm
+          rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnullvm x86_64-apple-darwin
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: clippy-windows
           save-if: ${{ github.event_name != 'pull_request' }}
+      # macOS target first. The allow list is in tools/macos/clippy-allow.txt and may only shrink.
+      - name: Clippy, macOS target (allow list may only shrink)
+        run: sh tools/macos/clippy-macos.sh
+      # The Rosetta build is the one we ship: it has the target_arch = "x86_64" code.
+      - name: Clippy, x86_64 macOS target (same allow list)
+        run: sh tools/macos/clippy-macos.sh --target x86_64-apple-darwin
       - name: Clippy, the merge gate
         run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
 
@@ -134,9 +156,10 @@ jobs:
         with:
           shared-key: test
           save-if: ${{ github.event_name != 'pull_request' }}
-      # The crates whose tests need neither a Metal device nor the Metal Shader Converter.
-      # baremetal-gpu, baremetal-metal, baremetal-hle, baremetal-rt and the baremetal app reach
-      # Metal or the converter, so they stay with `tools/macos/verify.sh full` on a real Mac.
+      # The crates whose tests run with neither a Metal device nor the Metal Shader Converter.
+      # Executing baremetal-gpu, baremetal-metal, baremetal-hle, baremetal-rt or the baremetal app
+      # reaches Metal or the converter, so executing them stays with `tools/macos/verify.sh full`
+      # on a real Mac; GPU test targets are compile-checked below without running.
       # RUST_TEST_THREADS=1 comes from .cargo/config.toml.
       - name: cargo test
         run: >-
@@ -148,3 +171,43 @@ jobs:
       # Rosetta for many minutes.
       - name: cargo test (baremetal-recomp unit tests)
         run: cargo test --locked -p baremetal-recomp --lib
+      # Compile every test target in the workspace without executing it. GPU tests must NOT execute
+      # here (they need real Metal hardware and the Metal Shader Converter, and running them in
+      # parallel can hang a GPU, #20); compiling catches broken #[cfg(test)] code without either.
+      # Everything builds natively on arm64; the x86_64 target is only needed to run baremetal-hle.
+      - name: cargo test --no-run (every test target)
+        run: cargo test --workspace --locked --no-run
+
+  # Not a required check, so it may fail on hosted runners. Its first hosted run shows which of the
+  # four suites pass there. No Metal Shader Converter is installed on hosted runners and we do not
+  # fetch it, so baremetal-gpu is not run. Each suite is its own step, so one failure does not hide
+  # the others.
+  test-mac:
+    name: Tests that need a Mac (hle, app, rt, metal)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup target add --toolchain "$TOOLCHAIN" x86_64-apple-darwin
+          echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-mac
+          save-if: ${{ github.event_name != 'pull_request' }}
+      # baremetal-hle and the app run x86_64 binaries, as in tools/macos/verify.sh.
+      - name: Rosetta
+        run: sudo softwareupdate --install-rosetta --agree-to-license
+      - name: baremetal-hle tests (x86_64)
+        run: cargo test --locked --target x86_64-apple-darwin -p baremetal-hle -- --test-threads=1
+      - name: baremetal app tests (x86_64)
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --target x86_64-apple-darwin -p baremetal -- --test-threads=1
+      - name: baremetal-rt tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p baremetal-rt
+      - name: baremetal-metal tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p baremetal-metal -- --test-threads=1

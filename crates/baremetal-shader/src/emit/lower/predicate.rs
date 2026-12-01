@@ -513,10 +513,7 @@ impl Lower<'_> {
 mod tests {
     use crate::emit::console_tests::with_body_parts;
 
-    #[allow(dead_code)] // only READ_LANE is used here
-    mod cases {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/predicated_cases.rs"));
-    }
+    use crate::emit::predicate_tests::READ_LANE;
 
     fn why(body: &[u32], threads: u32, lds_bytes: u32) -> Option<String> {
         with_body_parts(body, threads, lds_bytes, super::ineligible).unwrap()
@@ -526,11 +523,11 @@ mod tests {
     /// exchange is not even tried here; `eligible` is exactly "no reason".
     #[test]
     fn the_reason_a_program_is_not_tried_names_the_rule() {
-        assert_eq!(why(cases::READ_LANE, 128, 0), None);
-        let why_512 = why(cases::READ_LANE, 512, 0).unwrap();
+        assert_eq!(why(READ_LANE, 128, 0), None);
+        let why_512 = why(READ_LANE, 512, 0).unwrap();
         assert!(why_512.contains("512 threads, over 256"), "{why_512}");
-        assert!(why(cases::READ_LANE, 32, 0).unwrap().contains("32 threads"));
-        let mut mode = cases::READ_LANE.to_vec();
+        assert!(why(READ_LANE, 32, 0).unwrap().contains("32 threads"));
+        let mut mode = READ_LANE.to_vec();
         mode[4] = 0xBF88_0004; // also skip the mode write
         mode.splice(5..5, [0xBA80_0881, 3]); // s_setreg_imm32_b32: FP rounding
         let why_mode = why(&mode, 128, 0).unwrap();

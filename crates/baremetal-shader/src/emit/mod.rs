@@ -351,6 +351,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_EXPORT_INTERLEAVED",
     "BAREMETAL_STALE_JOINS",
     "BAREMETAL_SHADER_OPT",
+    "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -848,13 +849,27 @@ fn emit_retried(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
-    let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
-    // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where every
-    // other way refuses, so what translated without it keeps its output (#221's review). Still
-    // refused: the earlier reason.
-    match r {
-        Err(e @ ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
-            lockstep::retry(c, native, p, io, res, options, true).map_err(|_| e)
+    let tries = || {
+        let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
+        // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where
+        // every other way refuses, so what translated without it keeps its output (#221's
+        // review). Still refused: the earlier reason.
+        match r {
+            Err(e @ ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
+                lockstep::retry(c, native, p, io, res, options, true).map_err(|_| e)
+            }
+            r => r,
+        }
+    };
+    match tries() {
+        // Refused for a descriptor dword with no host value: everything again with the
+        // demanded-lanes proof (`lower::DEAD_LANES`), so what translated without it keeps its
+        // output. Still refused: the earlier reason.
+        Err(e @ ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) && !lower::DEAD_LANES.get() => {
+            lower::DEAD_LANES.set(true);
+            let r = tries();
+            lower::DEAD_LANES.set(false);
+            r.map_err(|_| e)
         }
         r => r,
     }

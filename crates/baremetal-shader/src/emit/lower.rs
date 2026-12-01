@@ -416,6 +416,11 @@ fn lower_program_with(
 pub(crate) const SCALAR_LANE_JOIN: Why = "a scalar register joined where lanes part";
 
 thread_local! {
+    /// Set while `emit_retried` translates a program again that was refused for a descriptor
+    /// dword with no host value: joins then take [`Lower::dead_on_edge_with`]'s demanded-lanes
+    /// proof (`bits`). Off, everything translates as before it, so outputs do not change.
+    pub(super) static DEAD_LANES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
     /// Set while `emit_kept` takes the fast path's per-lane reading of such a join after the
     /// lockstep retry refused the program: each lane keeps the value of the edge it took.
     pub(super) static PER_LANE_SCALAR_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -534,11 +539,25 @@ thread_local! {
     pub(crate) static STALE_JOINS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+fn prove_descriptor_relays() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PROVE_DESCRIPTOR_RELAYS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_flag("BAREMETAL_PROVE_DESCRIPTOR_RELAYS", true))
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROVE_DESCRIPTOR_RELAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether `why` says a value is a descriptor dword the host has no number for (the refusals of
 /// `Lower::descriptor_data` and of a descriptor read only as data). Not a descriptor the
 /// resources could not follow ("a descriptor chosen by control flow", "a descriptor load"...):
 /// that is a resource, not a dword some path left in a reused register.
-fn no_host_value(why: Why) -> bool {
+pub(super) fn no_host_value(why: Why) -> bool {
     [
         "a descriptor read only as data",
         "a descriptor's address or format read as data",
@@ -14942,6 +14961,77 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// In lockstep, what the wave taking edge `q -> b` says of every lane: its branch tests a lane
+    /// mask for 0 (`s_cmp_eq_u32`/`s_cmp_lg_u32` of it with 0, as `lockstep::branches` makes for
+    /// `s_cbranch_execz`/`vccz`, or the SCC of a bitwise mask operation), and along this edge the
+    /// mask is 0: no lane's bit is set.
+    fn wave_edge(&self, q: usize, b: usize) -> Option<Vec<(Bool, bool)>> {
+        let (p, st) = (self.x.p, self.x.st);
+        let LaneExit::Branch { taken, not_taken, .. } = st.exits[q] else { return None };
+        let br = p.blocks[q].insts.last()?;
+        let one = match br.name() {
+            "s_cbranch_scc1" => true,
+            "s_cbranch_scc0" => false,
+            _ => return None,
+        };
+        if taken == not_taken {
+            return None;
+        }
+        // SCC along this edge.
+        let scc = one == (taken == b);
+        let def = self.def_inst(br.read(Reg::Scc)?)?;
+        let Fields::Sop { src, .. } = &def.fields else { return None };
+        let mask = match (def.name(), src.as_slice()) {
+            ("s_cmp_eq_u32", [Operand::Scalar { code, .. }, k]) if scalar_constant(*k) == Some(0) && scc => {
+                def.read(Reg::S(*code))?
+            }
+            ("s_cmp_lg_u32", [Operand::Scalar { code, .. }, k]) if scalar_constant(*k) == Some(0) && !scc => {
+                def.read(Reg::S(*code))?
+            }
+            // SCC of a bitwise operation: its (first) result is not 0.
+            (
+                "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32" | "s_nand_b32"
+                | "s_nor_b32" | "s_xnor_b32" | "s_not_b32" | "s_and_saveexec_b32"
+                | "s_or_saveexec_b32" | "s_andn2_saveexec_b32" | "s_andn1_saveexec_b32",
+                _,
+            ) if !scc => {
+                // A saveexec's result is the new EXEC.
+                let reg = match def.name().contains("saveexec") {
+                    true => Reg::S(EXEC),
+                    false => def.writes.iter().find(|w| w.0 != Reg::Scc)?.0,
+                };
+                def.write(reg)?
+            }
+            _ => return None,
+        };
+        let &m = st.masks.get(&mask)?;
+        (m != Bool::FALSE && m != Bool::TRUE).then(|| vec![(m, false)])
+    }
+
+    /// What the wave knows at a join edge, including a branch that reached it through
+    /// blocks with one incoming edge and an unconditional jump. A back edge can
+    /// change the values in the branch's condition, so stop before following one.
+    fn wave_join_edge(&self, mut q: usize, mut b: usize) -> Vec<(Bool, bool)> {
+        let p = self.x.p;
+        let st = self.x.st;
+        loop {
+            if let Some(facts) = self.wave_edge(q, b) {
+                return facts;
+            }
+            let [previous] = p.blocks[q].preds.as_slice() else {
+                return Vec::new();
+            };
+            if !prove_descriptor_relays()
+                || st.exits[q] != LaneExit::Jump(b)
+                || self.rpo[*previous] >= self.rpo[q]
+            {
+                return Vec::new();
+            }
+            b = q;
+            q = *previous;
+        }
+    }
+
     /// What holds in a lane that goes from IR block `q` to `b`.
     fn lane_edge(&self, q: usize, b: usize) -> Vec<(Bool, bool)> {
         let st = self.x.st;
@@ -18803,6 +18893,32 @@ impl<'a> Lower<'a> {
     }
 
     fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
+        self.dead_on_edge_with(b, n, reg, false)
+    }
+
+    /// [`Self::dead_on_edge`], and with `bits` also through what a lane mask's per-lane work
+    /// does with it, for a wave32 SGPR: the edge's lanes are the only ones whose bit of the
+    /// joined register is stale (each other lane brings its own edge's value), an AND with a
+    /// mask keeps only that mask's lanes' bits (an `s_andn2` the others', an OR's the others'),
+    /// and a spill to a VGPR lane and its restore move the dword, bits and all. A stale bit
+    /// that reaches EXEC, a whole-dword read (a compare, SCC, an address) or a branch is read.
+    /// `bits` is only asked where the edge brings a descriptor dword with no host value, so a
+    /// program that translated without it keeps its code.
+    fn dead_on_edge_with(&self, b: usize, n: usize, reg: Reg, bits: bool) -> bool {
+        self.dead_on_edge_from(b, n, reg, bits, None)
+    }
+
+    /// [`Self::dead_on_edge_with`] (with `bits`) for lane `lane` of the VGPR `reg` joins, a spill
+    /// slot: no lane reads a bit of what the edge left there, through restores and their readers.
+    fn dead_slot_on_edge(&self, b: usize, n: usize, reg: Reg, lane: u32) -> bool {
+        self.dead_on_edge_from(b, n, reg, true, Some(lane))
+    }
+
+    fn dead_on_edge_from(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
+        // `bits` only in the last retry (`DEAD_LANES`): what translated without it is unchanged.
+        if bits && !DEAD_LANES.get() {
+            return false;
+        }
         if self.console_cf { return false; }
         let p = self.x.p;
         let st = self.x.st;
@@ -18811,13 +18927,25 @@ impl<'a> Lower<'a> {
         // Where the stale value is, each with the guards of writes since that replaced it
         // where they were on: it is still there only where all of them were off.
         type Held = BTreeMap<Reg, Vec<Bool>>;
+        type Facts = Vec<(Bool, bool)>;
+        // With `bits`: the SGPRs of `Held` whose stale bits are only those of lanes meeting the
+        // facts (none: every lane's), and the VGPR lanes a `v_writelane_b32` spilled it to, with
+        // the facts of the SGPR spilled. Both are wave-wide, as an SGPR is.
+        #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        struct Bits {
+            masks: BTreeMap<Reg, Facts>,
+            // With the guards of writes that replaced it there (only in their lanes).
+            slots: BTreeMap<(u8, u32), (Facts, Vec<Bool>)>,
+            // In lockstep, what holds in every lane on the path (`Self::wave_edge`).
+            wave: Facts,
+        }
         // Most recent forward-edge lane conditions `(cond, holds)` known along the path from the
         // initial edge `(pred -> b)` (cleared on back edges, where loop-carried values can change).
         type Path = Vec<(Bool, bool)>;
         type Env = HashMap<Value, u32>;
         type State = (Env, Path);
-        type SeenStates = HashMap<(usize, Held), State>;
-        type Pending = BTreeMap<(usize, usize, Held), State>;
+        type SeenStates = HashMap<(usize, Held, Bits), State>;
+        type Pending = BTreeMap<(usize, usize, Held, Bits), State>;
         let push_cond = |path: &mut Path, cond: Bool, holds: bool| {
             if cond == Bool::TRUE && holds || cond == Bool::FALSE && !holds {
                 return;
@@ -18835,7 +18963,7 @@ impl<'a> Lower<'a> {
         // the other arm can still read a scalar written on this edge.
         let mut init_path = Path::new();
         let pred = p.blocks[b].preds[n];
-        if matches!(reg, Reg::V(_)) && self.rpo[pred] < self.rpo[b] {
+        if matches!(reg, Reg::V(_)) && slot.is_none() && self.rpo[pred] < self.rpo[b] {
             if let Some(&r) = st.reach.get(pred) {
                 push_cond(&mut init_path, r, true);
             }
@@ -18847,21 +18975,93 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let bits = bits
+            && !p.wave64
+            && match slot {
+                None => matches!(reg, Reg::S(c) if c != EXEC),
+                Some(_) => matches!(reg, Reg::V(_)),
+            };
+        if slot.is_some() && !bits {
+            return false;
+        }
+        // In lockstep every lane takes the wave's edge, so every lane's bit is stale.
+        let mut init_bits = Bits::default();
+        if bits && !st.lockstep && self.rpo[pred] < self.rpo[b] {
+            init_bits.masks.insert(reg, self.lane_edge(pred, b));
+        }
+        // ...but a wave takes a branch on a mask being 0 only when no lane's bit is set: what
+        // that says holds in every lane (the wave's facts), and so for every stale bit.
+        let wave = match bits && st.lockstep && self.rpo[pred] < self.rpo[b] {
+            true => self.wave_join_edge(pred, b),
+            false => Facts::new(),
+        };
+        if !wave.is_empty() {
+            init_bits.masks.insert(reg, wave.clone());
+        }
+        init_bits.wave = wave;
+        // A spill slot's start: its facts are the register's.
+        let mut init_held = Held::from([(reg, Vec::new())]);
+        if let (Some(lane), Reg::V(v)) = (slot, reg) {
+            let f = init_bits.masks.remove(&reg).unwrap_or_default();
+            init_bits.slots.insert((v, lane), (f, Vec::new()));
+            init_held.clear();
+        }
+        // In lockstep a whole-dword read sees every lane's bits: only facts that hold in every
+        // lane (a subset of the wave's) can show no lane runs it.
+        let universal = |f: &Facts, wave: &Facts| !st.lockstep || f.iter().all(|c| wave.contains(c));
+        // With `bits`, the lanes of each stale value's stale bits, met over the paths followed
+        // (none: every lane's), for copies: a value copied is stale where its source is.
+        let mut value_facts: HashMap<Value, Facts> = HashMap::new();
         // Per block reached and registers holding tainted values on entry:
         // the phi values and path conditions agreed on over all paths so far.
         let mut at: SeenStates = HashMap::new();
         // Worklist ordered by `(rpo[b], b, regs)` so forward-edge joins merge before the
         // join block is processed, avoiding quadratic re-visits across diamond chains.
         let mut pending: Pending = BTreeMap::new();
+        // Per block, registers and slots: the stale-bit facts met over the paths so far, so the
+        // walk keeps one state per place (fewer facts, more lanes) where paths bring different
+        // facts.
+        type Met = HashMap<(usize, Held, Vec<((u8, u32), Vec<Bool>)>), Bits>;
+        let mut met: Met = HashMap::new();
         let enqueue = |b: usize,
                        n: usize,
                        mut env: Env,
                        regs: Held,
+                       mut more: Bits,
                        mut path: Path,
                        tainted: &mut HashSet<Value>,
+                       value_facts: &mut HashMap<Value, Facts>,
                        at: &SeenStates,
-                       pending: &mut Pending| {
+                       pending: &mut Pending,
+                       met: &mut Met| {
             let block = &p.blocks[b];
+            if bits {
+                let shape = (b, regs.clone(), more.slots.iter().map(|(k, (_, o))| (*k, o.clone())).collect::<Vec<_>>());
+                if let Some(old) = met.get(&shape) {
+                    let both = |f: &Facts, g: &Facts| -> Facts { f.iter().copied().filter(|c| g.contains(c)).collect() };
+                    let empty = Facts::new();
+                    let mut m = Bits { wave: both(&old.wave, &more.wave), ..Bits::default() };
+                    for r in old.masks.keys().chain(more.masks.keys()) {
+                        let f = both(old.masks.get(r).unwrap_or(&empty), more.masks.get(r).unwrap_or(&empty));
+                        if !f.is_empty() {
+                            m.masks.insert(*r, f);
+                        }
+                    }
+                    for (k, (f, o)) in &more.slots {
+                        let g = old.slots.get(k).map_or(&empty, |x| &x.0);
+                        m.slots.insert(*k, (both(g, f), o.clone()));
+                    }
+                    if m != *old {
+                        // The state with more facts still pending covers fewer paths: drop it.
+                        if let Some((e, q)) = pending.remove(&(self.rpo[b], b, regs.clone(), old.clone())) {
+                            env.retain(|v, k| e.get(v) == Some(k));
+                            path.retain(|c| q.contains(c));
+                        }
+                    }
+                    more = m;
+                }
+                met.insert(shape, more.clone());
+            }
             let known: Vec<_> = block
                 .phis
                 .iter()
@@ -18873,7 +19073,7 @@ impl<'a> Lower<'a> {
                     None => env.remove(&v),
                 };
             }
-            let vgprs_only = regs.keys().all(|r| matches!(r, Reg::V(_)));
+            let vgprs_only = more.slots.is_empty() && regs.keys().all(|r| matches!(r, Reg::V(_)));
             if !vgprs_only {
                 path.clear();
             }
@@ -18917,6 +19117,11 @@ impl<'a> Lower<'a> {
             for phi in &block.phis {
                 if !matches!(phi.reg, Reg::V(_)) && regs.contains_key(&phi.reg) {
                     tainted.insert(phi.value);
+                    // A join is stale where the register is on this edge, met over the edges.
+                    if bits {
+                        let f = more.masks.get(&phi.reg).cloned().unwrap_or_default();
+                        value_facts.entry(phi.value).and_modify(|g| g.retain(|c| f.contains(c))).or_insert(f);
+                    }
                 }
             }
             let merge = |old_env: &HashMap<Value, u32>,
@@ -18935,7 +19140,7 @@ impl<'a> Lower<'a> {
                     .collect();
                 (agreed_env, agreed_path)
             };
-            if let Some((old_env, old_path)) = at.get(&(b, regs.clone())) {
+            if let Some((old_env, old_path)) = at.get(&(b, regs.clone(), more.clone())) {
                 let (agreed_env, agreed_path) = merge(old_env, old_path, &env, &path);
                 if agreed_env.len() == old_env.len() && agreed_path.len() == old_path.len() {
                     return;
@@ -18943,7 +19148,7 @@ impl<'a> Lower<'a> {
                 env = agreed_env;
                 path = agreed_path;
             }
-            let pkey = (self.rpo[b], b, regs);
+            let pkey = (self.rpo[b], b, regs, more);
             match pending.entry(pkey) {
                 std::collections::btree_map::Entry::Occupied(mut e) => {
                     let (old_env, old_path) = e.get();
@@ -18959,11 +19164,14 @@ impl<'a> Lower<'a> {
             b,
             n,
             HashMap::new(),
-            Held::from([(reg, Vec::new())]),
+            init_held,
+            init_bits,
             init_path,
             &mut tainted,
+            &mut value_facts,
             &at,
             &mut pending,
+            &mut met,
         );
         // Whether a lane on `path` under `guard` (and optional `extra` condition) can find it in `r`.
         let sees = |regs: &Held, path: &Path, r: Reg, guard: Option<Bool>, extra: Option<(Bool, bool)>| {
@@ -19047,10 +19255,49 @@ impl<'a> Lower<'a> {
                     }
             })
         };
+        // A spill or restore through one VGPR lane (`v_writelane_b32` or not, the VGPR, the
+        // lane, the SGPR; `None` for a constant spilled).
+        let lane_move = |inst: &Inst| -> Option<(bool, u8, u32, Option<u8>)> {
+            let Fields::Valu(v) = &inst.fields else { return None };
+            if v.sdwa.is_some() || v.dpp.is_some() {
+                return None;
+            }
+            let lane = |op: Operand| crate::resource::lane_of(op).filter(|&l| l < 32);
+            match (inst.name(), v.dst, &v.src[..]) {
+                ("v_writelane_b32", Some(Operand::Vector { reg, .. }), &[value, at]) => {
+                    let sgpr = match value {
+                        Operand::Scalar { code, .. } if code != NULL => Some(code),
+                        Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_) => None,
+                        _ => return None,
+                    };
+                    Some((true, reg, lane(at)?, sgpr))
+                }
+                (
+                    "v_readlane_b32",
+                    Some(Operand::Scalar { code, .. }),
+                    &[Operand::Vector { reg, .. }, at],
+                ) if code != EXEC => Some((false, reg, lane(at)?, Some(code))),
+                _ => None,
+            }
+        };
+        // Per lane, which lanes' bits of a bitwise SOP2's result come from operand `k`: `Some`
+        // of the other operand's lanes kept (`(lanes, false)`: those outside), `None` for all.
+        let kept_by = |name: &str, k: usize, other: Option<Bool>| -> Option<(Bool, bool)> {
+            let m = other?;
+            match (name, k) {
+                ("s_and_b32" | "s_nand_b32", _) | ("s_andn2_b32", 1) | ("s_orn2_b32", 0) => {
+                    Some((m, true))
+                }
+                ("s_or_b32" | "s_nor_b32", _) | ("s_andn2_b32", 0) | ("s_orn2_b32", 1) => {
+                    Some((m, false))
+                }
+                _ => None,
+            }
+        };
         let mut visits = 0;
-        while let Some(((_, b, mut regs), (env, mut path))) = pending.pop_first() {
+        while let Some(((_, b, mut regs, mut more), (env, mut path))) = pending.pop_first() {
             let block = &p.blocks[b];
-            let key = (b, regs.clone());
+            let key = (b, regs.clone(), more.clone());
             at.insert(key, (env.clone(), path.clone()));
             visits += 1;
             if visits > 4 * p.blocks.len() + 64 {
@@ -19060,17 +19307,359 @@ impl<'a> Lower<'a> {
             let mut fresh: HashSet<Reg> = HashSet::new();
             let mut last_clean_guard: Option<Bool> = None;
             for (i, inst) in block.insts.iter().enumerate() {
-                if regs.is_empty() {
+                more.masks.retain(|r, _| regs.contains_key(r));
+                if regs.is_empty() && more.slots.is_empty() {
                     break;
                 }
                 let guard = st.guards[b][i];
                 if let Some(g) = guard
                     && last_clean_guard != Some(g)
                 {
-                    if self.touches(g, &env, &tainted) {
+                    if self.touches(g, &env, &tainted)
+                        // With `bits` EXEC's bits are followed: an EXEC holding none of the stale
+                        // value's guards lanes the same whatever it was (the structure's bool for it
+                        // can still name the join it was cleared from).
+                        && !(bits
+                            && !regs.contains_key(&Reg::S(EXEC))
+                            && inst.read(Reg::S(EXEC)).is_some_and(|v| !tainted.contains(&v)))
+                    {
                         return false;
                     }
                     last_clean_guard = Some(g);
+                }
+                // Results the path's values fix (an AND with 0) hold nothing of it.
+                if bits
+                    && guard.is_none()
+                    && matches!(inst.fields, Fields::Sop { .. })
+                    && !inst.writes.is_empty()
+                    && inst.writes.iter().all(|&(_, w)| self.konst(&env, w).is_some())
+                {
+                    for &(r, _) in &inst.writes {
+                        regs.remove(&r);
+                        more.masks.remove(&r);
+                    }
+                    continue;
+                }
+                if bits {
+                    // The SGPR dword `k` of operand `op` reads, if it is a register.
+                    let dword = |op: &Operand, k: u8| -> Option<Reg> {
+                        match *op {
+                            Operand::Scalar { code, dwords } if code != NULL && k < dwords => Some(Reg::S(code + k)),
+                            _ => None,
+                        }
+                    };
+                    // The lanes of a stale dword's stale bits.
+                    let stale = |r: Reg| -> Option<Facts> {
+                        (!fresh.contains(&r) && sees(&regs, &path, r, None, None))
+                            .then(|| more.masks.get(&r).cloned().unwrap_or_default())
+                    };
+                    // What lane mask dword `k` of a clean operand is.
+                    let lanes = |op: &Operand, k: u8| -> Option<Bool> {
+                        if let Some(r) = dword(op, k) {
+                            return inst.read(r).and_then(|v| st.masks.get(&v).copied());
+                        }
+                        // A 64-bit inline constant is the 32-bit one sign-extended.
+                        match (scalar_constant(*op), k, op) {
+                            (Some(0), 0, _) | (Some(0), _, Operand::Const(_)) => Some(Bool::FALSE),
+                            (Some(u32::MAX), 0, _) | (Some(u32::MAX), _, Operand::Const(_)) => Some(Bool::TRUE),
+                            _ => None,
+                        }
+                    };
+                    let name = inst.name();
+                    let (base, wide) = match name.strip_suffix("_b64") {
+                        Some(n) => (n, true),
+                        None => (name.strip_suffix("_b32").unwrap_or(""), false),
+                    };
+                    let two = matches!(base, "s_and" | "s_or" | "s_xor" | "s_andn2" | "s_orn2" | "s_nand" | "s_nor" | "s_xnor");
+                    let one = matches!(base, "s_mov" | "s_not") || name == "s_and_saveexec_b32";
+                    // Per dword of the result, the lanes of its stale bits (`None`: clean), if
+                    // `inst` is lane-mask work: bitwise, each lane's bit made of that lane's bits.
+                    // The stale SGPRs `inst` reads, with their lanes.
+                    let stale_reads: Vec<(Reg, Facts)> = inst
+                        .reads
+                        .iter()
+                        .filter(|&&(r, _)| matches!(r, Reg::S(_) | Reg::Scc))
+                        .filter_map(|&(r, _)| Some((r, stale(r)?)))
+                        .collect();
+                    // A memory instruction's descriptor (or offset) is read by its active lanes
+                    // only: when no lane with a stale bit is on, none reads it.
+                    let sgpr_operands = |ops: &[&Operand]| {
+                        stale_reads.iter().all(|&(r, _)| {
+                            ops.iter().any(|op| (0..8).any(|k| dword(op, k) == Some(r)))
+                        })
+                    };
+                    // A descriptor operand the resources traced to loads holds those loads' dwords
+                    // on every path to it, and the lowering takes the descriptor from them, never
+                    // from the register's number: reading the stale dword there reads no bit of it.
+                    let traced = |sampler: bool| {
+                        self.descriptors.get(&((b, i), sampler)).is_some_and(|s| {
+                            s.leaves().iter().all(|l| matches!(l, Source::Loaded { .. }))
+                        })
+                    };
+                    let within = |op: &Operand, r: Reg| (0..8).any(|k| dword(op, k) == Some(r));
+                    let descriptor_only = !stale_reads.is_empty()
+                        && inst.reads.iter().all(|&(r, _)| {
+                            stale_reads.iter().any(|s| s.0 == r)
+                                || fresh.contains(&r)
+                                || !sees(&regs, &path, r, None, None)
+                                    && !matches!(r, Reg::V(v) if more.slots.keys().any(|s| s.0 == v))
+                        })
+                        && stale_reads.iter().all(|&(r, _)| match &inst.fields {
+                            Fields::Image { rsrc, sampler, .. } => {
+                                within(rsrc, r) && traced(false)
+                                    || sampler.as_ref().is_some_and(|s| within(s, r)) && traced(true)
+                            }
+                            Fields::Buffer { rsrc, .. } => within(rsrc, r) && traced(false),
+                            Fields::Smem { base, .. } if name.starts_with("s_buffer_") => {
+                                within(base, r) && traced(false)
+                            }
+                            _ => false,
+                        });
+                    // A `v_cndmask_b32` reads its mask a lane's bit at a time, in the lanes that
+                    // run it: when none of them has a stale bit, its result holds none of it.
+                    if inst.name() == "v_cndmask_b32"
+                        && let Fields::Valu(v) = &inst.fields
+                        && v.sdwa.is_none()
+                        && v.dpp.is_none()
+                        && let Some(mask) = v.src.get(2)
+                        && !stale_reads.is_empty()
+                        && stale_reads.iter().all(|&(r, _)| within(mask, r))
+                        && inst.reads.iter().all(|&(r, _)| {
+                            stale_reads.iter().any(|s| s.0 == r)
+                                || fresh.contains(&r)
+                                || !sees(&regs, &path, r, None, None)
+                                    && !matches!(r, Reg::V(v) if more.slots.keys().any(|s| s.0 == v))
+                        })
+                        && let Some(on) = inst.read(Reg::S(EXEC)).and_then(|v| st.masks.get(&v).copied())
+                        && stale_reads.iter().all(|(_, f)| {
+                            let mut all = f.clone();
+                            all.push((on, true));
+                            all.extend(guard.map(|g| (g, true)));
+                            !st.bools.meet_bounded(&all, 512)
+                        })
+                    {
+                        if guard.is_none() {
+                            for &(r, _) in &inst.writes {
+                                regs.remove(&r);
+                            }
+                        }
+                        continue;
+                    }
+                    if descriptor_only {
+                        if guard.is_none() {
+                            for &(r, _) in &inst.writes {
+                                regs.remove(&r);
+                                more.masks.remove(&r);
+                            }
+                        }
+                        continue;
+                    }
+                    let memory = match &inst.fields {
+                        Fields::Buffer { rsrc, soffset, .. } => sgpr_operands(&[rsrc, soffset]),
+                        Fields::Image { rsrc, sampler: Some(sampler), .. } => sgpr_operands(&[rsrc, sampler]),
+                        Fields::Image { rsrc, sampler: None, .. } => sgpr_operands(&[rsrc]),
+                        _ => false,
+                    };
+                    if memory && !stale_reads.is_empty() {
+                        let on = inst.read(Reg::S(EXEC)).and_then(|v| st.masks.get(&v).copied());
+                        let off = stale_reads.iter().all(|(_, f)| {
+                            if !universal(f, &more.wave) {
+                                return false;
+                            }
+                            let mut all = f.clone();
+                            all.extend(on.map(|m| (m, true)));
+                            all.extend(guard.map(|g| (g, true)));
+                            on.is_some() && !st.bools.meet_bounded(&all, 512)
+                        });
+                        if off {
+                            // Its results are as with any value, in the lanes that are on.
+                            if guard.is_none() {
+                                for &(r, _) in &inst.writes {
+                                    regs.remove(&r);
+                                    more.masks.remove(&r);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let mut out: Option<Vec<Option<Facts>>> = None;
+                    // A copy (an `s_mov`, a swap's XOR that gives a value back) is its source,
+                    // stale or not, whatever the XOR's other operand.
+                    let copies: Vec<_> = inst
+                        .writes
+                        .iter()
+                        .filter(|&&(r, _)| r != Reg::Scc)
+                        .map(|&(_, w)| crate::structure::copied(inst, w, |x| self.def_inst(x)))
+                        .collect();
+                    if matches!(inst.fields, Fields::Sop { .. })
+                        && inst.write(Reg::S(EXEC)).is_none()
+                        && !copies.is_empty()
+                        && copies.iter().all(Option::is_some)
+                        && inst.reads.iter().any(|&(r, _)| stale(r).is_some())
+                    {
+                        let words = copies
+                            .iter()
+                            .map(|&x| {
+                                let x = x.expect("a copy");
+                                tainted.contains(&x).then(|| value_facts.get(&x).cloned().unwrap_or_default())
+                            })
+                            .collect();
+                        out = Some(words);
+                    } else if let Fields::Sop { src, .. } = &inst.fields
+                        && (two && src.len() >= 2 || one && !src.is_empty())
+                        && inst.read(Reg::Scc).is_none()
+                    {
+                        let ops = if two { &src[..2] } else { &src[..1] };
+                        let mut words = Vec::new();
+                        for k in 0..if wide { 2 } else { 1 } {
+                            let mut facts: Option<Facts> = None;
+                            for (j, op) in ops.iter().enumerate() {
+                                let Some(mut f) = dword(op, k).and_then(stale) else { continue };
+                                // Narrowed by the other operand's lanes (EXEC's, for a saveexec).
+                                let other = if two {
+                                    let o = &ops[1 - j];
+                                    dword(o, k).and_then(stale).is_none().then(|| lanes(o, k)).flatten()
+                                } else if name == "s_and_saveexec_b32" {
+                                    inst.read(Reg::S(EXEC)).and_then(|v| st.masks.get(&v).copied())
+                                } else {
+                                    None
+                                };
+                                let kept = if two {
+                                    kept_by(&format!("{base}_b32"), j, other)
+                                } else {
+                                    other.map(|m| (m, true))
+                                };
+                                f.extend(kept);
+                                // Two stale operands: the facts both agree on (more lanes).
+                                facts = Some(match facts {
+                                    None => f,
+                                    Some(g) => g.iter().copied().filter(|c| f.contains(c)).collect(),
+                                });
+                            }
+                            // No lane has a stale bit: that dword is clean.
+                            words.push(facts.filter(|f| st.bools.meet_bounded(f, 512)));
+                        }
+                        if words.iter().any(Option::is_some) || ops.iter().any(|op| (0..2).any(|k| dword(op, k).and_then(stale).is_some())) {
+                            out = Some(words);
+                        }
+                    }
+                    if let Some(words) = out {
+                        let Fields::Sop { dst, .. } = &inst.fields else { unreachable!() };
+                        let any = words.iter().any(Option::is_some);
+                        let befores: Vec<_> = inst.writes.iter().map(|&(r, _)| guard.is_some().then(|| stale(r)).flatten()).collect();
+                        for (&(r, w), before) in inst.writes.iter().zip(befores) {
+                            // The destination dword's facts; SCC (and a saveexec's EXEC) is stale
+                            // where any dword is, the saveexec's destination (the old EXEC) clean.
+                            let f = match (name, r) {
+                                (_, Reg::Scc) => any.then(Facts::new),
+                                ("s_and_saveexec_b32", Reg::S(c)) if c == EXEC => words[0].clone(),
+                                ("s_and_saveexec_b32", _) => None,
+                                (_, Reg::S(c)) => match *dst {
+                                    Some(Operand::Scalar { code, .. }) if c >= code => words.get(usize::from(c - code)).cloned().flatten(),
+                                    _ => Some(Facts::new()),
+                                },
+                                _ => Some(Facts::new()),
+                            };
+                            // Under a guard the lowered write is made in the guard's lanes only:
+                            // the others keep what the register held, stale or not.
+                            let Some(f) = f else {
+                                if guard.is_none() {
+                                    regs.remove(&r);
+                                    more.masks.remove(&r);
+                                }
+                                continue;
+                            };
+                            let f: Facts = match before {
+                                Some(g) => f.into_iter().filter(|c| g.contains(c)).collect(),
+                                None => f,
+                            };
+                            if r == Reg::S(EXEC) {
+                                return false;
+                            }
+                            fresh.remove(&r);
+                            regs.insert(r, Vec::new());
+                            match r {
+                                Reg::S(_) => more.masks.insert(r, f.clone()),
+                                _ => more.masks.remove(&r),
+                            };
+                            path.clear();
+                            value_facts
+                                .entry(w)
+                                .and_modify(|g| g.retain(|c| f.contains(c)))
+                                .or_insert_with(|| f.clone());
+                            if tainted.insert(w) {
+                                last_clean_guard = None;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if bits {
+                    let stale = |r: Reg| -> Option<Facts> {
+                        (!fresh.contains(&r) && sees(&regs, &path, r, None, None))
+                            .then(|| more.masks.get(&r).cloned().unwrap_or_default())
+                    };
+                    // A spill moves the dword to a VGPR lane and a restore back, whatever EXEC
+                    // holds (neither reads it). The VGPR's other lanes are other values.
+                    if let Some((spill, v, lane, sgpr)) = lane_move(inst)
+                        && !regs.contains_key(&Reg::V(v))
+                    {
+                        if spill {
+                            // A lowered write under a guard is made in the guard's lanes only.
+                            match sgpr.and_then(|c| stale(Reg::S(c))) {
+                                Some(f) => {
+                                    more.slots.insert((v, lane), (f, Vec::new()));
+                                }
+                                None => match guard {
+                                    None => {
+                                        more.slots.remove(&(v, lane));
+                                    }
+                                    Some(g) => {
+                                        if let Some((_, offs)) = more.slots.get_mut(&(v, lane))
+                                            && offs.len() < 8
+                                            && !offs.contains(&g)
+                                        {
+                                            offs.push(g);
+                                            offs.sort_unstable();
+                                        }
+                                    }
+                                },
+                            }
+                            continue;
+                        } else if let Some(c) = sgpr
+                            && let held = more.slots.get(&(v, lane)).filter(|(_, offs)| guard.is_none_or(|g| !offs.contains(&g)))
+                            && (guard.is_none() || held.is_some())
+                        {
+                            let r = Reg::S(c);
+                            fresh.remove(&r);
+                            match held.map(|(f, _)| f.clone()) {
+                                Some(f) => {
+                                    regs.insert(r, Vec::new());
+                                    path.clear();
+                                    if let Some(w) = inst.write(r) {
+                                        value_facts.entry(w).and_modify(|g| g.retain(|c| f.contains(c))).or_insert_with(|| f.clone());
+                                        if tainted.insert(w) {
+                                            last_clean_guard = None;
+                                        }
+                                    }
+                                    more.masks.insert(r, f);
+                                }
+                                None => {
+                                    regs.remove(&r);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // Any other read of a VGPR holding a spilled lane reads it.
+                // (A lane move of another lane of it reads only that lane.)
+                // A restore under a guard that replaced the lane reads what replaced it.
+                let other_lane = lane_move(inst).is_some_and(|(_, v, lane, _)| {
+                    more.slots.get(&(v, lane)).is_none_or(|(_, offs)| guard.is_some_and(|g| offs.contains(&g)))
+                });
+                if !other_lane && inst.reads.iter().any(|&(r, _)| matches!(r, Reg::V(v) if more.slots.keys().any(|s| s.0 == v))) {
+                    return false;
                 }
                 // The closing branch is the lane's exit, tested below.
                 if !inst.name().starts_with("s_cbranch")
@@ -19091,8 +19680,46 @@ impl<'a> Lower<'a> {
                     if !pure {
                         return false;
                     }
+                    // With `bits`, a lane's result is made of that lane's operands (each lane
+                    // keeps its own scalars), so it is stale where a stale operand is, unless
+                    // one is a lane mask read whole (every lane's bit, as a compare of it does).
+                    // In lockstep a scalar is the wave's: a stale operand reaches every lane.
+                    let lane_facts = (bits && !st.lockstep).then(|| {
+                        let mut out: Option<Facts> = None;
+                        for &(r, v) in &inst.reads {
+                            if fresh.contains(&r) || !sees(&regs, &path, r, guard, None) {
+                                continue;
+                            }
+                            let f = match r {
+                                Reg::V(_) => return None,
+                                Reg::S(_) if st.masks.contains_key(&v) => return None,
+                                _ => more.masks.get(&r)?.clone(),
+                            };
+                            out = Some(match out {
+                                None => f,
+                                Some(g) => g.into_iter().filter(|c| f.contains(c)).collect(),
+                            });
+                        }
+                        out
+                    }).flatten().filter(|f| !f.is_empty());
                     for &(r, w) in &inst.writes {
                         fresh.remove(&r);
+                        // Under a guard the other lanes keep what was there, stale or not.
+                        let f = lane_facts.clone().filter(|_| matches!(r, Reg::S(_) | Reg::Scc)).and_then(|f| match guard {
+                            None => Some(f),
+                            Some(_) if !regs.contains_key(&r) => Some(f),
+                            Some(_) => more.masks.get(&r).map(|g| f.into_iter().filter(|c| g.contains(c)).collect()),
+                        }).filter(|f: &Facts| !f.is_empty());
+                        match f {
+                            Some(f) => {
+                                value_facts.entry(w).and_modify(|g| g.retain(|c| f.contains(c))).or_insert_with(|| f.clone());
+                                more.masks.insert(r, f);
+                            }
+                            None => {
+                                value_facts.insert(w, Facts::new());
+                                more.masks.remove(&r);
+                            }
+                        }
                         regs.insert(r, Vec::new());
                         if !matches!(r, Reg::V(_)) {
                             path.clear();
@@ -19148,13 +19775,15 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            if regs.is_empty() {
+            more.masks.retain(|r, _| regs.contains_key(r));
+            if regs.is_empty() && more.slots.is_empty() {
                 continue;
             }
             let into = |t: usize| p.blocks[t].preds.iter().position(|&q| q == b);
             let mut go = |t: usize,
                           env,
                           mut regs: Held,
+                          mut more: Bits,
                           mut path: Path,
                           tainted: &mut HashSet<Value>| match into(t) {
                 Some(n) => {
@@ -19162,8 +19791,31 @@ impl<'a> Lower<'a> {
                     if self.rpo[t] <= self.rpo[b] {
                         regs.values_mut().for_each(Vec::clear);
                         path.clear();
+                        // So are the lanes of stale bits: every bit is stale on the next trip.
+                        // ...but the lanes of stale bits stay those meeting facts on values
+                        // made off the loop: those lanes and values are the same every trip.
+                        let cycle = self.cycle_of(t);
+                        let keep = |f: &mut Facts| f.retain(|&(c, _)| self.made_off(c, &cycle));
+                        more.masks.values_mut().for_each(keep);
+                        more.slots.values_mut().for_each(|(f, offs)| {
+                            keep(f);
+                            offs.clear();
+                        });
+                        keep(&mut more.wave);
+                    } else if bits && st.lockstep && let Some(w) = self.wave_edge(b, t) {
+                        // What the wave's edge says holds in every lane, so for every stale bit.
+                        for c in w {
+                            if more.wave.len() < 16 && !more.wave.contains(&c) {
+                                more.wave.push(c);
+                                for &r in regs.keys().filter(|r| matches!(r, Reg::S(_))) {
+                                    more.masks.entry(r).or_default();
+                                }
+                                more.masks.values_mut().for_each(|f| f.push(c));
+                                more.slots.values_mut().for_each(|(f, _)| f.push(c));
+                            }
+                        }
                     }
-                    enqueue(t, n, env, regs, path, tainted, &at, &mut pending);
+                    enqueue(t, n, env, regs, more, path, tainted, &mut value_facts, &at, &mut pending, &mut met);
                     true
                 }
                 None => false,
@@ -19171,13 +19823,23 @@ impl<'a> Lower<'a> {
             let ok = match st.exits[b] {
                 LaneExit::End => true,
                 LaneExit::Indirect => false,
-                LaneExit::Jump(t) => go(t, env, regs, path, &mut tainted),
+                LaneExit::Jump(t) => go(t, env, regs, more, path, &mut tainted),
                 LaneExit::Branch {
                     when,
                     taken,
                     not_taken,
                 } => {
                     let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::new());
+                    // With `bits`, a branch on an SCC the path's values fix (an AND with 0's) goes
+                    // one way only, whatever the structure's condition for it says.
+                    if bits
+                        && let Some(br) = block.insts.last()
+                        && matches!(br.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
+                        && let Some(k) = br.read(Reg::Scc).and_then(|v| self.konst(&env, v))
+                    {
+                        yes = (k != 0) == (br.name() == "s_cbranch_scc1");
+                        no = !yes;
+                    }
                     if no && yes && self.touches(when, &env, &tainted) {
                         false
                     } else {
@@ -19201,14 +19863,14 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
-                        let vgprs_only = regs.keys().all(|r| matches!(r, Reg::V(_)));
+                        let vgprs_only = more.slots.is_empty() && regs.keys().all(|r| matches!(r, Reg::V(_)));
                         let mut taken_path = path.clone();
                         if vgprs_only {
                             push_cond(&mut taken_path, when, true);
                             push_cond(&mut path, when, false);
                         }
-                        (!yes || go(taken, env.clone(), regs.clone(), taken_path, &mut tainted))
-                            && (!no || go(not_taken, env, regs, path, &mut tainted))
+                        (!yes || go(taken, env.clone(), regs.clone(), more.clone(), taken_path, &mut tainted))
+                            && (!no || go(not_taken, env, regs, more, path, &mut tainted))
                     }
                 }
             };
@@ -19253,6 +19915,45 @@ impl<'a> Lower<'a> {
             }
             set
         })
+    }
+
+    /// The blocks on a cycle through block `t` (reached from it and reaching it).
+    fn cycle_of(&self, t: usize) -> Vec<bool> {
+        let blocks = &self.x.p.blocks;
+        let walk = |next: &dyn Fn(usize) -> Vec<usize>| {
+            let mut seen = vec![false; blocks.len()];
+            let mut stack = next(t);
+            while let Some(x) = stack.pop() {
+                if !std::mem::replace(&mut seen[x], true) {
+                    stack.extend(next(x));
+                }
+            }
+            seen
+        };
+        let from = walk(&|x| blocks[x].exit.successors());
+        let to = walk(&|x| blocks[x].preds.clone());
+        from.iter().zip(to).map(|(&a, b)| a && b).collect()
+    }
+
+    /// Whether every atom of `c` is a value made off `cycle` (an input, or a value from a block
+    /// no trip round it runs again): every trip round it gives the atom the same value.
+    fn made_off(&self, c: Bool, cycle: &[bool]) -> bool {
+        let mut stack = vec![c];
+        let mut seen = HashSet::new();
+        while let Some(c) = stack.pop() {
+            let Some((atom, lo, hi)) = self.x.st.bools.node(c) else { continue };
+            if !seen.insert(c) {
+                continue;
+            }
+            if let Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::Opaque(v) | Atom::Split(v) = atom {
+                let def = self.def_block.get(&v).or(self.phi_at.get(&v).map(|(d, _)| d));
+                if def.is_some_and(|&d| cycle[d]) {
+                    return false;
+                }
+            }
+            stack.extend([lo, hi]);
+        }
+        true
     }
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
@@ -20457,6 +21158,8 @@ impl<'a> Lower<'a> {
                     stale_why = Some(why);
                     Ok(this.s.m.i32(0))
                 }
+                // A descriptor dword with no host value no lane reads a bit of past the join.
+                Err(why) if no_host_value(why) && this.dead_on_edge_with(b, n, phi.reg, true) => Ok(this.s.m.i32(0)),
                 r => r,
             };
             let lo = stale(lo, self);
@@ -20576,6 +21279,7 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
+                let mut unread = false;
                 // A root parameter is loaded on its first use, in the entry block (`user_at`). A
                 // join can be that first use (#272): an input that one arm copies away and back
                 // reaches the join unread on the other, so it is loaded here.
@@ -20682,6 +21386,14 @@ impl<'a> Lower<'a> {
                     {
                         self.s.m.i32(0)
                     }
+                    // A descriptor dword with no host value that no lane of the edge reads a
+                    // bit of, through lane-mask work and spills ([`Self::dead_on_edge_with`]).
+                    (Some(Val::Missing(why)), false)
+                        if read && no_host_value(why) && self.dead_on_edge_with(b, n, phi.reg, true) =>
+                    {
+                        unread = true;
+                        self.s.m.i32(0)
+                    }
                     (Some(Val::Missing(why)), _) if read => {
                         retry.push((phi.value, why));
                         continue 'phi;
@@ -20693,7 +21405,7 @@ impl<'a> Lower<'a> {
                     _ if bit => self.s.m.bool(false),
                     _ => self.s.m.i32(0),
                 };
-                if read && scalar && !self.never_taken(q, b) && !self.dead_on_edge(b, n, phi.reg) {
+                if read && scalar && !unread && !self.never_taken(q, b) && !self.dead_on_edge(b, n, phi.reg) {
                     read_vals.push(x);
                 }
                 incoming.push((x, qb));
@@ -20728,7 +21440,15 @@ impl<'a> Lower<'a> {
                     let Some(qb) = self.tail[q] else { continue };
                     let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                     let a = p.blocks[b].phis[i].args[n];
-                    let y = self.spill_slot(a, lane, &mut Vec::new(), true);
+                    let mut y = self.spill_slot(a, lane, &mut Vec::new(), true);
+                    // A descriptor dword with no host value that no lane reads a bit of past the
+                    // join ([`Self::dead_slot_on_edge`]): any value.
+                    if let Err(why) = y
+                        && no_host_value(why)
+                        && self.dead_slot_on_edge(b, n, p.blocks[b].phis[i].reg, lane)
+                    {
+                        y = Ok(self.s.m.i32(0));
+                    }
                     ys.push(if stale_joins() { y } else { Ok(y.map_err(|w| unsupported(p.blocks[b].offset, w))?) });
                     qbs.push(qb);
                 }
@@ -20915,6 +21635,16 @@ impl<'a> Lower<'a> {
                     // In lockstep the edge is the wave's: the lane's bit of the number it brings,
                     // where that has one after all (EXEC joined earlier, which no mask tracks);
                     // where not, the refusal says what it is.
+                    // A descriptor dword with no host value that no lane reads a bit of past the
+                    // join ([`Self::dead_on_edge_with`], with what the wave's edges say): any bit.
+                    (None, Some(&Val::Missing(why)))
+                        if number
+                            && self.x.st.lockstep
+                            && no_host_value(why)
+                            && self.dead_on_edge_with(b, n, phi.reg, true) =>
+                    {
+                        self.s.m.bool(false)
+                    }
                     (None, Some(Val::Missing(_))) if number && self.x.st.lockstep => {
                         let was = std::mem::replace(&mut self.mask_ok, true);
                         let word = self.i32_of(arg);
@@ -22409,6 +23139,156 @@ mod tests {
         ];
         let (layout, used) = texture_tables();
         lower_with(&[&SPILLED_WITH_NO_VALUE[..], &more].concat(), layout, used).unwrap();
+    }
+
+    /// [`lower_wave_on_host`] for a 32-lane program run in lockstep (`lockstep.rs`): branches on
+    /// masks made tests of the whole mask, one console wave per host wave.
+    fn lower_lockstep(words: &[u32], layout: Vec<RootParam>, used: Vec<UsedResource>) -> Result<Lowered, crate::ShaderError> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | sgprs.max(2) << 1, threads: [32, 1, 1] }),
+            code,
+        };
+        let p = super::super::lockstep::branches(&ir::build(&native.code, false, 256).unwrap());
+        let st = structure::lockstep(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0, mesh_fit: Default::default(),
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: true,
+            zero_copy_memory: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            view_marks: false,
+        })
+    }
+
+    /// Dword 7 of an eight-dword load of a buffer's descriptor (no host value) stays in s15 where
+    /// an if skips the compare that reuses s15 as a mask, and after the if s15 is ANDed with the
+    /// if's condition into a new EXEC. In lockstep the wave skips only when no lane is in the
+    /// if's EXEC, so every lane's stale bit is cleared by that AND. The same is true when
+    /// the skip reaches the join through a relay block with no other entry. With
+    /// `s_mov_b32 s18, s15` instead, EXEC takes the stale bits of the lanes back on, and it stays
+    /// refused.
+    #[test]
+    fn a_stale_dword_anded_with_the_skipped_ifs_mask_into_exec_lowers_in_lockstep() {
+        let program = |op: u32, relay: bool| {
+            let mut words = vec![
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF40C_0202,
+                0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], null
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+                0xE030_2000,
+                0x8002_0300, // buffer_load_dword v3, v0, s[8:11], 0 idxen
+                0xD4C4_0010,
+                0x0202_0085, // v_cmp_gt_u32 s16, 5, v0
+                0xBE91_3C10, // s_and_saveexec_b32 s17, s16
+                if relay { 0xBF88_0003 } else { 0xBF88_0002 }, // s_cbranch_execz JOIN or RELAY
+                0xD4C4_000F,
+                0x0202_0082, // v_cmp_gt_u32 s15, 2, v0
+            ];
+            if relay {
+                words.extend([
+                    0xBF82_0001, // s_branch JOIN
+                    0xBE9F_0380, // RELAY: s_mov_b32 s31, 0
+                ]);
+            }
+            words.extend([
+                0xBEFE_0311, // JOIN: s_mov_b32 exec_lo, s17
+                op,          // s_and_b32 s18, s15, s16 (or s_mov_b32 s18, s15)
+                0xBE93_3C12, // s_and_saveexec_b32 s19, s18
+                0xBF88_0004, // s_cbranch_execz END
+                0xBF8C_3F70, // s_waitcnt vmcnt(0)
+                0x7E04_0303, // v_mov_b32 v2, v3
+                0xDC70_8000,
+                0x0002_0201, // global_store_dword v1, v2, s[2:3]
+                S_ENDPGM,
+            ]);
+            words
+        };
+        let (layout, used) = two_buffers();
+        let lowered = |op: u32, dead_lanes: bool, relay: bool, relay_proof: bool| {
+            super::DEAD_LANES.set(dead_lanes);
+            super::PROVE_DESCRIPTOR_RELAYS.set(Some(relay_proof));
+            let r = lower_lockstep(&program(op, relay), layout.clone(), used.clone());
+            super::PROVE_DESCRIPTOR_RELAYS.set(None);
+            super::DEAD_LANES.set(false);
+            r
+        };
+        assert!(lowered(0x8712_100F, true, true, false).is_err());
+        for relay in [false, true] {
+            assert!(lowered(0x8712_100F, false, relay, true).is_err());
+            let made = lowered(0x8712_100F, true, relay, true);
+            assert!(made.is_ok(), "relay={relay}: {:?}", made.err());
+            assert!(lowered(0xBE92_030F, true, relay, true).is_err());
+        }
+    }
+
+    /// The console compiler's flag for an if it may skip: `s16` is -1 where the then-part reused
+    /// s15 (dword 7 of an eight-dword load of a buffer's descriptor, no host value) for data and 0
+    /// on the skip, and `s_and_b32 s17, s16, exec_lo; s_cbranch_scc0` jumps past the read of s15
+    /// whenever the flag is 0. In lockstep the branch's condition is the wave's, so only the AND
+    /// with 0 shows the stale edge never reaches the read. With the flag -1 on the skip too, the
+    /// read is reached and it stays refused.
+    #[test]
+    fn a_stale_dword_behind_an_and_with_a_zero_flag_lowers_in_lockstep() {
+        let program = |flag: u32| {
+            [
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF40C_0202,
+                0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], null
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+                0xE030_2000,
+                0x8002_0300, // buffer_load_dword v3, v0, s[8:11], 0 idxen
+                0xBF06_8001, // s_cmp_eq_u32 s1, 0
+                0xBF85_0003, // s_cbranch_scc1 SKIP
+                0xBE8F_0387, // s_mov_b32 s15, 7 (the register reused for data)
+                0xBE90_03C1, // s_mov_b32 s16, -1
+                0xBF82_0001, // s_branch JOIN
+                flag,        // SKIP: s_mov_b32 s16, 0 (or -1)
+                0x8711_7E10, // JOIN: s_and_b32 s17, s16, exec_lo
+                0xBF84_0005, // s_cbranch_scc0 END
+                0x7E04_020F, // v_mov_b32 v2, s15
+                0xBF8C_3F70, // s_waitcnt vmcnt(0)
+                0x4A04_0702, // v_add_nc_u32 v2, v2, v3
+                0xDC70_8000,
+                0x0002_0201, // global_store_dword v1, v2, s[2:3]
+                S_ENDPGM,
+            ]
+        };
+        let (layout, used) = two_buffers();
+        let lowered = |flag: u32, dead_lanes: bool| {
+            super::DEAD_LANES.set(dead_lanes);
+            let r = lower_lockstep(&program(flag), layout.clone(), used.clone());
+            super::DEAD_LANES.set(false);
+            r
+        };
+        assert!(lowered(0xBE90_0380, false).is_err());
+        let made = lowered(0xBE90_0380, true);
+        assert!(made.is_ok(), "{:?}", made.err());
+        assert!(lowered(0xBE90_03C1, true).is_err());
     }
 
     /// A dword the host has no value for (dword 7 of an eight-dword load of a buffer's, outside the descriptor) spilled to a

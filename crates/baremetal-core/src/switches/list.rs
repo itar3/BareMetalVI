@@ -359,6 +359,8 @@ super::switches! {
         "0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder";
     TRACE_BIND: Bool = "off", Gpu, Diagnostic, Set,
         "Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw";
+    TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,
+        "Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure", requires BVH_BUILDER;
     TRACE_CONTENT: String = "unset", Gpu, Diagnostic, Value,
         "<dir>[,<seconds>[,<format>]]: dumps content draws' tables and textures, from that second, one format only";
     TRACE_DESCRIPTORS: Enum = "unset", Gpu, Diagnostic, Value,
@@ -489,6 +491,8 @@ super::switches! {
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
+    REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
+        "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
@@ -527,6 +531,8 @@ super::switches! {
         "Turns off the lockstep fallback, so programs it would run are refused as before";
     NO_ORDERED_ATOMICS: Bool = "off", Shader, KillSwitch, Number,
         "Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views";
+    PROVE_DESCRIPTOR_RELAYS: Bool = "on", Shader, KillSwitch, Number,
+        "Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,

@@ -741,10 +741,19 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
+/// Only modes 4 and 5 have a channel rotation field.
+fn bc7_rotation(ctrl: u16) -> usize {
+    if matches!(ctrl & 7, 4 | 5) {
+        usize::from(ctrl >> 3 & 3)
+    } else {
+        0
+    }
+}
+
 /// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
 /// with the rotated channel.
 fn bc7_precision(ctrl: u16) -> [u8; 4] {
-    let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
+    let (mode, rot) = (ctrl & 7, bc7_rotation(ctrl));
     let mut p = BC7_BITS[usize::from(mode)];
     if rot != 0 {
         p.swap(3, rot - 1);
@@ -849,7 +858,7 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
     let mode = ctrl & 7;
     let subsets = usize::from((ctrl & 0xff) >> 6);
     let part = usize::from(ctrl >> 8 & 63);
-    let rot = usize::from(ctrl >> 3 & 3);
+    let rot = bc7_rotation(ctrl);
     let mut w = Bits::default();
     w.put(1 << mode, u32::from(mode) + 1);
     match mode {
@@ -1336,6 +1345,45 @@ mod tests {
         w.put(1, 1);
         w.put(1, 1);
         assert_eq!(dst, w.v.to_le_bytes());
+    }
+
+    #[test]
+    fn bc7_modes_without_rotation_ignore_control_rotation_bits() {
+        let mut t = Tables::parse(&tables()).unwrap();
+        let mut record = [0; 32];
+        record[4..12].copy_from_slice(&[6, 12, 18, 24, 30, 36, 42, 48]);
+        record[12..22].copy_from_slice(&[2, 4, 6, 8, 10, 12, 14, 16, 18, 20]);
+        for (mode, subsets) in [(0, 3), (1, 2), (2, 3), (3, 2), (6, 1), (7, 2)] {
+            let ctrl = mode | (subsets << 6);
+            let mut unpack = |ctrl| {
+                t.ctrl7[0] = ctrl;
+                let mut block = [0; 16];
+                bc7([record.as_slice()].into_iter(), [block.as_mut_slice()].into_iter(), &t)
+                    .unwrap();
+                block
+            };
+            let expected = unpack(ctrl);
+            for rot in 1..=3 {
+                assert_eq!(unpack(ctrl | (rot << 3)), expected, "mode {mode}, bits {rot}");
+            }
+        }
+    }
+
+    #[test]
+    fn bc7_modes_four_and_five_keep_rotation() {
+        let mut t = Tables::parse(&tables()).unwrap();
+        let mut record = [0; 32];
+        record[4..12].copy_from_slice(&[6, 12, 18, 24, 30, 36, 42, 48]);
+        for mode in [4, 5] {
+            for rot in 1..=3 {
+                let ctrl = 0x40 | mode | (rot << 3);
+                t.ctrl7[0] = ctrl;
+                let mut block = [0; 16];
+                bc7([record.as_slice()].into_iter(), [block.as_mut_slice()].into_iter(), &t)
+                    .unwrap();
+                assert_eq!(u16::from(block[0]) >> (mode + 1) & 3, rot);
+            }
+        }
     }
 
     #[test]

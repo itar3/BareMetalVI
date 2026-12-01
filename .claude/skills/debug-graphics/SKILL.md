@@ -7,14 +7,12 @@ description: Diagnose rendering problems on the native Metal host (black, green 
 
 Always start from evidence: dump what was drawn, then form one hypothesis. Keep dumps outside the repo, and never commit or upload them; they contain game content.
 
-## Switches (all off by default)
+## Switches (all off by default; the full list is docs/switches.md)
 
 | Variable | What it does |
 |---|---|
 | `BAREMETAL_GUESS_GRAPHICS=1` | Builds Metal pipelines for draws (needed for anything to draw) |
 | `BAREMETAL_PRESENT_PLANE=<n>` | Shows only plane n, counted from 0, disabling native two-plane compositing. Out-of-range indices fall back to the largest plane. |
-| `BAREMETAL_PRESENT_TOP=0` | Swaps the native composite order. Default plane 1 (UI) over plane 0 (scene) is a guess about console order based on the measured run. Both planes scale linearly; output alpha is 1 even when scene alpha is 0. |
-| `BAREMETAL_PRESENT_PREMULTIPLIED=1` | Uses `bottom.rgb * (1 - top.a) + top.rgb`; default straight alpha uses `bottom.rgb * (1 - top.a) + top.rgb * top.a`. Ignored for a single-plane present. |
 | `BAREMETAL_TRACE_TARGETS=1` | Logs per present which textures were drawn to, cleared or lost draws (`dropped`), which was presented, the work dropped since the last present by reason (`reasons=`), and each pipeline whose draws, dispatches or indirect executions were dropped (`draws dropped (no host pipeline, or an indirect execution)`, with its shaders and targets, or for a dispatch its group counts or `indirect`: 160x90 groups is a 1280x720 pass of 8x8 threads). Needed for the dumps below. |
 | `BAREMETAL_DUMP_TARGETS=<dir>,<seconds>[,<every>]` | Writes the 8-bit colour targets as PPM files from that second (repeating every N s): `t<n>_<second>_<address>.ppm`. The presented image is the swapchain address. Two-channel half floats (DXGI 34, motion vectors) are written raw as `..._rg34.bin`. HDR and 10-bit targets (DXGI 2, 10, 24, 26) are tone-mapped into `..._f<format>.ppm`, with their maximum, mean and lit fraction logged (`target dumped`), so a black pass shows in the log without opening an image. |
 | `BAREMETAL_TRACE_PASSES=<dir>,<skip>,<presents>` | After `<skip>` world presents, every draw, dispatch, clear and copy of the next `<presents>` frames in queue order (`PASS`: shaders, targets, views read and written, `ran` or why dropped), commands the submission could not prepare (`PASSFAIL`), uploads over GPU-written textures (`PASSUPLOAD`), and at the last present each named texture's statistics (`PASSTEX`) with a `.ppm` in `<dir>`. Walk backwards from the swapchain to the first pass that writes nothing. With `BAREMETAL_TRACE_PASSES_WHEN=<file>` the window also waits for that file to exist (`touch` it at the moment of play to trace; each window removes it, so touch it again for another). `BAREMETAL_TRACE_PASSES_EVERY=<seconds>` opens windows on a timer (about 850 MB each in the world). Details in docs/native-host.md. |

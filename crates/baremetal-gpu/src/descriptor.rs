@@ -1039,14 +1039,12 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(target_os = "macos")]
-    if !this.is_null()
-        && object::refs(this) == 1
-        && let Some((start, ..)) = span(this)
-    {
-        crate::native::glue::heap_released(start);
-    }
-    object::release_boxed::<Heap>(this)
+    object::release_boxed_with::<Heap>(this, |_| {
+        #[cfg(target_os = "macos")]
+        if let Some((start, ..)) = span(this) {
+            crate::native::glue::heap_released(start);
+        }
+    })
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {

@@ -8,6 +8,8 @@ mod cases {
     ));
 }
 
+pub(super) use cases::READ_LANE;
+
 #[test]
 fn named_lane_reads_and_scalar_joins_are_predicated_across_console_waves() {
     let l = lower_body(cases::READ_LANE, 128, false).unwrap();

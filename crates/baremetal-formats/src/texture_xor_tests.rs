@@ -115,6 +115,40 @@ fn addresses_match_the_reference() {
     }
 }
 
+/// The expected digests come from XCL's tiler using the same synthetic ramp.
+#[test]
+fn r32_xor_texels_match_each_console_layout() {
+    let desc = TextureDesc {
+        dimension: Dimension::Tex2d,
+        width: 256,
+        height: 256,
+        depth_or_array: 1,
+        mips: 1,
+        format: 41, // R32_FLOAT, treated as four opaque bytes per element
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_R_X,
+    };
+    let linear: Vec<u8> = (0..256_u32 * 256).flat_map(u32::to_le_bytes).collect();
+    let row = 256 * 4;
+    for (pipes, expected) in [
+        (PipeConfig::SERIES_X, 0x4952_7ce7_01b6_e325),
+        (PipeConfig::SERIES_S, 0xc0e9_4c4e_1b16_af25),
+    ] {
+        let texture = Texture::new_for(&desc, pipes).unwrap();
+        let layout = &texture.planes[0].layout;
+        let mut tiled = vec![0; layout.size as usize];
+        layout.tile(&mut tiled, 0, 0, &linear, row, linear.len()).unwrap();
+        let digest = tiled.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(digest, expected, "{pipes:?}");
+
+        let mut detiled = vec![0; linear.len()];
+        layout.detile(&tiled, 0, 0, &mut detiled, row, linear.len()).unwrap();
+        assert_eq!(detiled, linear, "{pipes:?}");
+    }
+}
+
 /// Tiles and detiles every mip of every slice of `d` through `l`, and checks that each element has
 /// its own address inside the texture.
 fn round_trips(l: &Layout, d: &Desc) {
