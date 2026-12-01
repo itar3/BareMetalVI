@@ -473,6 +473,7 @@ struct Span<B: GraphicsBackend> {
     /// Which buffer this is of those made for the range: a heap entry written for another one
     /// shows a buffer since replaced.
     version: u64,
+    used: u64,
 }
 
 /// How many submissions a replaced span buffer outlives the rewrite of the heap entries that
@@ -550,6 +551,7 @@ pub(super) type SpanRef = ((usize, usize), u64);
 
 /// The longest title range one span buffer covers.
 const SPAN_LIMIT: usize = 1 << 30;
+const IDLE_SPANS: usize = 64;
 
 struct Contract<B: GraphicsBackend> {
     pairs: Pairs,
@@ -1477,6 +1479,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let generation = self.memory.generation();
         let since = self.span_generation.replace(generation);
         if since == generation {
+            if self.prune_idle_spans(now) > 0 {
+                self.forget_stale_spans();
+            }
             return;
         }
         self.drop_moved_snapshots(since, generation);
@@ -1579,6 +1584,42 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 );
             }
         }
+        drop(spans);
+        let pruned = self.prune_idle_spans(now);
+        if dropped > 0 || pruned > 0 {
+            self.forget_stale_spans();
+        }
+    }
+
+    fn prune_idle_spans(&self, now: u64) -> usize {
+        if self.spans.borrow().len() <= IDLE_SPANS {
+            return 0;
+        }
+        let mut shown = std::collections::HashSet::new();
+        for heap in self.heaps.borrow().iter() {
+            if heap.kind == HeapKind::Resource {
+                shown.extend(heap.spanned.borrow().values().map(|&(k, _)| k));
+            }
+        }
+        let mut spans = self.spans.borrow_mut();
+        let excess = spans.len().saturating_sub(IDLE_SPANS);
+        if excess == 0 {
+            return 0;
+        }
+        let mut idle: Vec<(u64, (usize, usize))> = spans
+            .iter()
+            .filter(|&(&k, s)| !shown.contains(&k) && s.used < now)
+            .map(|(&k, s)| (s.used, k))
+            .collect();
+        idle.sort_unstable();
+        let mut pruned = 0;
+        for (_, k) in idle.into_iter().take(excess) {
+            if let Some(old) = spans.remove(&k) {
+                self.retired_spans.borrow_mut().push_back((now, self.backend.work_mark(), old.buf));
+                pruned += 1;
+            }
+        }
+        pruned
     }
 
     /// The buffer and address of `[addr, addr + len)` where no single run of one pool shows it:
@@ -1612,9 +1653,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if size > SPAN_LIMIT {
             return Err(unmapped());
         }
-        if let Some(s) = spans.get(&(start, size))
+        if let Some(s) = spans.get_mut(&(start, size))
             && s.generation == generation
         {
+            s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
         }
         let layout = self.memory.covering(start, start + size);
@@ -1632,6 +1674,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && s.layout == layout
         {
             s.generation = generation;
+            s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
         }
         let pieces: Vec<(usize, *mut u8, usize)> =
@@ -1660,7 +1703,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 "a title range over several pool runs is shown through a buffer of its own"
             );
         }
-        if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made }) {
+        if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made, used: self.submissions.get() }) {
             self.retired_spans.borrow_mut().push_back((self.submissions.get(), self.backend.work_mark(), old.buf));
         }
         Ok((buf, base.wrapping_add(a - start).cast_const(), ((start, size), made)))
