@@ -49,6 +49,12 @@ metrics! {
     HoldFence => ("hold_fence", Ms),
     HoldResource => ("hold_resource", Ms),
     HoldOther => ("hold_other", Ms),
+    LockCpu => ("lock_cpu", Ms),
+    LockSys => ("lock_sys", Ms),
+    CpuSubmit => ("cpu_submit", Ms),
+    CpuSync => ("cpu_sync", Ms),
+    CpuTimer => ("cpu_timer", Ms),
+    CpuOtherHolds => ("cpu_other_holds", Ms),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
@@ -300,20 +306,58 @@ impl Drop for Timer {
     }
 }
 
+thread_local! {
+    /// This thread's CPU time (user, system) when it took TITLE ([`lock_acquired`]).
+    static HOLD_CPU: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The calling thread's CPU time so far, (user, system) in nanoseconds (`thread_info`; Mach
+/// accounts page faults and system calls as system time, waits and sleeps as neither).
+fn thread_cpu() -> (u64, u64) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: `thread_info` of this thread's own port (no reference taken) into a
+    // `thread_basic_info` of the count given.
+    unsafe {
+        let port = libc::pthread_mach_thread_np(libc::pthread_self());
+        let mut info: libc::thread_basic_info = std::mem::zeroed();
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        if libc::thread_info(port, libc::THREAD_BASIC_INFO as u32, (&raw mut info).cast(), &mut count) == 0 {
+            let ns = |t: libc::time_value_t| t.seconds as u64 * 1_000_000_000 + t.microseconds as u64 * 1_000;
+            return (ns(info.user_time), ns(info.system_time));
+        }
+    }
+    (0, 0)
+}
+
 /// Called just after TITLE.lock(), only when `start()` returned a timestamp.
 pub fn lock_acquired(waiting: Instant) -> Instant {
     let held = Instant::now();
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
     TOTAL.add(Metric::LockTakes, 1);
+    HOLD_CPU.set(thread_cpu());
     held
 }
 
-/// Called immediately before the TITLE guard unlocks.
+/// Called immediately before the TITLE guard unlocks, on the thread that took it.
+/// `lock_cpu` is the CPU the holders used while holding (`lock_sys` its system part): far
+/// below `lock_held`, the holders were blocked or descheduled inside the lock.
 pub fn lock_released(held: Instant, kind: Metric) {
     let ns = nanos(held.elapsed());
     TOTAL.add(Metric::LockHeld, ns);
     TOTAL.add(kind, ns);
     TOTAL.max(Metric::LockMaxHold, ns);
+    let (u0, s0) = HOLD_CPU.get();
+    let (u, s) = thread_cpu();
+    let (du, ds) = (u.saturating_sub(u0), s.saturating_sub(s0));
+    TOTAL.add(Metric::LockCpu, du + ds);
+    TOTAL.add(Metric::LockSys, ds);
+    let per_kind = match kind {
+        Metric::HoldSubmit => Metric::CpuSubmit,
+        Metric::HoldSync => Metric::CpuSync,
+        Metric::HoldTimer => Metric::CpuTimer,
+        _ => Metric::CpuOtherHolds,
+    };
+    TOTAL.add(per_kind, du + ds);
 }
 
 /// Only called by an enabled completion handler. Metal timestamps are seconds in one
