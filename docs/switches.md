@@ -218,6 +218,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_REMIRROR` | bool | on | number | kill switch | 0: a texture made again is no longer shown again by every heap entry that showed it |
 | `BAREMETAL_RTV_VIEWS` | bool | on | unless 0 | kill switch | 0: disables layered and same-family color attachment views (#528, expires 7 days after merge) |
 | `BAREMETAL_SAMPLER_REDUCTION` | bool | off | only 1 | experimental | 1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge) |
+| `BAREMETAL_RECORD_ROOT_ARGS` | enum | off | value | experimental | 1 replays recorded fixed shader arguments. check compares with submit-time packing (#536, review by 2026-12-15) |
 | `BAREMETAL_SAMPLE_MASK` | bool | off | number | experimental | Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15) |
 | `BAREMETAL_SHADER_PARTICLE_LOCAL_WAVES` | bool | off | number | experimental | Uses each Metal SIMD group to reduce its own lights for the particle light atlas (#12; review by 2026-12-15) |
 | `BAREMETAL_SHADER_SHADOW_OCCLUSION` | bool | off | number | experimental | Uses a synthetic occluder for shadow rays when the BVH builder is off (#54; review by 2026-12-15) |

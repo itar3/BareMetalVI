@@ -558,6 +558,7 @@ impl FastCmd<Metal> {
                 count,
                 records,
             } => Cmd::Dispatch {
+                recorded: None,
                 pso: pso.get(t).clone(),
                 root: FastState::resolve_roots_ref(&fast.heaps, t, scalars, tables),
                 heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
@@ -583,6 +584,7 @@ impl FastCmd<Metal> {
                 count,
                 records,
             } => Cmd::Draw {
+                recorded: None,
                 pso: pso.get(t).clone(),
                 binding: binding.as_ref().map(|b| b.get(t).clone()),
                 topology: *topology,
@@ -746,6 +748,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
                 count,
                 records,
             } => Cmd::Dispatch {
+                recorded: None,
                 pso: pso.get(t).clone(),
                 root: FastState::resolve_roots(&l.fast.heaps, t, scalars, tables),
                 heaps: FastState::resolve_heaps(&l.fast.heaps, t, heaps),
@@ -771,6 +774,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
                 count,
                 records,
             } => Cmd::Draw {
+                recorded: None,
                 pso: pso.get(t).clone(),
                 binding: binding.map(|b| b.get(t).clone()),
                 topology,

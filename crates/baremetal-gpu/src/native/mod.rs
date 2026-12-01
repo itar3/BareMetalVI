@@ -62,6 +62,7 @@ pub(crate) mod list_local;
 pub mod memory;
 #[cfg(target_os = "macos")]
 mod packet_prep;
+mod recorded_root;
 pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
 pub mod offline;
