@@ -97,6 +97,9 @@ pub struct Metal {
     pub(crate) samplers: std::cell::RefCell<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
+    /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
+    /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
+    pub(crate) default_depth: crate::gfx::DepthState,
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -547,6 +550,8 @@ impl Metal {
                 unsafe { std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, 4 * crate::gfx::GATE_STATS_WORDS) };
                 (b, std::cell::Cell::new(0.0))
             });
+        let default_depth = crate::gfx::new_depth_state(&dev, &MTLDepthStencilDescriptor::new())
+            .ok_or("Metal made no default depth-stencil state")?;
         Ok(Metal {
             dev,
             msc: Msc::try_open_default().map(std::sync::Arc::new),
@@ -589,6 +594,7 @@ impl Metal {
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
             samplers: Default::default(),
+            default_depth,
         })
     }
 

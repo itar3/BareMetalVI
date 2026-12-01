@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use super::bridge::traced_name;
+use super::bridge::{RCX_BELOW_RBP, traced_name};
 use super::seh::context::{Context, RBP, RSP};
 use super::seh::unwind;
 use super::teb::{
@@ -284,7 +284,7 @@ fn snapshot(teb: usize, port: super::threadctl::ThreadPort, raw: &mut [u64]) -> 
     let mut ctx = Context::zeroed();
     let have = in_host[0] == 0 && port.context(&mut ctx);
     // In a host call: from below the bridge's frame (the registers and arguments it pushed).
-    let sp = if in_host[0] != 0 { in_host[3].wrapping_sub(0x100) } else { ctx.gpr[RSP] as usize } & !7;
+    let sp = if in_host[0] != 0 { in_host[3].wrapping_sub(RCX_BELOW_RBP) } else { ctx.gpr[RSP] as usize } & !7;
     let mut words = 0;
     if (limit..base).contains(&sp) {
         let n = ((base - sp) / 8).min(raw.len());
@@ -370,7 +370,7 @@ fn describe(id: u32, s: &Snapshot) -> String {
                     })
                     .collect();
                 let arg = |off: usize| s.word(rbp - off).unwrap_or(0);
-                line += &format!(" args {:#x} {:#x} regs {}", arg(0x100), arg(0xF8), regs.join(" "));
+                line += &format!(" args {:#x} {:#x} regs {}", arg(RCX_BELOW_RBP), arg(RCX_BELOW_RBP - 8), regs.join(" "));
             }
             // BAREMETAL_DUMP_STACK=1: the title's stack words above the call, and 4 qwords behind
             // each that points at data (not at the image's code).
