@@ -181,6 +181,7 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
     host: &crate::native::host::NativeHost<B>,
     source: StageTextureIndex,
     roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+    deps: Option<&mut HeldDeps<B>>,
 ) -> Option<u64> {
     let root = |slot| roots.clone().find_map(|(i, r)| (i == usize::from(slot)).then_some(r));
     let Root::Constants(words) = root(source.constants)? else { return None };
@@ -189,7 +190,11 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
         return None;
     }
     let entry = start.checked_add(source.entry as usize)?;
-    let view = crate::descriptor::view_record(host.entry_record(table, entry))?;
+    let record = host.entry_record(table, entry);
+    if let Some(d) = deps {
+        d.records.push((table.clone(), entry, entry + 1, hash_records(std::iter::once(&record))));
+    }
+    let view = crate::descriptor::view_record(record)?;
     if !matches!(view, View::Shader(..) | View::Placed(false, ..)) {
         return None;
     }
@@ -295,6 +300,46 @@ pub(crate) fn candidates<B: GraphicsBackend>(
     out
 }
 
+const HASH_MUL: u64 = 0x517c_c1b7_2722_0a95;
+
+fn fold(h: u64, w: u64) -> u64 {
+    (h.rotate_left(5) ^ w).wrapping_mul(HASH_MUL)
+}
+
+/// A hash of the `n` bytes read from a buffer (and of `n`).
+fn hash_bytes(bytes: &[u8], n: usize) -> u64 {
+    let h = bytes.as_chunks::<4>().0.iter().fold(0, |h, c| fold(h, u64::from(u32::from_le_bytes(*c))));
+    fold(h, n as u64)
+}
+
+fn hash_records<'a>(records: impl Iterator<Item = &'a [u8; 12]>) -> u64 {
+    records.fold(0, |h, r| r.as_chunks::<4>().0.iter().fold(h, |h, c| fold(h, u64::from(u32::from_le_bytes(*c)))))
+}
+
+/// Reads a buffer the way a scan does (`max_len` bytes, else the first 256 when `fallback_256`),
+/// returning the bytes read and their hash.
+fn read_buffer(memory: &PoolTable, buf: &mut Vec<u8>, addr: u64, max_len: usize, fallback_256: bool, hash: bool) -> (usize, u64) {
+    if buf.len() < max_len {
+        buf.resize(max_len, 0);
+    }
+    let n = if read_title_bytes(memory, addr, &mut buf[..max_len]) {
+        max_len
+    } else if fallback_256 && max_len > 256 && read_title_bytes(memory, addr, &mut buf[..256]) {
+        256
+    } else {
+        0
+    };
+    (n, if hash { hash_bytes(&buf[..n], n) } else { 0 })
+}
+
+/// What besides the buffers decides what a held segment's scan finds
+/// (`BAREMETAL_BAKE_HELD_ONCE`): the table records it read (heap, first entry, end, hash) and the
+/// texture-index words it read (address, the word, `None` if unreadable).
+pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
+    records: Vec<(Rc<NativeHeap<B>>, usize, usize, u64)>,
+    words: Vec<(u64, Option<[u8; 4]>)>,
+}
+
 /// A buffer a bound table's record names for the scan: a constant buffer's address and the bytes
 /// scanned, or a parameter buffer's view (decoded once the view table is unlocked).
 enum TableSource {
@@ -322,15 +367,18 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     probe_only: bool,
     /// With `BAREMETAL_BAKE_HELD_ONCE=verify`: every buffer read, for the miss details.
     bufs: Option<Vec<BufRec>>,
+    /// With `bufs`: the records and words read besides.
+    deps: Option<HeldDeps<B>>,
     since: Option<std::time::Instant>,
 }
 
-/// A buffer a held segment's scan read (`verify` only): where, how big, what read it, a hash of
-/// its bytes, and the pool its memory is in (the host does not know upload from default memory).
+/// A buffer a held segment's scan read: where, how big, whether the first 256 bytes stood in for
+/// an unreadable whole, what read it, a hash of its bytes, and the pool its memory is in.
 #[derive(Clone, Debug)]
 pub(crate) struct BufRec {
     addr: u64,
     len: usize,
+    fallback: bool,
     hash: u64,
     src: &'static str,
     pool: Option<usize>,
@@ -351,6 +399,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fp: std::cell::Cell::new(0),
             probe_only: false,
             bufs: None,
+            deps: None,
             since: None,
         }
     }
@@ -385,6 +434,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fp,
             probe_only,
             bufs,
+            deps,
             ..
         } = self;
         let probe_only = *probe_only;
@@ -400,14 +450,18 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let prepare = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
         if prepare || trace {
             for source in texture_index_sources(b) {
-                let Some(address) = texture_index_address(&title.host, source.1, roots.clone()) else {
+                let Some(address) = texture_index_address(&title.host, source.1, roots.clone(), deps.as_mut()) else {
                     continue;
                 };
                 if !seen_texture_words.insert((heap_start, address)) {
                     continue;
                 }
                 let mut word = [0; 4];
-                if read_title_bytes(memory, address, &mut word) {
+                let read = read_title_bytes(memory, address, &mut word);
+                if let Some(d) = deps.as_mut() {
+                    d.words.push((address, read.then_some(word)));
+                }
+                if read {
                     let index = texture_index(word);
                     if trace {
                         title.trace_table_texture_index("before_sync", b, heap, source, (address, index), draw_record);
@@ -427,23 +481,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             if addr == 0 || max_len == 0 || !seen_buffers.insert((heap_start, addr, max_len)) {
                 return;
             }
-            if buf.len() < max_len {
-                buf.resize(max_len, 0);
-            }
-            let n = if read_title_bytes(memory, addr, &mut buf[..max_len]) {
-                max_len
-            } else if fallback_256
-                && max_len > 256
-                && read_title_bytes(memory, addr, &mut buf[..256])
-            {
-                256
-            } else {
-                0
-            };
+            let (n, hash) = read_buffer(memory, buf, addr, max_len, fallback_256, bufs.is_some());
             if let Some(bufs) = bufs.as_mut() {
-                let hash = buf[..n].iter().fold(0u64, |h, &b| (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95));
                 let pool = memory.resolve(addr, n as u64).map(|(p, _)| p.id);
-                bufs.push(BufRec { addr, len: max_len, hash, src, pool });
+                bufs.push(BufRec { addr, len: max_len, fallback: fallback_256, hash, src, pool });
             }
             if probe_only {
                 for c in buf[..n].as_chunks::<4>().0 {
@@ -490,8 +531,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     records.extend((*at..end).map(|e| host.entry_record(th, e)));
                     for r in records.iter() {
                         for c in r.as_chunks::<4>().0 {
-                            fp.set((fp.get().rotate_left(5) ^ u64::from(u32::from_le_bytes(*c))).wrapping_mul(0x517c_c1b7_2722_0a95));
+                            fp.set((fp.get().rotate_left(5) ^ u64::from(u32::from_le_bytes(*c))).wrapping_mul(HASH_MUL));
                         }
+                    }
+                    if let Some(d) = deps.as_mut() {
+                        d.records.push((th.clone(), *at, end, hash_records(records.iter())));
                     }
                     found.clear();
                     {
@@ -635,22 +679,34 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         let serial = self.sync_serial;
         let mut cache = std::mem::take(&mut self.held_scanned);
+        // A buffer's hash once per submission, whichever segments list it.
+        let mut hashed: HashMap<(u64, usize, bool), u64, FxBuild> = HashMap::default();
+        let mut scratch = Vec::new();
+        let (mut revalidated, mut changed) = (0u64, 0u64);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
         let mut missed_segs = 0u64;
         let (mut scanned, mut skipped, mut missed) = (0u64, 0u64, 0u64);
         for list in &held {
             let key = Rc::as_ptr(list) as usize;
             // Kept only while its table records and buffer bytes still hash as they did.
-            let hit = cache
-                .get(&key)
-                .filter(|&&(_, at, ..)| serial.saturating_sub(at) <= age)
-                .filter(|&&(_, _, _, fp, ..)| !probe || self.probe_fp(list) == fp)
-                .map(|(_, _, found, ..)| found);
+            let hit = match cache.get(&key).filter(|e| serial.saturating_sub(e.1) <= age) {
+                Some(e) if !probe => {
+                    if self.held_unchanged(&e.4, &e.6, &mut hashed, &mut scratch) {
+                        revalidated += 1;
+                        Some(&e.2)
+                    } else {
+                        changed += 1;
+                        None
+                    }
+                }
+                Some(e) => (self.probe_fp(list) == e.3).then_some(&e.2),
+                None => None,
+            };
             if let Some(found) = hit {
                 skipped += 1;
                 scan.absorb(self, found);
                 if verify {
-                    let (fresh, _, fresh_bufs) = self.fresh_found(list, true);
+                    let (fresh, _, fresh_bufs, _) = self.fresh_found(list);
                     let mut seg_missed = 0u64;
                     for (heap, indices, ..) in &fresh {
                         for &i in indices {
@@ -669,15 +725,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 continue;
             }
             scanned += 1;
-            let (found, fp, bufs) = self.fresh_found(list, verify);
+            let (found, fp, bufs, deps) = self.fresh_found(list);
             scan.absorb(self, &found);
-            cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0));
+            cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
         }
         self.held_scanned = cache;
         #[cfg(target_os = "macos")]
         {
             ft::count(Metric::BakeHeldScanned, scanned);
             ft::count(Metric::BakeHeldSkipped, skipped);
+            ft::count(Metric::BakeHeldRevalidated, revalidated);
+            ft::count(Metric::BakeHeldChanged, changed);
             ft::count(Metric::BakeSkipMissed, missed);
             ft::count(Metric::BakeHeldMissedSegs, missed_segs);
         }
@@ -688,14 +746,47 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// What one segment's draws name, scanned on its own.
-    fn fresh_found(&self, list: &NativeList<B>, detail: bool) -> (HeapFound<B>, u64, Vec<BufRec>) {
+    fn fresh_found(&self, list: &NativeList<B>) -> (HeapFound<B>, u64, Vec<BufRec>, HeldDeps<B>) {
         let mut sub = HeapDrawScan::new(self.host.memory());
-        sub.bufs = detail.then(Vec::new);
+        sub.bufs = Some(Vec::new());
+        sub.deps = Some(HeldDeps { records: Vec::new(), words: Vec::new() });
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
         sub.visit_native_list(self, list);
         let fp = sub.fp.get();
-        (sub.by_heap.into_values().collect(), fp, sub.bufs.take().unwrap_or_default())
+        let deps = sub.deps.take().expect("set above");
+        (sub.by_heap.into_values().collect(), fp, sub.bufs.take().unwrap_or_default(), deps)
+    }
+
+    /// Whether everything a segment's scan read still reads the same: its buffers' bytes (hashed
+    /// once per submission in `hashed`), the table records and the texture-index words. Those and
+    /// the list's own roots are all a scan depends on.
+    fn held_unchanged(
+        &self,
+        bufs: &[BufRec],
+        deps: &HeldDeps<B>,
+        hashed: &mut HashMap<(u64, usize, bool), u64, FxBuild>,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
+        let memory = self.host.memory();
+        for (heap, at, end, hash) in &deps.records {
+            let records: Vec<[u8; 12]> = (*at..*end).map(|e| self.host.entry_record(heap, e)).collect();
+            if hash_records(records.iter()) != *hash {
+                return false;
+            }
+        }
+        for &(addr, was) in &deps.words {
+            let mut word = [0; 4];
+            if read_title_bytes(&memory, addr, &mut word).then_some(word) != was {
+                return false;
+            }
+        }
+        bufs.iter().all(|b| {
+            *hashed
+                .entry((b.addr, b.len, b.fallback))
+                .or_insert_with(|| read_buffer(&memory, scratch, b.addr, b.len, b.fallback, true).1)
+                == b.hash
+        })
     }
 
     /// `verify` only: why a cached segment scan lacked `missed` indices, rate limited.
@@ -1033,7 +1124,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     if named && frame.is_multiple_of(17) {
                         let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?)));
                         for source in texture_index_sources(b) {
-                            if let Some(address) = texture_index_address(&self.host, source.1, roots.clone()) {
+                            if let Some(address) = texture_index_address(&self.host, source.1, roots.clone(), None) {
                                 let mut word = [0; 4];
                                 if read_title_bytes(&memory, address, &mut word) {
                                     self.trace_table_texture_index(

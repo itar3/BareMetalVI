@@ -4600,6 +4600,16 @@ fn a_held_segment_is_scanned_once_and_its_indices_found_again() {
     t.sync_serial += 63;
     assert_eq!(scan_once(&mut t), [3]);
     assert_ne!(scanned_at(&t), at_first, "scanned again once 64 submissions old");
+    // A rewrite of the constant buffer the segment reads is noticed: rescanned, new index found.
+    let at_second = scanned_at(&t);
+    t.sync_serial += 1;
+    assert_eq!(scan_once(&mut t), [3]);
+    assert_eq!(scanned_at(&t), at_second, "untouched: not scanned again");
+    cb[..4].copy_from_slice(&5u32.to_le_bytes());
+    pool.write(0xc000, &cb);
+    t.sync_serial += 1;
+    assert_eq!(scan_once(&mut t), [5], "the new index");
+    assert_ne!(scanned_at(&t), at_second, "rewritten: scanned again");
     drop(views);
 }
 
