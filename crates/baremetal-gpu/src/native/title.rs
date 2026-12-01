@@ -77,6 +77,8 @@ pub struct TitleList<B: GraphicsBackend> {
     /// the first call after `Reset` or creation; `None` until then), and those calls in order.
     pub split: Option<bool>,
     pub ops: Vec<Op>,
+    #[cfg(target_os = "macos")]
+    pub(super) packet_epoch: u64,
 }
 
 /// One recorded call of a list in split mode (`BAREMETAL_NATIVE_LOCK_SPLIT`): a `glue` entry
@@ -112,6 +114,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             fast: super::list_local::FastState::default(),
             split: None,
             ops: Vec::new(),
+            #[cfg(target_os = "macos")]
+            packet_epoch: 0,
         }
     }
 }
@@ -119,7 +123,19 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
 impl<B: GraphicsBackend> TitleList<B> {
     /// `Reset`.
     pub fn reset(&mut self) {
+        #[cfg(target_os = "macos")]
+        let epoch = self.packet_epoch.wrapping_add(1);
         *self = TitleList::default();
+        #[cfg(target_os = "macos")]
+        { self.packet_epoch = epoch; }
+    }
+
+    /// The list-local reset returns its previous recording for retirement under TITLE.
+    #[cfg(target_os = "macos")]
+    pub(super) fn retire_recording(&mut self) -> Self {
+        let old = std::mem::take(self);
+        self.packet_epoch = old.packet_epoch.wrapping_add(1);
+        old
     }
 
     /// Nothing recorded directly (a split recording keeps its calls in `ops` only).

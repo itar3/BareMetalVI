@@ -57,6 +57,8 @@ metrics! {
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
+    PacketPrep => ("packet_prep", Ms),
+    PacketCommands => ("packet_commands", Count),
     Pump => ("pump", Ms),
     Pumps => ("pumps", Count),
     Execute => ("execute", Ms),

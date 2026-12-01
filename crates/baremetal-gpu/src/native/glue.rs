@@ -834,13 +834,19 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
     let unlocked = !cfg!(test);
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
-    let segments = |t: &MetalTitle| {
+    let segments = |t: &MetalTitle, packets: Option<&mut [Option<super::packet_prep::Packet>]>| {
         let _segments = Timer::new(Metric::Segments);
+        let mut packets = packets.map(<[_]>::iter_mut);
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
             let list = crate::list::native(l);
             let list = list.lock().unwrap_or_else(|e| e.into_inner());
-            segments.extend(super::list_local::build_segments(t, &list));
+            let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+            if let Some(prepared) = packet.and_then(|p| p.build(&list)) {
+                segments.extend(prepared);
+            } else {
+                segments.extend(super::list_local::build_segments(t, &list));
+            }
         }
         segments
     };
@@ -867,7 +873,7 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
                         let segs = match &copied {
                             Some(c) => &c.0,
                             None => {
-                                fresh = segments(t);
+                                fresh = segments(t, None);
                                 &fresh
                             }
                         };
@@ -882,7 +888,7 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
                     let segs = match &copied {
                         Some(c) => &c.0,
                         None => {
-                            fresh = segments(t);
+                            fresh = segments(t, None);
                             &fresh
                         }
                     };
@@ -954,6 +960,7 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
             }
         }
     }
+    let mut packets = super::packet_prep::prepare(lists);
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
@@ -980,7 +987,7 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
         let _ = t.ensure_queue(queue as usize);
         let segments = match copied.take() {
             Some(c) => c.0,
-            None => segments(t),
+            None => segments(t, packets.as_deref_mut()),
         };
         if unlocked {
             t.submit_synced(queue as usize, segments);
@@ -6814,7 +6821,7 @@ pub(crate) fn reset_list(this: This) {
         return;
     }
     if super::list_local::enabled() {
-        with_plain_list(this, |l| super::list_local::retire_list(std::mem::take(l)));
+        with_plain_list(this, |l| super::list_local::retire_list(l.retire_recording()));
         return;
     }
     with_list(this, |_, l| l.reset());
