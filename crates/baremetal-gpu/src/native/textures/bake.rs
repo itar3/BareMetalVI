@@ -543,7 +543,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for list in &skipped {
             shadow.visit_native_list(self, list);
         }
-        let mut missed = 0u64;
+        let (mut missed, mut unshown, mut unstamped) = (0u64, 0u64, 0u64);
         for (heap_start, (heap, indices, _, _)) in &shadow.by_heap {
             for &index in indices {
                 if scan.seen_indices.contains(&(*heap_start, index)) {
@@ -554,13 +554,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let shown = heap.shows_at(index) == Some(key)
                     && self.host.texture_at(key).is_some()
                     && mir == "mir=ok";
-                missed += u64::from(!shown || !self.heap_read_lately(key));
+                let lately = self.heap_read_lately(key);
+                unshown += u64::from(!shown);
+                unstamped += u64::from(!lately);
+                missed += u64::from(!shown || !lately);
             }
         }
         #[cfg(target_os = "macos")]
         ft::count(Metric::BakeSkipMissed, missed);
         if missed != 0 {
-            tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE: a skipped held segment would have missed textures");
+            tracing::warn!(missed, unshown, unstamped, "BAREMETAL_BAKE_RESCAN_AGE: a skipped held segment would have missed textures");
         }
         for list in &skipped {
             scan.visit_native_list(self, list);
