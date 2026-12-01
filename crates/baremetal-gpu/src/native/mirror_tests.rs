@@ -3270,6 +3270,11 @@ fn pool_release_clears_pairs_mirror_cache_and_zeroed_title_views_before_unmap() 
     let pool = PoolInfo { id: 88, base: 0x3000_0000, len: PAGE, memory_entry: None };
     h.memory.pool_created(&pool);
     h.memory.mapped(VA, PAGE, &pool, 0);
+    // BAREMETAL_POOL_WINDOWS: the pool's window is live, as a resolve of the views below makes it
+    // (the pool's base is not real memory, so no look finds it written).
+    if crate::native::windows::on() {
+        h.windows.borrow_mut().mark(pool.id, pool.len as u64, 0);
+    }
 
     let mut records = vec![0u32; 8 * 4];
     let start = records.as_ptr() as u64;

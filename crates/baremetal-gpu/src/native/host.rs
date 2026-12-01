@@ -257,8 +257,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// and a buffer over each live window and the next ([`super::windows`]), kept until its pool goes.
     windows: RefCell<super::windows::Live>,
     window_bufs: RefCell<HashMap<(usize, u64), Rc<B::Buffer>>>,
-    /// The submission count when the host last looked for windows the title wrote.
+    /// The submission count when the host last looked for windows the title wrote, and the pool
+    /// table generation it looked at last.
     windows_looked: Cell<u64>,
+    windows_generation: Cell<u64>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -745,6 +747,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             windows: RefCell::default(),
             window_bufs: RefCell::default(),
             windows_looked: Cell::new(0),
+            windows_generation: Cell::new(0),
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -2066,21 +2069,53 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if super::windows::on() { super::windows::window() } else { addr::CHUNK }
     }
 
-    /// `BAREMETAL_POOL_WINDOWS`: every 32 submissions, the windows the title wrote since become live
-    /// (a shader may read them by address through the page table).
+    /// `BAREMETAL_POOL_WINDOWS`: the windows the title wrote become live (a shader may read them by
+    /// address through the page table): those a mapping change since the last look reached, at
+    /// every submission (a pool made and written just before the work that reads it), and every
+    /// window of every pool every 32 submissions.
     fn look_for_written_windows(&self) {
         let now = self.submissions.get();
+        let generation = self.memory.generation();
+        let since = self.windows_generation.replace(generation);
         let last = self.windows_looked.get();
-        if last != 0 && now < last + 32 {
+        let full = last == 0 || now >= last + 32;
+        if !full && since == generation {
             return;
         }
-        self.windows_looked.set(now.max(1));
         let (_, maps) = self.mapping_list();
-        let mut seen = std::collections::HashSet::new();
+        let changed = if full { None } else { self.memory.changed_since(since) };
         let mut live = self.windows.borrow_mut();
-        for m in maps.iter() {
-            if seen.insert(m.pool) {
-                super::windows::look(&mut live, m.pool, m.base, m.pool_len);
+        match changed {
+            Some(ranges) => {
+                // `maps` is in title-address order: the mappings each changed range overlaps.
+                for (a, b) in ranges {
+                    let from = maps.partition_point(|m| (m.at + m.len) as usize <= a);
+                    for m in maps[from..].iter().take_while(|m| (m.at as usize) < b) {
+                        let lo = m.offset + (a.max(m.at as usize) as u64 - m.at);
+                        let hi = m.offset + ((b as u64).min(m.at + m.len) - m.at);
+                        for w in super::windows::of(lo)..=super::windows::of(hi.saturating_sub(1).max(lo)) {
+                            super::windows::look_window(&mut live, m.pool, m.base, m.pool_len, w);
+                        }
+                    }
+                }
+            }
+            None => {
+                self.windows_looked.set(now.max(1));
+                let mut seen = std::collections::HashSet::new();
+                for m in maps.iter() {
+                    if seen.insert(m.pool) {
+                        super::windows::look(&mut live, m.pool, m.base, m.pool_len);
+                    }
+                }
+                let mut pools: Vec<(usize, usize, u64)> = Vec::new();
+                let mut ids = std::collections::HashSet::new();
+                for m in maps.iter() {
+                    if ids.insert(m.pool) {
+                        pools.push((m.pool, m.base, m.pool_len));
+                    }
+                }
+                let mapped = maps.iter().map(|m| m.len).sum();
+                super::windows::census(&live, &pools, mapped);
             }
         }
     }

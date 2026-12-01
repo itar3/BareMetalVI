@@ -123,13 +123,67 @@ impl Live {
 pub fn look(live: &mut Live, pool: usize, base: usize, len: u64) -> u64 {
     let mut made = 0;
     for w in live.dead(pool, len) {
-        let from = w * window();
-        let size = window().min(len - from);
-        if resident(base + from as usize, size as usize) && live.mark(pool, len, w) {
-            made += 1;
-        }
+        made += u64::from(look_window(live, pool, base, len, w));
     }
     made
+}
+
+/// [`look`] for window `w` alone (a window a mapping change reached). Whether it became live.
+pub fn look_window(live: &mut Live, pool: usize, base: usize, len: u64, w: u64) -> bool {
+    let from = w * window();
+    if from >= len || live.is_live(pool, w) {
+        return false;
+    }
+    let size = window().min(len - from);
+    resident(base + from as usize, size as usize) && live.mark(pool, len, w)
+}
+
+/// Every 10 s: the bytes of the pools (`pools`: id, own mapping, length), of the title's mappings
+/// of them (`mapped`), of the live windows, and of the pools' pages in memory.
+pub fn census(live: &Live, pools: &[(usize, usize, u64)], mapped: u64) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let w = window();
+    let (mut total, mut live_bytes, mut in_memory) = (0u64, 0u64, 0u64);
+    for &(id, base, len) in pools {
+        total += len;
+        live_bytes += (0..len.div_ceil(w)).filter(|&i| live.is_live(id, i)).map(|i| w.min(len - i * w)).sum::<u64>();
+        in_memory += resident_bytes(base, len as usize);
+    }
+    tracing::info!(
+        pools_mib = total >> 20,
+        mapped_mib = mapped >> 20,
+        live_mib = live_bytes >> 20,
+        in_memory_mib = in_memory >> 20,
+        live_windows = live.count(),
+        "pool windows (BAREMETAL_POOL_WINDOWS)"
+    );
+}
+
+/// Bytes of `[at, at + len)` in memory.
+#[cfg(target_os = "macos")]
+fn resident_bytes(at: usize, len: usize) -> u64 {
+    unsafe extern "C" {
+        fn mincore(addr: *mut u8, len: usize, vec: *mut i8) -> i32;
+    }
+    const HOST_PAGE: usize = 1 << 14;
+    let mut vec = vec![0i8; len.div_ceil(HOST_PAGE)];
+    // SAFETY: a pool's own mapping (host-page aligned), `vec` has a byte a page.
+    if unsafe { mincore(at as *mut u8, len, vec.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    vec.iter().filter(|&&b| b & 1 != 0).count() as u64 * HOST_PAGE as u64
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resident_bytes(_at: usize, _len: usize) -> u64 {
+    0
 }
 
 /// Whether a page of `[at, at + len)` (host-page aligned) is in memory.
