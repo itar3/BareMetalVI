@@ -159,6 +159,14 @@ texture-buffer objects, `args` 11 of which `memory_table` 3.7, `note_written` 3.
 + `backend` 18 + `follow` 3.6 + `twin` 3.4 + `build` 2 + `refresh_spans` 1.8. Under the lock outside
 `execute`: `drain` 8.5 and `segments` 2.5.
 
+What the new fields time, under `TITLE` in a submission: `segments` taking the lists' segment
+snapshots in `glue::submit`; `drain` applying the deferred descriptor mirrors at each lock. Inside
+`prep`: `note_written` noting the views a dispatch writes; `typed` the typed-buffer promotion
+(`materialize_typed_buffers`), with `texbuf` the Metal texture-buffer objects it creates; `args` the
+translated root arguments with the vertex and index resolves, including `memory_table` and
+`memory_tables` (time and count of the memory shaders' page-table rebuilds); `more_records` the
+copies of an `ExecuteIndirect`'s other records.
+
 Two costs here were plain overhead, now gone with the same results:
 
 - `note_written` copied every view of a dispatch's tables (`descriptor::views_of`) into a vector under
