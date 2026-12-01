@@ -11,8 +11,9 @@
 //! title wrote there, and a shader may read it by address). Only live windows get buffers, and only
 //! their pages are wired; the pages of the rest stay untouched (zero) until the title writes them.
 //!
-//! A window's buffer covers it and the next window (clipped to the pool), so a view that starts in
-//! a window and is no longer than a window fits in one buffer. Buffers are made once and kept until
+//! A window's buffer covers that window alone (clipped to the pool): a view inside one window fits
+//! in one buffer, and one across a window's end goes through a span or an alias of its own range.
+//! Buffers are made once and kept until
 //! their pool goes: none is ever replaced, so no heap entry can name an old one (the pool windows of
 //! Deya012's fork grow runs of windows and rewrite the entries instead; this keeps the host's
 //! entries as they are). A longer view goes through the host's spans, a buffer of its own range.
@@ -56,11 +57,15 @@ pub fn of(at: u64) -> u64 {
     at / window()
 }
 
-/// The bytes of a pool of `len` that window `w`'s buffer covers: `(from, size)`, the window and
-/// the next one, clipped to the pool.
+/// The bytes of a pool of `len` that window `w`'s buffer covers: `(from, size)`, the window alone,
+/// clipped to the pool. Not the next window too: a buffer is resident in full, so a buffer over
+/// two windows filled the next one's pages, which the look then took for the title's writes and
+/// made live in turn (32 live windows to 269 in two minutes, s35); and Metal counts each buffer
+/// whole, so overlapping buffers counted the same pages twice against the working set (27
+/// out-of-memory errors, s35).
 pub fn buffer_span(len: u64, w: u64) -> (u64, u64) {
     let from = w * window();
-    (from, (from + 2 * window()).min(len).saturating_sub(from))
+    (from, (from + window()).min(len).saturating_sub(from))
 }
 
 /// Whether `[at, at + size)` of a pool of `len` lies in the buffer of the window `at` is in.
@@ -214,15 +219,15 @@ mod tests {
     fn a_window_buffer_covers_its_window_and_the_next_one_inside_the_pool() {
         let w = window();
         let len = 3 * w + (1 << 20);
-        assert_eq!(buffer_span(len, 0), (0, 2 * w));
-        assert_eq!(buffer_span(len, 2), (2 * w, w + (1 << 20)));
+        assert_eq!(buffer_span(len, 0), (0, w));
+        assert_eq!(buffer_span(len, 2), (2 * w, w));
         assert_eq!(buffer_span(len, 3), (3 * w, 1 << 20));
         assert_eq!(of(w - 1), 0);
         assert_eq!(of(w), 1);
-        // A view from the end of a window, up to a window long, fits; one longer does not.
-        assert!(fits(len, w - 16, w));
-        assert!(fits(len, w - 16, w + 16));
-        assert!(!fits(len, w - 16, w + 17));
+        // A view inside a window fits; one that reaches into the next window does not.
+        assert!(fits(len, w - 16, 16));
+        assert!(!fits(len, w - 16, 17));
+        assert!(fits(len, 2 * w, w));
         // Past the pool's end, nothing fits.
         assert!(!fits(len, len - 4, 8));
         assert!(!fits(len, len, 1));

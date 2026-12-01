@@ -132,10 +132,10 @@ impl Pairs {
     }
 
     /// The bytes of the pool a pair shows: from `chunk * unit`, a chunk and a page long (a window:
-    /// two windows long), as far as the pool goes.
+    /// the window), as far as the pool goes.
     pub fn span(key: &PairKey) -> (u64, u32) {
         let from = key.chunk * key.unit;
-        let reach = if key.unit == CHUNK { CHUNK + PAGE } else { 2 * key.unit };
+        let reach = if key.unit == CHUNK { CHUNK + PAGE } else { key.unit };
         (from, (key.len - from).min(reach) as u32)
     }
 }
@@ -444,7 +444,7 @@ mod tests {
         assert_eq!(lookup(&words, at + 2 * unit), None);
         let key = pairs.keys[0].expect("one pair");
         assert_eq!((key.pool, key.chunk, key.unit), (7, 1, unit));
-        assert_eq!(Pairs::span(&key), (unit, (2 * unit) as u32));
+        assert_eq!(Pairs::span(&key), (unit, unit as u32));
         // The last window's pair stops at the pool's end.
         let last = PairKey { chunk: 3, ..key };
         assert_eq!(Pairs::span(&last), (3 * unit, unit as u32));
