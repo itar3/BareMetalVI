@@ -191,6 +191,8 @@ super::switches! {
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
+    BAKE_RESCAN_AGE: String = "off", Gpu, Experimental, Value,
+        "N: the bake-sources scan skips a held segment scanned within the last N submissions (under 64); verify: scans all, counts bake_skip_missed";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
     BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,

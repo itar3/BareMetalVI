@@ -67,6 +67,16 @@ pub(crate) static BAKE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Nanoseconds spent scanning and reviving heap-indexed draw sources.
 pub(crate) static BAKE_NS: AtomicU64 = AtomicU64::new(0);
 
+/// `BAREMETAL_BAKE_RESCAN_AGE`: `N` (submissions) or `verify` (32, scanning anyway); unset, `0` or `off` is off.
+fn rescan_age() -> Option<(u64, bool)> {
+    static AGE: std::sync::OnceLock<Option<(u64, bool)>> = std::sync::OnceLock::new();
+    *AGE.get_or_init(|| match std::env::var("BAREMETAL_BAKE_RESCAN_AGE").as_deref() {
+        Ok("verify") => Some((32, true)),
+        Ok(n) => n.parse().ok().filter(|&n| n > 0).map(|n| (n, false)),
+        Err(_) => None,
+    })
+}
+
 /// What [`Title::heap_draw_sources`] found for one batch of candidate indices.
 #[derive(Default, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -488,8 +498,71 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for list in lists {
             scan.visit_native_list(self, list);
         }
+        self.scan_held(&mut scan);
+        self.finish_heap_draw_scan(scan);
+    }
+
+    /// Scans the held segments into `scan`. With `BAREMETAL_BAKE_RESCAN_AGE=N` a segment scanned
+    /// within the last `N` submissions is skipped: it was scanned at its own submission, its
+    /// textures stay protected for [`super::HEAP_READ_KEEP`] (64) submissions after that, and its
+    /// constants are not rewritten while it is held (the title would be racing the GPU).
+    /// `=verify` scans everything anyway and counts (`bake_skip_missed`) what a skip would miss.
+    pub(crate) fn scan_held(&mut self, scan: &mut HeapDrawScan<B>) {
+        #[cfg(target_os = "macos")]
+        use baremetal_metal::frame_time::{self as ft, Metric};
+        #[cfg(target_os = "macos")]
+        let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
         let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
+        let Some((age, verify)) = rescan_age() else {
+            for list in &held {
+                scan.visit_native_list(self, list);
+            }
+            return;
+        };
+        let serial = self.sync_serial;
+        self.held_scanned.retain(|_, (w, _)| w.strong_count() > 0);
+        let mut skipped = Vec::new();
         for list in &held {
+            let key = Rc::as_ptr(list) as usize;
+            if self.held_scanned.get(&key).is_some_and(|&(_, at)| serial.saturating_sub(at) <= age) {
+                skipped.push(list.clone());
+                continue;
+            }
+            scan.visit_native_list(self, list);
+            self.held_scanned.insert(key, (Rc::downgrade(list), serial));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            ft::count(Metric::BakeHeldScanned, (held.len() - skipped.len()) as u64);
+            ft::count(Metric::BakeHeldSkipped, skipped.len() as u64);
+        }
+        if !verify {
+            return;
+        }
+        let mut shadow = HeapDrawScan::new(self.host.memory());
+        for list in &skipped {
+            shadow.visit_native_list(self, list);
+        }
+        let mut missed = 0u64;
+        for (heap_start, (heap, indices, _, _)) in &shadow.by_heap {
+            for &index in indices {
+                if scan.seen_indices.contains(&(*heap_start, index)) {
+                    continue;
+                }
+                let Some((key, _)) = self.host.entry_texture(heap, index) else { continue };
+                let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
+                let shown = heap.shows_at(index) == Some(key)
+                    && self.host.texture_at(key).is_some()
+                    && mir == "mir=ok";
+                missed += u64::from(!shown || !self.heap_read_lately(key));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        ft::count(Metric::BakeSkipMissed, missed);
+        if missed != 0 {
+            tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE: a skipped held segment would have missed textures");
+        }
+        for list in &skipped {
             scan.visit_native_list(self, list);
         }
         self.finish_heap_draw_scan(scan);
