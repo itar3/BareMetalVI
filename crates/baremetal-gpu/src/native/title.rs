@@ -1279,13 +1279,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
-            // BAREMETAL_GPU_VALUE_WAITS: the slot words these lists write signal their fences
-            // after the command buffer; the piece's first segment waits for its slots on the GPU.
-            let mut slot_signals: Vec<(Rc<B::Fence>, u64)> = Vec::new();
+            // BAREMETAL_GPU_VALUE_WAITS: the slot words these lists write signal their fences;
+            // a list that writes one ends a command buffer of its own (below), so its signal fires
+            // when that list is done, not after the lists queued behind it in the piece. The
+            // piece's first command buffer waits for its slots on the GPU.
+            let mut per_list: Vec<Vec<(Rc<B::Fence>, u64)>> = (0..refs.len()).map(|_| Vec::new()).collect();
             let mut gpu_waits: Vec<(Rc<B::Fence>, u64)> = Vec::new();
             if gpu_on && !slots.borrow().is_empty() {
                 let mut sl = slots.borrow_mut();
-                for l in &refs {
+                for (i, l) in refs.iter().enumerate() {
                     for (address, value) in slot_writes(l, &sl) {
                         let Some(s) = sl.get_mut(&address) else { continue };
                         if !s.rising {
@@ -1301,7 +1303,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                         s.last = value;
                         s.signalled = true;
-                        slot_signals.push((s.fence.clone(), value));
+                        per_list[i].push((s.fence.clone(), value));
                     }
                 }
                 for w in &waits {
@@ -1318,9 +1320,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                 }
             }
-            signals.extend(slot_signals.iter().map(|(f, v)| (&**f, *v)));
             let wait_refs: Vec<(&Rc<B::Fence>, u64)> = gpu_waits.iter().map(|(f, v)| (f, *v)).collect();
-            match host.execute(&q, &refs, &wait_refs, &signals) {
+            // Lists before the last that write a slot end their command buffer there, in order on
+            // the same queue; the rest, with the piece's own signals, is the last command buffer.
+            let mut start = 0;
+            for i in 0..refs.len().saturating_sub(1) {
+                if per_list[i].is_empty() {
+                    continue;
+                }
+                let part: Vec<(&B::Fence, u64)> =
+                    per_list[start..=i].iter().flatten().map(|(f, v)| (&**f, *v)).collect();
+                let waits_here: &[(&Rc<B::Fence>, u64)] = if start == 0 { &wait_refs } else { &[] };
+                if let Err(e) = host.execute(&q, &refs[start..=i], waits_here, &part) {
+                    stats.refused += 1;
+                    tracing::warn!(error = %e, "a slot-writing part of a piece of title work was refused");
+                }
+                start = i + 1;
+            }
+            signals.extend(per_list[start..].iter().flatten().map(|(f, v)| (&**f, *v)));
+            let waits_here: &[(&Rc<B::Fence>, u64)] = if start == 0 { &wait_refs } else { &[] };
+            match host.execute(&q, &refs[start..], waits_here, &signals) {
                 Ok(()) => {
                     back.submitted(host, textures, ours);
                     if let Some(named) = executed_named {
