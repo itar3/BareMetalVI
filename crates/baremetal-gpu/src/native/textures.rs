@@ -1689,28 +1689,15 @@ fn probe_nonzero(at: usize, size: usize, layout: &Layout, scratch: &mut Vec<u8>)
 /// or streams mip by mip (reverse-mip GFX10 layout, where mip 0 sits at the top of the buffer) is
 /// caught at once without forcing immediate unchanged whole re-reads.
 #[allow(clippy::too_many_arguments)]
-fn probe_read(
-    memory: Option<&PoolTable>,
-    at: usize,
-    size: usize,
-    layout: Option<&Layout>,
-    whole: bool,
-    known_partial: bool,
-    scratch: &mut Vec<u8>,
-    mut seen: impl FnMut(&[u8]),
-) {
+/// The bytes a probe of the `size` bytes at a texture's start hashes, in order, as (offset, length)
+/// pairs: the whole range when `whole` or small, else `PROBE_SAMPLE` bytes at `PROBE_PAGES` pages
+/// spread over it and at each mip's sample offset ([`mip_sample_offset`]). The second value says
+/// whether the ranges are the whole texture (read through the pool table, `read_bytes`) or samples
+/// (read with `safe_read`, unreadable bytes as zeros). A pure function of the layout, so the GPU
+/// texture sync (`BAREMETAL_GPU_TEXTURE_SYNC`) can hash the same bytes.
+pub(super) fn probe_ranges(size: usize, layout: Option<&Layout>, whole: bool) -> (Vec<(usize, usize)>, bool) {
     if whole || size <= PROBE_PAGES * PROBE_SAMPLE {
-        const CHUNK: usize = 1 << 20;
-        let cap = size.min(CHUNK);
-        if scratch.len() < cap {
-            scratch.resize(cap, 0);
-        }
-        for off in (0..size).step_by(CHUNK) {
-            let n = CHUNK.min(size - off);
-            read_bytes(memory, at + off, &mut scratch[..n], known_partial);
-            seen(&scratch[..n]);
-        }
-        return;
+        return (if size == 0 { Vec::new() } else { vec![(0, size)] }, true);
     }
     const PAGE: usize = 4096;
     let pages = size.div_ceil(PAGE);
@@ -1732,18 +1719,43 @@ fn probe_read(
             }
         }
     }
+    (offsets[..count].iter().map(|&off| (off, PROBE_SAMPLE.min(size - off))).collect(), false)
+}
+
+fn probe_read(
+    memory: Option<&PoolTable>,
+    at: usize,
+    size: usize,
+    layout: Option<&Layout>,
+    whole: bool,
+    known_partial: bool,
+    scratch: &mut Vec<u8>,
+    mut seen: impl FnMut(&[u8]),
+) {
+    let (ranges, whole_read) = probe_ranges(size, layout, whole);
+    if whole_read {
+        const CHUNK: usize = 1 << 20;
+        let cap = size.min(CHUNK);
+        if scratch.len() < cap {
+            scratch.resize(cap, 0);
+        }
+        for off in (0..size).step_by(CHUNK) {
+            let n = CHUNK.min(size - off);
+            read_bytes(memory, at + off, &mut scratch[..n], known_partial);
+            seen(&scratch[..n]);
+        }
+        return;
+    }
     if scratch.len() < PROBE_SAMPLE {
         scratch.resize(PROBE_SAMPLE, 0);
     }
-    for &off in &offsets[..count] {
-        let n = PROBE_SAMPLE.min(size - off);
+    for (off, n) in ranges {
         if !super::safe_read((at + off) as *const u8, &mut scratch[..n]) {
             scratch[..n].fill(0);
         }
         seen(&scratch[..n]);
     }
 }
-
 /// Whether any byte of the `size` bytes at `at` is non-zero (#229, path 3: a blank glyph atlas's
 /// first glyph packed near the top misses `probe_nonzero`'s middle sample).
 fn probe_nonzero_whole(
@@ -7456,5 +7468,120 @@ mod parallel_detile_tests {
             assert_eq!((a.mip, a.slice, a.row, a.slice_pitch), (b.mip, b.slice, b.row, b.slice_pitch));
             assert!(a.texels == b.texels, "mip {} differs", a.mip);
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_ranges_tests {
+    //! `probe_ranges` (the GPU texture sync's sample list) left `probe_read`'s hashes as they were:
+    //! the old function, verbatim, against the new one on random memory.
+    use super::*;
+    use baremetal_formats::texture::{Desc, Dimension, Swizzle};
+
+    #[allow(clippy::too_many_arguments)]
+    fn old_probe_read(
+        memory: Option<&PoolTable>,
+        at: usize,
+        size: usize,
+        layout: Option<&Layout>,
+        whole: bool,
+        known_partial: bool,
+        scratch: &mut Vec<u8>,
+        mut seen: impl FnMut(&[u8]),
+    ) {
+        if whole || size <= PROBE_PAGES * PROBE_SAMPLE {
+            const CHUNK: usize = 1 << 20;
+            let cap = size.min(CHUNK);
+            if scratch.len() < cap {
+                scratch.resize(cap, 0);
+            }
+            for off in (0..size).step_by(CHUNK) {
+                let n = CHUNK.min(size - off);
+                read_bytes(memory, at + off, &mut scratch[..n], known_partial);
+                seen(&scratch[..n]);
+            }
+            return;
+        }
+        const PAGE: usize = 4096;
+        let pages = size.div_ceil(PAGE);
+        let mut offsets = [0usize; PROBE_PAGES + 24];
+        let mut count = 0usize;
+        let mut push = |off: usize| {
+            if off < size && !offsets[..count].contains(&off) && count < offsets.len() {
+                offsets[count] = off;
+                count += 1;
+            }
+        };
+        for k in 0..PROBE_PAGES {
+            push(k * pages / PROBE_PAGES * PAGE);
+        }
+        if let Some(layout) = layout.filter(|l| l.mips.len() > 1) {
+            for mip in 0..layout.mips.len() as u32 {
+                if let Some(off) = mip_sample_offset(layout, size, mip) {
+                    push(off);
+                }
+            }
+        }
+        if scratch.len() < PROBE_SAMPLE {
+            scratch.resize(PROBE_SAMPLE, 0);
+        }
+        for &off in &offsets[..count] {
+            let n = PROBE_SAMPLE.min(size - off);
+            if !crate::native::safe_read((at + off) as *const u8, &mut scratch[..n]) {
+                scratch[..n].fill(0);
+            }
+            seen(&scratch[..n]);
+        }
+    }
+
+    fn hash_with(old: bool, mem: &[u8], layout: Option<&Layout>, whole: bool) -> crate::native::content_hash::Hash {
+        let mut h = crate::native::content_hash::Hasher::new();
+        let mut scratch = Vec::new();
+        let (at, size) = (mem.as_ptr() as usize, mem.len());
+        if old {
+            old_probe_read(None, at, size, layout, whole, false, &mut scratch, |b| {
+                h.update(b);
+            });
+        } else {
+            probe_read(None, at, size, layout, whole, false, &mut scratch, |b| {
+                h.update(b);
+            });
+        }
+        h.finalize()
+    }
+
+    #[test]
+    fn probe_ranges_leave_the_probe_hashes_as_they_were() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let descs = [
+            Desc { dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1, mips: 11, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S_X },
+            Desc { dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1, mips: 10, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S_X },
+            Desc { dimension: Dimension::Tex2d, width: 300, height: 200, depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_4KB_S },
+        ];
+        let mut checked = 0;
+        for d in &descs {
+            let layout = Layout::new(d).expect("layout");
+            let mem: Vec<u8> = (0..layout.size as usize).map(|_| next() as u8).collect();
+            for whole in [false, true] {
+                for l in [Some(&layout), None] {
+                    assert_eq!(hash_with(true, &mem, l, whole), hash_with(false, &mem, l, whole), "{d:?} whole={whole}");
+                    checked += 1;
+                }
+            }
+        }
+        for size in [0usize, 1, 100, 2048, 2049, 4096 * 8, 4096 * 8 + 3, 1 << 20, (1 << 20) + 77] {
+            let mem: Vec<u8> = (0..size).map(|_| next() as u8).collect();
+            for whole in [false, true] {
+                assert_eq!(hash_with(true, &mem, None, whole), hash_with(false, &mem, None, whole), "size {size} whole={whole}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 30);
     }
 }
