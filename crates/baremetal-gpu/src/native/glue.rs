@@ -682,7 +682,7 @@ pub(super) fn fast_recording_allowed() -> bool {
         && skipping().is_none()
         && !super::rec_trace::is_enabled()
         && !super::ic_trace::is_enabled()
-        && !super::ambient::on()
+        && (!super::ambient::on() || super::ambient::fast())
         && !tracing_record_writers()
         && record_writers_of().is_none()
         && !crate::list::trace_dispatch_flags()

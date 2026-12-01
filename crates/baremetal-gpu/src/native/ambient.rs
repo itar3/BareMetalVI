@@ -359,6 +359,12 @@ pub(super) fn warn_missing(stage: AmbientStage) {
     }
 }
 
+/// `BAREMETAL_AMBIENT_FAST=1`: ambient passes ride the lock-free list-local recording (default off).
+pub(super) fn fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_AMBIENT_FAST").as_deref() == Ok("1"))
+}
+
 pub(super) fn after(
     l: &mut MetalList,
     previous_len: usize,
@@ -368,23 +374,29 @@ pub(super) fn after(
     let Some(role) = crate::pipeline::ambient_role(l.pipeline as crate::object::This) else {
         return;
     };
-    if let Role::Alpha(scale) = role {
-        if pso.is_some() && !empty_dispatch {
-            l.list.ambient_after(
-                Request {
-                    stage: AmbientStage::Alpha,
-                    // UAV range at dword 24 of root table 1, with eight dwords per descriptor.
-                    output: Some((1, 3)),
-                    depth: None,
-                    constants: AmbientConstants::VolumeScale([scale.to_bits()]),
-                },
-                previous_len,
-                false,
-            );
+    if let Role::Alpha(_) = role {
+        // Main's alpha pass: only after a dispatch that ran a pipeline over some groups.
+        if pso.is_some() && !empty_dispatch && let Some(request) = request(role, pso) {
+            l.list.ambient_after(request, previous_len, false);
         }
         return;
     }
-    let Some(settings) = settings() else { return };
+    let Some(request) = request(role, pso) else { return };
+    l.list.ambient_after(request, previous_len, empty_dispatch);
+}
+
+/// The ambient request for a recorded pass of `role`; `pso` is the compute pipeline (none for sky).
+pub(super) fn request(role: Role, pso: Option<&ComputePso<Metal>>) -> Option<Request> {
+    if let Role::Alpha(scale) = role {
+        return Some(Request {
+            stage: AmbientStage::Alpha,
+            // UAV range at dword 24 of root table 1, with eight dwords per descriptor.
+            output: Some((1, 3)),
+            depth: None,
+            constants: AmbientConstants::VolumeScale([scale.to_bits()]),
+        });
+    }
+    let settings = settings()?;
     let (stage, override_binding, mut output, depth) = match role {
         Role::Resolve => (
             AmbientStage::Raise,
@@ -414,7 +426,7 @@ pub(super) fn after(
         Role::Alpha(_) => unreachable!(),
     };
     if stage.is_sky() != pso.is_none() {
-        return;
+        return None;
     }
     if let Some(binding) = override_binding {
         let slot = match binding.table {
@@ -422,20 +434,17 @@ pub(super) fn after(
             Table::Sgpr(sgpr) => pso.and_then(|pso| super::ic_trace::table_slot(pso, sgpr)),
         };
         let Some(slot) = slot else {
-            return warn_missing(stage);
+            warn_missing(stage);
+            return None;
         };
         output = Some((slot, binding.entry));
     }
-    l.list.ambient_after(
-        Request {
-            stage,
-            output,
-            depth,
-            constants: settings.constants(stage),
-        },
-        previous_len,
-        empty_dispatch,
-    );
+    Some(Request {
+        stage,
+        output,
+        depth,
+        constants: settings.constants(stage),
+    })
 }
 
 #[cfg(test)]
