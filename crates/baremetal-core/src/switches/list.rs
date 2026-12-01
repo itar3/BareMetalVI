@@ -192,7 +192,7 @@ super::switches! {
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
     BAKE_RESCAN_AGE: String = "off", Gpu, Experimental, Value,
-        "N: the bake-sources scan skips a held segment scanned within the last N submissions (under 64); verify: scans all, counts bake_skip_missed";
+        "N (1-63): the bake scan skips held segments scanned in the last N submissions; verify: scans all, counts misses";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
     BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,

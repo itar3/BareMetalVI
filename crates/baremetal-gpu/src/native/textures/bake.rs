@@ -72,7 +72,7 @@ fn rescan_age() -> Option<(u64, bool)> {
     static AGE: std::sync::OnceLock<Option<(u64, bool)>> = std::sync::OnceLock::new();
     *AGE.get_or_init(|| match std::env::var("BAREMETAL_BAKE_RESCAN_AGE").as_deref() {
         Ok("verify") => Some((32, true)),
-        Ok(n) => n.parse().ok().filter(|&n| n > 0).map(|n| (n, false)),
+        Ok(n) => n.parse().ok().filter(|&n| (1..64).contains(&n)).map(|n| (n, false)),
         Err(_) => None,
     })
 }
