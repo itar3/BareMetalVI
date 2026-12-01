@@ -754,12 +754,18 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let unlocked = !cfg!(test);
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
-    let segments = |t: &MetalTitle| {
+    let segments = |t: &MetalTitle, packets: Option<&mut [Option<super::packet_prep::Packet>]>| {
+        let mut packets = packets.map(<[_]>::iter_mut);
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
             let list = crate::list::native(l);
             let list = list.lock().unwrap_or_else(|e| e.into_inner());
-            segments.extend(super::list_local::build_segments(t, &list));
+            let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+            if let Some(prepared) = packet.and_then(|p| p.build(&list)) {
+                segments.extend(prepared);
+            } else {
+                segments.extend(super::list_local::build_segments(t, &list));
+            }
         }
         segments
     };
@@ -777,7 +783,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             take_dispatch_writes(t);
             if t.names_wanted() {
-                let segs = segments(t);
+                let segs = segments(t, None);
                 named = t.keep_named(segs.iter().map(|(l, _)| l));
                 t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
             } else {
@@ -834,6 +840,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
         }
     }
+    let mut packets = super::packet_prep::prepare(lists);
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
@@ -857,7 +864,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
-        let segments = segments(t);
+        let segments = segments(t, packets.as_deref_mut());
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -6480,7 +6487,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 /// `Reset`: forgets what was recorded; retired `Rc`s are dropped by the next `TITLE` holder.
 pub(crate) fn reset_list(this: This) {
     if super::list_local::enabled() {
-        with_plain_list(this, |l| super::list_local::retire_list(std::mem::take(l)));
+        with_plain_list(this, |l| super::list_local::retire_list(l.retire_recording()));
         return;
     }
     with_list(this, |_, l| l.reset());
