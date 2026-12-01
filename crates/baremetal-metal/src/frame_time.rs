@@ -129,6 +129,8 @@ metrics! {
     TexbufMade => ("texbuf_made", Count),
     TexbufCached => ("texbuf_cached", Count),
     EntrySame => ("entry_same", Count),
+    EntryCacheHits => ("entry_cache_hits", Count),
+    EntryCacheMissed => ("entry_cache_missed", Count),
     SetCommits => ("set_commits", Count),
     SetAdds => ("set_adds", Count),
     SetRemoves => ("set_removes", Count),

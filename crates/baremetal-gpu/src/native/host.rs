@@ -189,6 +189,35 @@ impl<B: DescriptorBackend> ArgsMemo<B> {
     }
 }
 
+/// `BAREMETAL_ENTRY_CACHE`: off; `1` (answer a buffer view again from what was kept); `verify`
+/// (resolve as ever, compare with what was kept and count differences).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryMode { Off, On, Verify }
+
+/// A quick buffer view's resolution: what [`NativeHost::resolve_pool_followed`] and the backend's
+/// entry words made of its range at one pool-table generation.
+struct EntryHit<Buf> {
+    addr: u64,
+    size: u32,
+    /// Weak: the cache never keeps a pool buffer alive.
+    buf: std::rc::Weak<Buf>,
+    ptr: *const u8,
+    sig: Option<u64>,
+    words: [u64; 3],
+}
+
+/// Resolutions by view ticket (index, generation). All are valid for `generation` only: the
+/// signatures, mappings and buffers they came from change with the pool table's generation.
+struct EntryCache<Buf> {
+    generation: u64,
+    map: HashMap<u64, EntryHit<Buf>>,
+}
+impl<Buf> Default for EntryCache<Buf> {
+    fn default() -> Self { Self { generation: u64::MAX, map: HashMap::new() } }
+}
+/// Resolutions kept at most; a full cache starts over.
+const ENTRY_CACHE_LIMIT: usize = 1 << 18;
+
 /// What a table scan found a record to be before mirroring it, decoded under one lock of the
 /// view table for the whole table ([`NativeHost::classify`]).
 #[derive(Clone, Copy, Debug)]
@@ -261,6 +290,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     prep_scope: Cell<u64>,
     /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
     quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
+    /// `BAREMETAL_ENTRY_CACHE`: what [`Self::mirror_quick`] keeps of a buffer view's resolution.
+    entry_cache: RefCell<EntryCache<B::Buffer>>,
+    entry_mode: Cell<EntryMode>,
+    /// Buffer views answered from `entry_cache`, and verified answers that differed.
+    entry_hits: Cell<u64>,
+    entry_missed: Cell<u64>,
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
@@ -806,6 +841,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
             prep_scope: Cell::new(0),
             quick: RefCell::default(),
+            entry_cache: RefCell::default(),
+            entry_mode: Cell::new(match std::env::var("BAREMETAL_ENTRY_CACHE").as_deref() {
+                Ok("1") => EntryMode::On,
+                Ok("verify") => EntryMode::Verify,
+                _ => EntryMode::Off,
+            }),
+            entry_hits: Cell::new(0),
+            entry_missed: Cell::new(0),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
             fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
@@ -3342,7 +3385,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             Quick::Buffer { addr, size, key, constant, words } => {
                 self.forget_released();
-                let (buf, ptr, sig) = self.resolve_pool_followed(addr, u64::from(size)).ok().flatten()?;
+                let (buf, ptr, sig, entry) = self.resolve_entry(record, addr, size)?;
                 // The stamp is replaced below: nothing between here and there can fail.
                 Self::forget_views(heap, index);
                 tables(words);
@@ -3351,7 +3394,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(sig) => drop(heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)))),
                     None => drop(heap.title_views.borrow_mut().remove(&index)),
                 }
-                write(BufferEntry { index, buffer: buf, address: ptr, size });
+                match entry {
+                    Some(entry) => self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size),
+                    None => write(BufferEntry { index, buffer: buf, address: ptr, size }),
+                }
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
                 heap.mark_mirrored(index, MirrorStamp {
@@ -3372,6 +3418,60 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(Ok(true))
             }
         }
+    }
+
+    /// [`Self::resolve_pool_followed`] for a quick buffer view, with the entry words the backend
+    /// makes of it (`None` when the cache is off or the backend has none). The result is a pure
+    /// function of the range and the pool-table generation, so it is kept by view ticket and
+    /// checked against the range; the generation is read before any resolution, so a change
+    /// during one leaves the result under a generation that is dropped at the next look.
+    /// Everything else a mirror does to the entry (side tables, stamp, residency) still runs.
+    #[allow(clippy::type_complexity)]
+    fn resolve_entry(&self, record: [u8; 12], addr: u64, size: u32) -> Option<(Rc<B::Buffer>, *const u8, Option<u64>, Option<[u64; 3]>)> {
+        let mode = self.entry_mode.get();
+        let len = u64::from(size);
+        if mode == EntryMode::Off {
+            let (buf, ptr, sig) = self.resolve_pool_followed(addr, len).ok().flatten()?;
+            return Some((buf, ptr, sig, None));
+        }
+        let generation = self.memory.generation();
+        let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
+        let kept = {
+            let mut cache = self.entry_cache.borrow_mut();
+            if cache.generation != generation || cache.map.len() >= ENTRY_CACHE_LIMIT {
+                cache.map.clear();
+                cache.generation = generation;
+            }
+            cache.map.get(&ticket).filter(|h| h.addr == addr && h.size == size).and_then(|h| Some((h.buf.upgrade()?, h.ptr, h.sig, h.words)))
+        };
+        if let Some((buf, ptr, sig, words)) = kept {
+            self.entry_hits.set(self.entry_hits.get() + 1);
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors { frame_time::count(Metric::EntryCacheHits, 1); }
+            if mode == EntryMode::On { return Some((buf, ptr, sig, Some(words))); }
+            let fresh = self.resolve_pool_followed(addr, len).ok().flatten();
+            let same = fresh.as_ref().is_some_and(|(b, p, s)| {
+                Rc::ptr_eq(b, &buf) && *p == ptr && *s == sig && self.backend.buffer_words(b, *p, size) == Some(words)
+            });
+            if !same {
+                let n = self.entry_missed.get() + 1;
+                self.entry_missed.set(n);
+                #[cfg(target_os = "macos")]
+                frame_time::count(Metric::EntryCacheMissed, 1);
+                if n <= 64 || n.is_power_of_two() {
+                    tracing::warn!(missed = n, addr = format!("{addr:#x}"), size, "BAREMETAL_ENTRY_CACHE: a kept buffer view differs from a new resolution");
+                }
+            }
+            let (buf, ptr, sig) = fresh?;
+            return Some((buf, ptr, sig, None));
+        }
+        let (buf, ptr, sig) = self.resolve_pool_followed(addr, len).ok().flatten()?;
+        let words = self.backend.buffer_words(&buf, ptr, size);
+        if let Some(words) = words {
+            self.entry_cache.borrow_mut().map.insert(ticket, EntryHit { addr, size, buf: Rc::downgrade(&buf), ptr, sig, words });
+        }
+        // Verify mode writes as the cache-off path does.
+        Some((buf, ptr, sig, if mode == EntryMode::On { words } else { None }))
     }
 
     /// The decode-cache miss counters of one quick mirror, as the general path counts them.

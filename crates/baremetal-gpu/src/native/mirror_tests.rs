@@ -204,6 +204,12 @@ impl ResourceBackend for Recording {
         self.replace_slot_buf(h, i, b.release.clone());
         self.detail(h, i, EntryDetail::Buffer(None));
     }
+    fn buffer_words(&self, _: &RecordedBuffer, p: *const u8, n: u32) -> Option<[u64; 3]> {
+        Some([p as u64, 0, u64::from(n)])
+    }
+    fn write_buffer_words(&self, h: &Heap, i: usize, b: &RecordedBuffer, w: [u64; 3], n: u32) {
+        self.write_buffer(h, i, b, w[0] as *const u8, n);
+    }
     fn write_typed_buffer(&self, h: &Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32, f: Format, writable: bool) -> bool {
         self.write_buffer(h, i, b, p, n);
         self.detail(h, i, EntryDetail::Buffer(Some((f, writable))));
@@ -4254,4 +4260,49 @@ fn retirement_keeps_an_unfinished_pool_block_mapped_at_teardown() {
     // SAFETY: the synthetic backend submits no real work. The allocation was retained
     // with this layout when the host dropped, and no other code can access it now.
     unsafe { std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align(size, size).unwrap()) };
+/// `BAREMETAL_ENTRY_CACHE`: the same view ticket written to another slot answers from what was
+/// kept and leaves the same entry; another pool-table generation resolves again; verify mode
+/// finds nothing different.
+#[test]
+fn a_rewritten_ticket_hits_the_entry_cache_until_the_pool_table_changes() {
+    const PAGE: usize = 65536;
+    const VA: usize = 0x7300_0000;
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 4 * PAGE, memory_entry: None };
+    for mode in [EntryMode::On, EntryMode::Verify] {
+        let h = NativeHost::new(Recording::default());
+        h.entry_mode.set(mode);
+        h.memory.mapped(VA, PAGE, &pool, 0);
+        let step = NativeHost::<Recording>::step(HeapKind::Resource) as usize;
+        let records = [0u32; 64];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut view = [0u32; 16];
+        (view[1], view[6], view[8], view[10]) = (1, 64, 1, (VA + 256) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start);
+        assert!(h.mirror(start).unwrap());
+        assert_eq!(h.quick_mirrored.get(), 1);
+        assert_eq!(h.entry_hits.get(), 0, "the first resolution is made, not kept");
+        let first = heap.heap.borrow()[&0];
+        // The title writes the same ticket into slot 1.
+        let at = |i: usize| start + (i * step) as u64;
+        unsafe { (at(1) as *mut [u8; 12]).write_unaligned((start as *const [u8; 12]).read_unaligned()) };
+        assert!(h.mirror(at(1)).unwrap());
+        assert_eq!(h.entry_hits.get(), 1, "{mode:?}");
+        assert_eq!(heap.heap.borrow()[&1], first);
+        // Another page under the range: not answered from what was kept.
+        h.memory.mapped(VA, PAGE, &pool, 2 * PAGE);
+        unsafe { (at(2) as *mut [u8; 12]).write_unaligned((start as *const [u8; 12]).read_unaligned()) };
+        assert!(h.mirror(at(2)).unwrap());
+        assert_eq!(h.entry_hits.get(), 1, "a generation bump must resolve again");
+        assert_eq!(heap.heap.borrow()[&2].0, first.0 + 2 * PAGE);
+        // The new resolution is kept in turn.
+        unsafe { (at(3) as *mut [u8; 12]).write_unaligned((start as *const [u8; 12]).read_unaligned()) };
+        assert!(h.mirror(at(3)).unwrap());
+        assert_eq!(h.entry_hits.get(), 2);
+        assert_eq!(heap.heap.borrow()[&3], heap.heap.borrow()[&2]);
+        assert_eq!(h.entry_missed.get(), 0, "{mode:?}");
+        h.drop_heap(start);
+    }
 }

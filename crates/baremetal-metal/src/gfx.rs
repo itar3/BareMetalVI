@@ -2326,12 +2326,19 @@ impl ResourceBackend for Metal {
         title: *const u8,
         size: u32,
     ) {
+        let words = self.buffer_words(buffer, title, size).expect("Metal buffers have entry words");
+        self.write_buffer_words(heap, index, buffer, words, size);
+    }
+
+    fn buffer_words(&self, buffer: &Buffer, title: *const u8, size: u32) -> Option<[u64; 3]> {
+        Some([self.gpu_address(buffer, title), 0, u64::from(size)])
+    }
+
+    fn write_buffer_words(&self, heap: &Heap, index: usize, buffer: &Buffer, words: [u64; 3], size: u32) {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
-        let gpu = self.gpu_address(buffer, title);
         let kind = if size == 0 { Metric::MirrorNull } else { Metric::MirrorBuffer };
         let allocation: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*buffer.buf);
         let id = (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
-        let words = [gpu, 0, u64::from(size)];
         if let Some(dense) = heap.dense.as_ref().filter(|_| heap.fast_buffers) {
             assert!(index < heap.count);
             let dense = dense.borrow_mut();
