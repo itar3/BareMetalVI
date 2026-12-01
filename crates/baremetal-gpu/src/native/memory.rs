@@ -214,6 +214,49 @@ impl PoolTable {
             .collect()
     }
 
+    /// Each of `ranges` (title address, length), in order, as the pieces mapped over it, cut to it,
+    /// appended to `out`: `(length, Some((pool, pool base, pool length, the address of those bytes
+    /// in the pool's own mapping)))`, or `(length, None)` over a gap. `counts` gets each range's
+    /// number of pieces. One lock for all (the GPU texture probes ask for thousands of ranges a
+    /// submission). Returns the generation they hold for ([`Self::changed_since`]).
+    #[allow(clippy::type_complexity)]
+    pub fn pieces(
+        &self,
+        ranges: &[(usize, usize)],
+        out: &mut Vec<(usize, Option<(usize, usize, usize, usize)>)>,
+        counts: &mut Vec<u32>,
+    ) -> u64 {
+        let g = self.lock();
+        for &(start, len) in ranges {
+            let end = start.saturating_add(len);
+            let before = out.len();
+            let first = g
+                .maps
+                .range(..=start)
+                .next_back()
+                .filter(|&(&a, m)| a.saturating_add(m.len) > start)
+                .map_or(start, |(&a, _)| a);
+            let mut cur = start;
+            for (&a, m) in g.maps.range(first..end) {
+                let Some(pool) = g.pools.get(&m.pool) else { continue };
+                let (from, to) = (a.max(start), a.saturating_add(m.len).min(end));
+                if from >= to {
+                    continue;
+                }
+                if from > cur {
+                    out.push((from - cur, None));
+                }
+                out.push((to - from, Some((pool.id, pool.base, pool.len, pool.base + m.offset + (from - a)))));
+                cur = to;
+            }
+            if cur < end {
+                out.push((end - cur, None));
+            }
+            counts.push((out.len() - before) as u32);
+        }
+        g.generation
+    }
+
     /// Mapped `(pool.id, offset, len)` chunks covering `[addr, addr + len)`, coalescing adjacent
     /// contiguous chunks in the same pool. Unmapped gaps are skipped cleanly.
     pub fn pool_ranges(&self, addr: u64, len: u64) -> Vec<(usize, u64, u64)> {
@@ -625,6 +668,37 @@ mod tests {
         assert_eq!(version(), None, "part of the range is unmapped");
         table.mapped(0x12000, 0x1000, &pool, 0x2000);
         assert_ne!(version().unwrap(), initial, "the same physical offset is a fresh mapping");
+    }
+
+    /// `pieces` cuts each range to the mappings under it, in order, with gaps as `None`, and its
+    /// generation is one `changed_since` reports later changes after.
+    #[test]
+    fn pieces_cut_ranges_to_their_mappings_with_gaps() {
+        let t = PoolTable::default();
+        let (p, q) = (pool(1), pool(2));
+        t.pool_created(&p);
+        t.pool_created(&q);
+        t.mapped(0x10_0000, 0x1_0000, &p, 0x2_0000);
+        t.mapped(0x11_0000, 0x1_0000, &q, 0);
+        // 0x12_0000..0x13_0000 unmapped.
+        t.mapped(0x13_0000, 0x1_0000, &p, 0);
+        let (mut out, mut counts) = (Vec::new(), Vec::new());
+        let generation = t.pieces(
+            &[(0x10_8000, 0x100), (0x10_ff00, 0x200), (0x11_f000, 0x1_2000), (0x20_0000, 0x10)],
+            &mut out,
+            &mut counts,
+        );
+        assert_eq!(counts, [1, 2, 3, 1]);
+        assert_eq!(out[0], (0x100, Some((1, p.base, p.len, p.base + 0x2_8000))));
+        assert_eq!(out[1], (0x100, Some((1, p.base, p.len, p.base + 0x2_ff00))));
+        assert_eq!(out[2], (0x100, Some((2, q.base, q.len, q.base))));
+        assert_eq!(out[3], (0x1000, Some((2, q.base, q.len, q.base + 0xf000))));
+        assert_eq!(out[4], (0x1_0000, None), "the gap");
+        assert_eq!(out[5], (0x1000, Some((1, p.base, p.len, p.base))));
+        assert_eq!(out[6], (0x10, None), "nothing mapped");
+        assert_eq!(t.changed_since(generation), Some(Vec::new()));
+        t.unmapped(0x13_0000, 0x1000);
+        assert_eq!(t.changed_since(generation), Some(vec![(0x13_0000, 0x13_1000)]));
     }
 
     #[test]

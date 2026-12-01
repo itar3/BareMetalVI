@@ -39,6 +39,8 @@ const UNORDERED_ACCESS: u32 = 4;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
+#[cfg(target_os = "macos")]
+pub(crate) mod gpu_probe;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -1640,14 +1642,34 @@ fn probe_hash(
 /// texture outside [`TextureInfo::is_alpha_atlas`] (which [`probe_nonzero_whole`] checks once per
 /// frame) waits for the scanner; textures written whole or streamed coarse-first are seen at once.
 fn probe_nonzero(at: usize, size: usize, layout: &Layout, scratch: &mut Vec<u8>) -> bool {
-    if size == 0 {
-        return false;
+    let (ranges, count) = blank_ranges(size, layout);
+    for &(off, n) in &ranges[..count] {
+        if scratch.len() < n {
+            scratch.resize(n, 0);
+        }
+        if super::safe_read((at + off) as *const u8, &mut scratch[..n])
+            && scratch[..n].iter().any(|&b| b != 0)
+        {
+            return true;
+        }
     }
-    let mut offsets = [0usize; 4];
+    false
+}
+
+/// The windows a blank texture's probe reads ([`probe_nonzero`]), as (offset, length) pairs: the
+/// middle page, then the coarse mips' samples of a mip chain. A pure function of the layout, so the
+/// GPU texture sync (`BAREMETAL_GPU_TEXTURE_SYNC`) can read the same bytes: there the texture is
+/// written when the hash of the windows (unreadable ones as zeros) is not [`zeros_hash`] of
+/// their total length.
+pub(super) fn blank_ranges(size: usize, layout: &Layout) -> ([(usize, usize); 4], usize) {
+    let mut ranges = [(0usize, 0usize); 4];
     let mut count = 0usize;
+    if size == 0 {
+        return (ranges, 0);
+    }
     let mut push = |off: usize| {
-        if off < size && !offsets[..count].contains(&off) && count < offsets.len() {
-            offsets[count] = off;
+        if off < size && !ranges[..count].iter().any(|r| r.0 == off) && count < ranges.len() {
+            ranges[count] = (off, PROBE_SAMPLE.min(size - off));
             count += 1;
         }
     };
@@ -1666,18 +1688,19 @@ fn probe_nonzero(at: usize, size: usize, layout: &Layout, scratch: &mut Vec<u8>)
             push(off);
         }
     }
-    for &off in &offsets[..count] {
-        let n = PROBE_SAMPLE.min(size - off);
-        if scratch.len() < n {
-            scratch.resize(n, 0);
-        }
-        if super::safe_read((at + off) as *const u8, &mut scratch[..n])
-            && scratch[..n].iter().any(|&b| b != 0)
-        {
-            return true;
-        }
+    (ranges, count)
+}
+
+/// The content hash of `len` zero bytes: what a blank texture's windows ([`blank_ranges`]) hash
+/// to while nothing is written there. Whole windows (multiples of `PROBE_SAMPLE` up to four) are
+/// kept; other lengths (a texture smaller than a window) are hashed when asked.
+pub(super) fn zeros_hash(len: usize) -> crate::native::content_hash::Hash {
+    static WHOLE: std::sync::OnceLock<[crate::native::content_hash::Hash; 5]> = std::sync::OnceLock::new();
+    let of = |n: usize| crate::native::content_hash::hash(&vec![0u8; n]);
+    if len.is_multiple_of(PROBE_SAMPLE) && len / PROBE_SAMPLE <= 4 {
+        return WHOLE.get_or_init(|| std::array::from_fn(|k| of(k * PROBE_SAMPLE)))[len / PROBE_SAMPLE];
     }
-    false
+    of(len)
 }
 
 /// Hands `seen` the bytes a probe of `size` bytes at `at` reads: all of them if `whole`, else
@@ -7583,5 +7606,60 @@ mod probe_ranges_tests {
             }
         }
         assert_eq!(checked, 30);
+    }
+
+    /// The blank probe as the GPU texture sync answers it (the hash of `blank_ranges`' windows
+    /// against `zeros_hash` of their length) says what `probe_nonzero` says: blank memory, memory
+    /// written in a window, memory written only outside the windows, and textures smaller than one.
+    #[test]
+    fn a_blank_probe_by_hash_agrees_with_probe_nonzero() {
+        let descs = [
+            Desc { dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 1, mips: 11, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S_X },
+            Desc { dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1, mips: 10, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S_X },
+            Desc { dimension: Dimension::Tex2d, width: 300, height: 200, depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_4KB_S },
+            Desc { dimension: Dimension::Tex2d, width: 8, height: 8, depth: 1, mips: 1, element_bytes: 1, block: 1, samples: 1, swizzle: Swizzle::LINEAR },
+        ];
+        let by_hash = |mem: &[u8], layout: &Layout| {
+            let (ranges, count) = blank_ranges(mem.len(), layout);
+            let mut h = crate::native::content_hash::Hasher::new();
+            let mut total = 0;
+            for &(off, n) in &ranges[..count] {
+                h.update(&mem[off..off + n]);
+                total += n;
+            }
+            h.finalize() != zeros_hash(total)
+        };
+        let mut checked = [0usize; 2];
+        for d in &descs {
+            let layout = Layout::new(d).expect("layout");
+            let size = layout.size as usize;
+            let (ranges, count) = blank_ranges(size, &layout);
+            assert!(count >= 1, "{d:?}: a texture has at least its middle window");
+            let mut patterns: Vec<Vec<u8>> = vec![vec![0u8; size]];
+            for &(off, n) in &ranges[..count] {
+                // One byte written at each end of each window.
+                for at in [off, off + n - 1] {
+                    let mut m = vec![0u8; size];
+                    m[at] = 0x5A;
+                    patterns.push(m);
+                }
+            }
+            // One byte written just outside every window.
+            let outside = (0..size).find(|&i| !ranges[..count].iter().any(|&(o, n)| (o..o + n).contains(&i)));
+            if let Some(i) = outside {
+                let mut m = vec![0u8; size];
+                m[i] = 1;
+                patterns.push(m);
+            }
+            for mem in &patterns {
+                let mut scratch = Vec::new();
+                let cpu = probe_nonzero(mem.as_ptr() as usize, mem.len(), &layout, &mut scratch);
+                assert_eq!(by_hash(mem, &layout), cpu, "{d:?}");
+                checked[usize::from(cpu)] += 1;
+            }
+        }
+        assert!(checked[0] >= 4 && checked[1] >= 8, "both answers were checked: {checked:?}");
+        assert_eq!(zeros_hash(PROBE_SAMPLE * 3), crate::native::content_hash::hash(&[0u8; PROBE_SAMPLE * 3]));
+        assert_eq!(zeros_hash(64), crate::native::content_hash::hash(&[0u8; 64]));
     }
 }

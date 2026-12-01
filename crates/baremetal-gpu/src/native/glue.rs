@@ -825,7 +825,10 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
         // BAREMETAL_PROBES_ASYNC=1: the probe reads run on a worker thread ([`ProbeWorker`]);
         // a submission applies what the worker finished since the last one and hands it the next
         // round only when it is idle, so the title's submitting thread never waits for the reads.
-        let worker = offlock_probes.then(probe_worker).flatten();
+        // BAREMETAL_GPU_TEXTURE_SYNC: the hot and blank probes run on the GPU (`gpu_probe.rs`).
+        let gpu_probes = offlock_probes && super::textures::gpu_probe::enabled();
+        let mut gpu_work = None;
+        let worker = (offlock_probes && !gpu_probes).then(probe_worker).flatten();
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
@@ -886,6 +889,10 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
                     jobs.extend(t.dirty_jobs());
                 }
                 jobs
+            } else if gpu_probes {
+                let (jobs, work) = t.gpu_probe_jobs();
+                gpu_work = Some(work);
+                jobs
             } else if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
@@ -902,6 +909,14 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
             let results = super::textures::read_probes(probes);
             drop(timer);
             let extra = with_title_kind(Metric::HoldSync, |t| t.apply_probes(results)).unwrap_or_default();
+            let mut keys: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
+            jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
+        }
+        if let Some(work) = gpu_work {
+            let timer = Timer::new(Metric::SyncProbe);
+            let results = work.read();
+            drop(timer);
+            let extra = with_title_kind(Metric::HoldSync, |t| t.apply_gpu_probe_work(results)).unwrap_or_default();
             let mut keys: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }

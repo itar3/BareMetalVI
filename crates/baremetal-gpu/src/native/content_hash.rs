@@ -22,6 +22,11 @@ impl Hash {
     pub fn as_u64(&self) -> u64 {
         self.0[0]
     }
+
+    /// A hash from its two words, as the GPU probe hash (`baremetal_metal::probe_gpu`) writes it.
+    pub(crate) fn from_words(words: [u64; 2]) -> Hash {
+        Hash(words)
+    }
 }
 
 /// The hash of `bytes` in one call.

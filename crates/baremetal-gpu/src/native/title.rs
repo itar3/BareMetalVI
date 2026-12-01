@@ -334,6 +334,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
     pub(super) blank_keys: Vec<usize>,
     pub(super) blank_cursor: usize,
+    /// `BAREMETAL_GPU_TEXTURE_SYNC`: the probe round on the GPU and its windows (`gpu_probe.rs`).
+    #[cfg(target_os = "macos")]
+    pub(super) gpu_probes: super::textures::gpu_probe::GpuProbes,
     /// Keys of UI glyph/alpha atlases (`Tracked::is_glyph_cache` or `is_blank_glyph_cache`),
     /// probed whole at most once per frame (#229).
     pub(super) glyph_keys: Vec<usize>,
@@ -498,6 +501,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
             blank_keys: Vec::new(),
             blank_cursor: 0,
+            #[cfg(target_os = "macos")]
+            gpu_probes: Default::default(),
             glyph_keys: Vec::new(),
             glyph_cursor: 0,
             glyph_probe_frame: u64::MAX,
