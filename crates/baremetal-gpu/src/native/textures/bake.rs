@@ -759,7 +759,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if missed != 0 {
             tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE or BAREMETAL_BAKE_HELD_ONCE: a skipped held segment would have missed textures");
         }
-        self.finish_heap_draw_scan(scan);
     }
 
     /// What one segment's draws name, scanned on its own.
