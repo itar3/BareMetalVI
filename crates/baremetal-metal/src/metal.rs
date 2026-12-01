@@ -771,6 +771,13 @@ pub fn defer_render_compile<R>(lookup: impl FnOnce() -> R) -> (R, Option<RenderC
     (result, wait)
 }
 
+/// `BAREMETAL_RENDER_COMPILE_OFFLOCK` (on unless `0`): new vertex/pixel render pipelines, like mesh
+/// ones, hand their compile wait to the recording caller when it asks to capture it.
+pub fn render_offlock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_RENDER_COMPILE_OFFLOCK").as_deref() != Ok("0"))
+}
+
 /// A transient lookup result whose compile wait will be collected by the recording caller.
 pub fn render_compile_wait_pending() -> bool {
     RENDER_WAIT.with_borrow(|state| matches!(state, RenderWaitScope::Waiting(_)))

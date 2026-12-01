@@ -377,6 +377,8 @@ super::switches! {
         "Uses each Metal SIMD group to reduce its own lights for the particle light atlas (#12; review by 2026-12-15)";
     SHADER_SHADOW_OCCLUSION: Bool = "off", Gpu, Experimental, Number,
         "Uses a synthetic occluder for shadow rays when the BVH builder is off (#54; review by 2026-12-15)";
+    RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,

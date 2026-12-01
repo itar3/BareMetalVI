@@ -2733,7 +2733,7 @@ impl GraphicsBackend for Metal {
         wait: std::time::Duration,
     ) -> Result<Option<RenderPipeline>, String> {
         let key = render_key(d);
-        let made = crate::metal::within(&self.compiling_render, key, wait, d.mesh.is_some(), || {
+        let made = crate::metal::within(&self.compiling_render, key, wait, d.mesh.is_some() || crate::metal::render_offlock(), || {
             let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));
             Ok(move || compiler.render(&owned.desc()))
         })?;

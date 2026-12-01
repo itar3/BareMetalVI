@@ -5705,6 +5705,9 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, record
     }
     LAST_WHY.with(|w| w.set(""));
     let r = graphics_inner(t, l, mesh, one, records);
+    if cold_pending() {
+        return None;
+    }
     let why = LAST_WHY.with(|w| w.get());
     let out = match r {
         Some(true) => "ran-rect",
@@ -5852,6 +5855,70 @@ fn skip_hashes(v: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a cold graphics pipeline lookup asks of its caller, which then records again with the
+/// title and list locks released (#202): translate the pipeline's shaders, or wait for Metal's
+/// compile thread (the same wait [`pipe_lookup`] would otherwise make under the lock).
+enum ColdWork {
+    Translate(Vec<Arc<crate::pipeline::Shader>>),
+    Compile(baremetal_metal::metal::RenderCompileWait),
+}
+
+thread_local! {
+    static COLD_WORK: std::cell::RefCell<Option<ColdWork>> = const { std::cell::RefCell::new(None) };
+}
+
+fn cold_pending() -> bool {
+    COLD_WORK.with_borrow(|w| w.is_some())
+}
+
+/// `BAREMETAL_RENDER_COMPILE_OFFLOCK` (on unless `0`): see [`ColdWork`].
+fn render_offlock() -> bool {
+    baremetal_metal::metal::render_offlock()
+}
+
+/// Runs the off-lock step [`graphics_inner`] left, if any: `true` means record the command again.
+/// It holds neither lock. Each step either leaves the next lookup a cache hit or spends the wait
+/// the lookup would have made, so a second round is the ordinary path.
+fn finish_cold_work() -> bool {
+    let Some(work) = COLD_WORK.take() else {
+        return false;
+    };
+    let _timed = Timer::counted(Metric::PipeOfflock, Metric::PipeOfflocks);
+    match work {
+        ColdWork::Translate(shaders) => {
+            for shader in shaders {
+                let _ = shader.native();
+            }
+        }
+        ColdWork::Compile(wait) => wait.wait(),
+    }
+    true
+}
+
+/// Records `record` on list `this` until no cold-pipeline step is left to run unlocked (at most
+/// [`COLD_ROUNDS`] times: the last round's lookup is made inline).
+fn with_list_cold<R>(this: This, record: impl Fn(&mut MetalTitle, &mut MetalList) -> R) -> Option<R> {
+    for _ in 0..COLD_ROUNDS {
+        let out = with_list(this, &record);
+        if !finish_cold_work() {
+            return out;
+        }
+    }
+    COLD_WORK.with_borrow_mut(|w| *w = None);
+    with_list(this, &record)
+}
+
+const COLD_ROUNDS: usize = 4;
+
+#[test]
+fn cold_work_is_taken_once_and_asks_for_one_more_round() {
+    assert!(!finish_cold_work());
+    COLD_WORK.with_borrow_mut(|w| *w = Some(ColdWork::Translate(Vec::new())));
+    assert!(cold_pending());
+    assert!(finish_cold_work());
+    assert!(!cold_pending() && !finish_cold_work());
+}
+
 fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, records: u32) -> Option<bool> {
     if skipped_pipeline(l.pipeline) {
         dropped("a draw skipped by BAREMETAL_SKIP_PIPELINES");
@@ -5873,7 +5940,27 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
     // vertex program and complete its outputs; the backend expands their draw arguments.
     let rect = l.topology == 17;
     let targets = l.targets.clone();
-    let (made, strip) = match pipe(t, l.pipeline, &targets, rect, one) {
+    // A pipeline neither cached nor a builder's: its translation and Metal compile wait run
+    // with the locks released, and the command is recorded again (callers: `with_list_cold`).
+    // `COLD_WORK` empty after a call means the lookup finished (a hit, or made inline).
+    let looked = if !rect && !mesh && render_offlock() && !t.pipelines.contains_key(&l.pipeline) && !t.console_pipes.contains_key(&(l.pipeline, targets.clone())) && !crate::pipeline::is_builder(l.pipeline as This) {
+        let cold: Vec<_> = crate::pipeline::native_stages(l.pipeline as This)
+            .map(|(stages, _)| stages.into_iter().map(|s| s.1).filter(|s| !s.native_ready()).collect())
+            .unwrap_or_default();
+        if !cold.is_empty() && !frame_left().is_zero() {
+            COLD_WORK.with_borrow_mut(|w| *w = Some(ColdWork::Translate(cold)));
+            return None;
+        }
+        let (made, wait) = baremetal_metal::metal::defer_render_compile(|| pipe(t, l.pipeline, &targets, rect, one));
+        if let Some(wait) = wait {
+            COLD_WORK.with_borrow_mut(|w| *w = Some(ColdWork::Compile(wait)));
+            return None;
+        }
+        made
+    } else {
+        pipe(t, l.pipeline, &targets, rect, one)
+    };
+    let (made, strip) = match looked {
         Pipe::Guess(g) => (guess(t, l, &g, rect, one), rect),
         Pipe::Skipped => {
             warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
@@ -5964,9 +6051,12 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
     if super::list_local::try_draw_instanced(this, vertices, instances, first, first_instance) {
         return;
     }
-    with_list(this, |t, l| {
+    with_list_cold(this, |t, l| {
         let previous_len = l.list.cmds_len();
         let made = graphics(t, l, false, false, 1);
+        if cold_pending() {
+            return;
+        }
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
         }
@@ -6018,10 +6108,13 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
     if super::list_local::try_draw_indexed(this, indices, instances, first, base, first_instance) {
         return;
     }
-    with_list(this, |t, l| {
+    with_list_cold(this, |t, l| {
         let previous_len = l.list.cmds_len();
         let one = l.topology == 17 && one_rect_indices(l);
         let made = graphics(t, l, false, one, 1);
+        if cold_pending() {
+            return;
+        }
         if flow_capturing() {
             trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("indexed indices {indices} instances {instances} first {first} base {base}"));
         }
@@ -6185,9 +6278,14 @@ pub(crate) fn execute_indirect(
             if super::list_local::try_indirect_draw(this, command == Command::DrawIndexed, stride, max, records, count) {
                 return true;
             }
-            let mut start = std::time::Instant::now();
             let one = |l: &MetalList| command == Command::DrawIndexed && l.topology == 17 && one_rect_indices(l);
-            with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false, one(l), max)).1 {
+            with_list_cold(this, |t, l| {
+            let start = std::time::Instant::now();
+            let made = graphics(t, l, false, one(l), max);
+            if cold_pending() {
+                return true;
+            }
+            match made {
                 // shortcut: an indexed rectangle list is drawn only when its index buffer holds one
                 // rectangle (`one_rect_indices`), as directly.
                 Some(rect) if (rect || l.topology == 17) && command == Command::DrawIndexed && !(rect && one(l)) => {
@@ -6247,7 +6345,7 @@ pub(crate) fn execute_indirect(
                     true
                 }
                 None => true,
-            })
+            }})
             .unwrap_or(true)
         }
     }

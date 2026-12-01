@@ -54,6 +54,8 @@ metrics! {
     Submits => ("submits", Count),
     OrderWait => ("order_wait", Ms),
     SyncProbe => ("sync_probe", Ms),
+    PipeOfflock => ("pipe_offlock", Ms),
+    PipeOfflocks => ("pipe_offlocks", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
