@@ -734,10 +734,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     continue;
                 }
             }
+            // No "no texture" memo: that answer also depends on the object behind the record, which
+            // can turn into a texture with the record unchanged.
             let Some((key, placed)) = self.host.entry_texture(heap, index) else {
+                memo_missed += u64::from(memoed);
                 if memo.is_some() {
-                    let record = self.host.entry_record(heap, index);
-                    self.ensure_memo.insert((heap.start, index), EnsureMemo { record, shown: None, serial: self.sync_serial });
+                    self.ensure_memo.remove(&(heap.start, index));
                 }
                 continue;
             };
