@@ -14,6 +14,8 @@ unsafe extern "C" {
 
 /// `QOS_CLASS_USER_INTERACTIVE` in `<sys/qos.h>`.
 pub const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+/// `QOS_CLASS_DEFAULT` in `<sys/qos.h>`.
+pub const QOS_CLASS_DEFAULT: u32 = 0x15;
 
 /// A thread started by [`spawn`].
 #[derive(Debug)]
@@ -81,12 +83,28 @@ pub fn set_user_interactive() {
 
 /// The calling thread's macOS QoS class (`<sys/qos.h>`).
 pub fn current_qos_class() -> u32 {
+    current_qos().0
+}
+
+/// The calling thread's macOS QoS class and its relative priority (0 to -15).
+pub fn current_qos() -> (u32, i32) {
     let (mut qos, mut rel) = (0u32, 0i32);
     // SAFETY: `pthread_self()` names the calling thread; local out-pointers.
     unsafe {
         pthread_get_qos_class_np(pthread_self(), &mut qos, &mut rel);
     }
-    qos
+    (qos, rel)
+}
+
+/// Runs the calling thread at the lowest priority of the default QoS class: below the title's
+/// threads, so its frame work goes first when cores are short. Not the utility class, which
+/// keeps a thread on the efficiency cores: there a pool of 16 shader prewarm threads translated each shader about twice
+/// as slowly as six at the default (220 against 100 ms in a run), with the title's thread waiting
+/// on the shaders it needed.
+pub fn lower_priority() {
+    // -15 is the lowest relative priority the class allows.
+    // SAFETY: libSystem's documented call, for the calling thread only.
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15) };
 }
 
 /// Applies `mode` to a frame-driving thread (`title-main` or the presenting thread).

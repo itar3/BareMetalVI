@@ -719,12 +719,8 @@ impl Lower<'_> {
         let at = self.s.m.bin(c, Bin::Add, m0, o);
 
         let lead = self.begin_guarded(Some(do_atomic));
+        let old = self.atomic_lds_counter(at, op, n);
         let bc = self.cur;
-        let two = self.s.m.i32(2);
-        let idx = self.s.m.bin(bc, Bin::LShr, at, two);
-        let lds = self.s.lds();
-        let p = self.s.m.element(bc, lds, idx);
-        let old = self.s.m.atomic(bc, op, p, n);
         let slot = self.xchg_slot(bc, pair);
         self.s.m.store(bc, slot, old);
         self.end_guarded(lead, &[]);

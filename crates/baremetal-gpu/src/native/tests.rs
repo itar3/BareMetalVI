@@ -22,6 +22,8 @@ mod barrier_fence_tests;
 mod bvh_tests;
 #[path = "cube_tests.rs"]
 mod cube_tests;
+#[path = "f16_round_tests.rs"]
+mod f16_round_tests;
 #[path = "half_load_tests.rs"]
 mod half_load_tests;
 #[path = "heap_tests.rs"]

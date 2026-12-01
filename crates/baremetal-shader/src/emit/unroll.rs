@@ -36,7 +36,7 @@ pub(crate) fn barrier_loops(code: &[u8], wave64: bool, vgprs: u16) -> Option<Vec
 }
 
 fn unroll_one(code: &[u8], p: &Program) -> Option<Vec<u8>> {
-    let list = gfx10::decode(code).ok()?;
+    let (list, flows) = gfx10::decode_flows(code).ok()?;
     // Code that reads its own address (a far jump, a call) would move with the copies.
     if list.iter().any(|i| matches!(i.name(), Some("s_getpc_b64" | "s_setpc_b64" | "s_swappc_b64" | "s_call_b64"))) {
         return None;
@@ -48,11 +48,6 @@ fn unroll_one(code: &[u8], p: &Program) -> Option<Vec<u8>> {
     let mut offsets: Vec<usize> = p.blocks.iter().map(|b| b.offset).collect();
     offsets.sort_unstable();
     let shared: Vec<usize> = offsets.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
-    let flows = list
-        .iter()
-        .map(|i| gfx10::control(i, code.len(), |at| list[..list.partition_point(|x| x.offset < at)].last()))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
     for (b, block) in p.blocks.iter().enumerate() {
         let Exit::Branch { taken, not_taken } = block.exit else { continue };
         let Some(latch) = block.insts.last() else { continue };

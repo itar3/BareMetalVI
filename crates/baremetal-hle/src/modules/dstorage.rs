@@ -648,6 +648,7 @@ impl Scheduler {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let mut file_input = baremetal_core::switches::DSTORAGE_REUSE_FILE_INPUT.on().then(Vec::new);
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -662,8 +663,11 @@ fn work(scheduler: &'static Scheduler) {
         // A panic killed the worker and left its read running for good, so the status entries
         // behind it never completed (#446). The request is plain data, and what a failed one
         // leaves in its destination is undefined anyway.
-        let result = std::panic::catch_unwind(|| execute(&job.request))
-            .unwrap_or_else(|panic| Err(panicked(&job.request, panic.as_ref())));
+        // A later request overwrites every byte it uses, even if a previous read panicked.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(&job.request, file_input.as_mut())
+        }))
+        .unwrap_or_else(|panic| Err(panicked(&job.request, panic.as_ref())));
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -1125,7 +1129,7 @@ fn panicked(request: &Request, panic: &(dyn std::any::Any + Send)) -> HRESULT {
 #[cfg(test)]
 const PANIC_TAG: u64 = u64::MAX;
 
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HRESULT> {
     #[cfg(test)]
     if request.tag == PANIC_TAG {
         panic!("dstorage: a test request panics");
@@ -1174,7 +1178,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
-    let source = read_source(request).map_err(|error| {
+    let source = read_source(request, file_input).map_err(|error| {
         let why = format!("reading the source: {}", host_error(&error));
         fail(read_hresult(&error), &why)
     })?;
@@ -1276,13 +1280,28 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> std::io::Result<Cow<'static, [u8]>> {
+/// Maximum compressed file input retained by each worker between requests.
+const MAX_REUSED_FILE_INPUT: usize = 64 * 1024;
+
+/// Reads a compressed request's source. Small file reads can reuse the worker's buffer.
+fn read_source<'a>(
+    request: &Request,
+    file_input: Option<&'a mut Vec<u8>>,
+) -> std::io::Result<Cow<'a, [u8]>> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return Ok(Cow::Borrowed(bytes));
+    }
+    if let Some(buffer) = file_input.filter(|_| size <= MAX_REUSED_FILE_INPUT) {
+        if size > buffer.len() {
+            let new_len = size.next_power_of_two();
+            buffer.reserve_exact(new_len - buffer.len());
+            buffer.resize(new_len, 0);
+        }
+        let bytes = &mut buffer[..size];
+        read_into(request, bytes)?;
         return Ok(Cow::Borrowed(bytes));
     }
     let mut bytes = vec![0; size];
@@ -1351,7 +1370,12 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        let written = fill(out);
+        #[cfg(target_os = "macos")]
+        baremetal_gpu::native::note_texture_write(
+            request.destination as usize, written.as_ref().copied().unwrap_or(len),
+        );
+        return written.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
@@ -1679,6 +1703,49 @@ mod tests {
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
         void(queue, 0x40);
+    }
+
+    #[test]
+    fn compressed_file_input_reuses_storage_with_exact_read_lengths() {
+        let contents = pattern(MAX_REUSED_FILE_INPUT + 1);
+        let (_dir, file) = file_with(&contents);
+        let req = |offset, size| request(ZLIB, std::ptr::null_mut(), 0, file, offset, size);
+        let mut buffer = Vec::new();
+
+        let first = read_source(&req(0, MAX_REUSED_FILE_INPUT), Some(&mut buffer)).unwrap();
+        assert!(matches!(first, Cow::Borrowed(_)));
+        assert_eq!(&*first, &contents[..MAX_REUSED_FILE_INPUT]);
+        let address = first.as_ptr();
+
+        let short = read_source(&req(7, 3), Some(&mut buffer)).unwrap();
+        assert_eq!(&*short, &contents[7..10]);
+        assert_eq!(short.as_ptr(), address);
+        let uncached = read_source(&req(0, contents.len()), Some(&mut buffer)).unwrap();
+        assert!(matches!(uncached, Cow::Owned(_)));
+        assert_eq!(&*uncached, &contents);
+        assert_eq!(buffer.len(), MAX_REUSED_FILE_INPUT);
+        assert_eq!(buffer.as_ptr(), address);
+    }
+
+    #[test]
+    fn short_compressed_file_read_cannot_reuse_stale_bytes() {
+        let plain = pattern(4096);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (_dir, file) = file_with(&packed);
+        let mut out = vec![0; plain.len()];
+        let mut request = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
+        let mut buffer = Vec::new();
+        execute(&request, Some(&mut buffer)).unwrap();
+        assert_eq!(out, plain);
+
+        out.fill(0x5a);
+        request.offset = 1;
+        assert_eq!(execute(&request, Some(&mut buffer)), Err(END_OF_FILE));
+        assert!(out.iter().all(|&byte| byte == 0x5a));
+
+        request.offset = 0;
+        execute(&request, Some(&mut buffer)).unwrap();
+        assert_eq!(out, plain);
     }
 
     #[test]
@@ -2569,7 +2636,7 @@ mod tests {
         let mut dst = [0u8; 4];
         let req = request(0, dst.as_mut_ptr().cast(), 4, std::ptr::null(), 0, 4);
         assert_eq!(source_name(&req), "<null>");
-        assert_eq!(execute(&req), Err(E_INVALIDARG));
+        assert_eq!(execute(&req, None), Err(E_INVALIDARG));
 
         let err = fill_at(&mut dst, u64::MAX - 1, |buf, _| {
             buf[0] = 1;

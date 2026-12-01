@@ -273,6 +273,7 @@ static NSImage *iconPreview(NSURL *url) {
 @property(strong) NSTextField *iconStatus;
 @property(strong) NSButton *restoreButton;
 @property(strong) NSButton *applyButton;
+@property(strong) NSTextField *appNameField;
 @property(strong) NSTextField *gameFolder;
 @property(strong) NSButton *forgetFolderButton;
 @property(strong) NSPopUpButton *consoleMenu;
@@ -434,6 +435,7 @@ static NSView *settingsSection(NSArray<NSView *> *rows, NSView *footer) {
 static const CGFloat settingsWindowWidth = 540;
 static const CGFloat settingsTabTopInset = 12;
 static const CGFloat settingsPaneHeight = 218;
+static const CGFloat iconPaneHeight = 270;
 static const CGFloat controllerPaneHeight = 440;
 static const CGFloat keyboardOnlyPaneHeight = 330;
 
@@ -549,6 +551,33 @@ static int pendingHUDMinimalChange = -1;
 #endif
 }
 
+- (void)applyAppName:(id)sender {
+    (void)sender;
+    NSString *name = [self.appNameField.stringValue
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSError *error = nil;
+    if (!runTask(@"/bin/bash", @[self.script, @"--apply-name", name, self.binary], &error)) {
+        [self showError:@"Couldn’t apply the app name" details:error.localizedDescription];
+        return;
+    }
+    self.appNameField.stringValue = name;
+#ifdef BAREMETAL_EMBEDDED_SETTINGS
+    NSString *restart = NSProcessInfo.processInfo.environment[@"BAREMETAL_SETTINGS_RESTART_PATH"];
+    if (restart.length) {
+        if ([@"1" writeToFile:restart atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+            [NSApp terminate:nil];
+        } else {
+            [self showError:@"Name saved" details:@"Quit and reopen the game to use the new name."];
+        }
+    }
+#endif
+}
+
+- (void)restoreAppName:(id)sender {
+    self.appNameField.stringValue = @"baremetal";
+    [self applyAppName:sender];
+}
+
 - (NSView *)iconSettings {
     self.preview = [NSImageView new];
     self.preview.imageScaling = NSImageScaleProportionallyUpOrDown;
@@ -571,12 +600,30 @@ static int pendingHUDMinimalChange = -1;
     iconRow.alignment = NSLayoutAttributeCenterY;
     iconRow.spacing = 16;
 
-    self.applyButton = [NSButton buttonWithTitle:@"Apply" target:self action:@selector(applySettings:)];
-    self.applyButton.keyEquivalent = @"\r";
+    self.applyButton = [NSButton buttonWithTitle:@"Apply Icon" target:self action:@selector(applySettings:)];
     self.applyButton.enabled = NO;
     [self displayIcon:iconPreview([NSURL fileURLWithPath:self.savedIcon])];
     self.restoreButton.enabled = [[NSFileManager defaultManager] fileExistsAtPath:self.savedIcon];
-    return settingsSection(@[settingsRow(@"App icon", iconRow)], self.applyButton);
+    [iconDetails addArrangedSubview:self.applyButton];
+    NSString *savedName = [self readPreference:@"AppName"];
+    self.appNameField = [NSTextField textFieldWithString:savedName.length ? savedName : @"baremetal"];
+    [self.appNameField setAccessibilityLabel:@"App name"];
+    [self.appNameField.widthAnchor constraintEqualToConstant:267].active = YES;
+    NSString *applyNameTitle = @"Apply Name";
+#ifdef BAREMETAL_EMBEDDED_SETTINGS
+    if ([NSProcessInfo.processInfo.environment[@"BAREMETAL_SETTINGS_RESTART_PATH"] length]) {
+        applyNameTitle = @"Apply Name and Restart";
+    }
+#endif
+    NSButton *applyName = [NSButton buttonWithTitle:applyNameTitle target:self action:@selector(applyAppName:)];
+    NSButton *restoreName = [NSButton buttonWithTitle:@"Restore Default Name" target:self action:@selector(restoreAppName:)];
+    NSStackView *nameActions = [NSStackView stackViewWithViews:@[applyName, restoreName]];
+    nameActions.spacing = 8;
+    return settingsSection(@[
+        settingsRow(@"App icon", iconRow),
+        settingsSeparator(),
+        settingsRow(@"App name", verticalStack(@[self.appNameField, nameActions], 6)),
+    ], nil);
 }
 
 - (void)refreshHUDPreference {
@@ -1105,7 +1152,9 @@ static int pendingHUDMinimalChange = -1;
     [self.controllerTimer invalidate];
     self.controllerTimer = nil;
     BOOL controller = [identifier isEqualToString:@"controller"];
-    if (!controller) [self fitSettingsWindowToPaneHeight:settingsPaneHeight];
+    if (!controller) {
+        [self fitSettingsWindowToPaneHeight:[identifier isEqualToString:@"icon"] ? iconPaneHeight : settingsPaneHeight];
+    }
     if ([identifier isEqualToString:@"diagnostics"]) [self refreshDiagnostics];
     if ([identifier isEqualToString:@"launch"]) [self refreshLaunchPreferences];
     if ([identifier isEqualToString:@"hud"]) [self refreshHUDPreference];
@@ -1206,6 +1255,37 @@ static void addSettingsItem(NSMenu *menu, LauncherSettings *settings) {
 @end
 
 #ifdef BAREMETAL_EMBEDDED_SETTINGS
+@interface GameTerminationDelegate : NSObject <NSApplicationDelegate>
+@property (nonatomic) void (*shutdown)(void);
+@property (nonatomic, weak) NSWindow *gameWindow;
+@property (nonatomic) void (*releaseMouse)(NSWindow *);
+@end
+
+@implementation GameTerminationDelegate
+- (void)applicationWillResignActive:(NSNotification *)notification {
+    (void)notification;
+    self.releaseMouse(self.gameWindow);
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)application {
+    (void)application;
+    self.releaseMouse(self.gameWindow);
+    self.shutdown();
+    return NSTerminateNow;
+}
+@end
+
+void bm_game_install_termination_delegate(NSWindow *window, void (*shutdown)(void),
+                                          void (*releaseMouse)(NSWindow *)) {
+    // NSApplication does not retain its delegate.
+    static GameTerminationDelegate *delegate;
+    delegate = [GameTerminationDelegate new];
+    delegate.gameWindow = window;
+    delegate.shutdown = shutdown;
+    delegate.releaseMouse = releaseMouse;
+    NSApp.delegate = delegate;
+}
+
 int bm_settings_take_hud_change(void) {
     int change = pendingHUDChange;
     pendingHUDChange = -1;

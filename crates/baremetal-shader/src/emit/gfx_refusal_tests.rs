@@ -339,7 +339,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         native: &native, p: &p, st: &st, io: &io, res: &res,
         inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
-        wave32_host: false, zero_copy_memory: true, view_marks: false,
+        wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
         rect_list: false, copy_params: [0; 32], bvh_no_hit: false, descriptor_as_data: false,
     }).unwrap();
     super::HostShader {
@@ -427,6 +427,7 @@ fn lower_ps(
         narrow_waves: false,
         wave32_host,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
@@ -472,6 +473,7 @@ fn lower_vs(
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list,
         copy_params: [0; 32],
@@ -1633,7 +1635,7 @@ fn descriptor_words_at_an_index_translate() {
             native: &native, p: &p, st: &st, io: &io, res: &res,
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
-            wave32_host: false, zero_copy_memory: false, view_marks: false,
+            wave32_host: false, zero_copy_memory: false, volume_uav_range: false, view_marks: false,
             rect_list: false, copy_params: [0; 32], bvh_no_hit: false, descriptor_as_data: false,
         })
         .unwrap_or_else(|e| panic!("{label}: lower: {e:?}"));
@@ -1724,7 +1726,7 @@ fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
             native: &native, p: &p, st: &st, io: &io, res: &res,
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
-            wave32_host: false, zero_copy_memory: true, view_marks: false,
+            wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
             rect_list: false, copy_params: [0; 32], bvh_no_hit: false, descriptor_as_data: false,
         })
     };
@@ -2786,6 +2788,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
@@ -3247,6 +3250,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: computed,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
@@ -3341,6 +3345,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
@@ -3678,6 +3683,50 @@ fn a_cross_lane_operation_outside_compute_says_which_and_where() {
             "{err}"
         );
     }
+}
+
+/// `BAREMETAL_SHADER_OPT` bit 128: a constant quad permutation in a pixel program (DPP
+/// `quad_perm`, `ds_swizzle_b32`'s quad mode) is one quad operation where it is the identity, a
+/// broadcast or a swap, and four `QuadReadLaneAt`s as before where it is not; without the bit,
+/// always four.
+#[test]
+fn a_quad_swap_in_a_pixel_program_is_one_quad_operation_with_the_bit() {
+    const MRT0: [u32; 2] = [0xF800_180F, 0x0101_0101]; // exp mrt0 v1, v1, v1, v1 done vm
+    const END: u32 = 0xBF81_0000; // s_endpgm
+    // v_mov_b32_dpp v1, v0 quad_perm:<pattern>
+    let dpp = |pattern: u32| vec![0x7E02_02FA, 0xFF00_0000 | pattern << 8];
+    // ds_swizzle_b32 v1, v0 offset:<offset>; s_waitcnt lgkmcnt(0)
+    let swizzle = |offset: u32| vec![0xD8D4_0000 | offset, 0x0100_0000, 0xBF8C_C07F];
+    let calls = |op: &[u32], bits: u32| {
+        let code = [op, &MRT0[..], &[END]].concat();
+        super::lower::SHADER_OPT_BITS.set(Some(bits));
+        let lowered = lower_ps(&code, false, vec![], vec![], 0, 0, vec![], false);
+        super::lower::SHADER_OPT_BITS.set(None);
+        let lowered = lowered.unwrap_or_else(|e| panic!("{op:x?}: {e}"));
+        lowered
+            .quad_calls
+            .iter()
+            .map(|(name, args)| (name.clone(), args.get(2).copied().flatten()))
+            .collect::<Vec<_>>()
+    };
+    let lane_at = |n: i64| ("dx.op.quadReadLaneAt.i32".to_string(), Some(n));
+    let across = |k: i64| ("dx.op.quadOp.i32".to_string(), Some(k));
+    for (op, want) in [
+        (dpp(0xB1), vec![across(0)]),        // [1,0,3,2]
+        (dpp(0x4E), vec![across(1)]),        // [2,3,0,1]
+        (dpp(0x1B), vec![across(2)]),        // [3,2,1,0]
+        (dpp(0xAA), vec![lane_at(2)]),       // [2,2,2,2]
+        (dpp(0xE4), vec![]),                 // [0,1,2,3]
+        (swizzle(0x80B1), vec![across(0)]),  // quad mode [1,0,3,2]
+        (swizzle(0x041F), vec![across(0)]),  // bit-mask mode: lane XOR 1
+    ] {
+        let four: Vec<_> = (0..4).map(lane_at).collect();
+        assert_eq!(calls(&op, 0), four, "{op:x?} without the bit");
+        assert_eq!(calls(&op, 128), want, "{op:x?} with the bit");
+    }
+    // [1,1,3,3] has no quad form: four reads with the bit too.
+    let four: Vec<_> = (0..4).map(lane_at).collect();
+    assert_eq!(calls(&dpp(0xF5), 128), four);
 }
 
 /// A pixel program reads back an SGPR spilled to lane 3 on two paths into a join. At 57b7ebd
@@ -4968,6 +5017,7 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],

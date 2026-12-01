@@ -810,7 +810,7 @@ pub fn analyze(img: &Image) -> Result<Report> {
         .filter(|s| s.characteristics & SCN_EXEC != 0)
         .map(|s| (s.rva, s.rva + s.virtual_size.max(s.file_size)))
         .collect();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = crate::worker_count();
     let chunk = funcs.len().div_ceil(threads).max(1);
     let mut stats = Stats::default();
     std::thread::scope(|sc| {

@@ -6,6 +6,10 @@ use super::*;
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
 pub trait DescriptorBackend: GraphicsBackend {
     type Descriptor;
+    /// Raw argument words, where the backend exposes the descriptor layout used by batch check.
+    fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
+        None
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
@@ -13,6 +17,9 @@ pub trait DescriptorBackend: GraphicsBackend {
 #[cfg(target_os = "macos")]
 impl DescriptorBackend for baremetal_metal::metal::Metal {
     type Descriptor = baremetal_metal::gfx::Descriptor;
+    fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
+        Some(heap.argument_words(index))
+    }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)
     }
@@ -68,8 +75,8 @@ pub(super) struct CachedMirror<E> {
     twin_srv: Option<usize>,
     depth_srv: Option<usize>,
     stride: u32,
-    /// The view-stride table's minimum LOD clamp word (`descriptors::min_lod_word`).
-    min_lod: u32,
+    /// The image metadata word (`descriptors::image_word`).
+    image_word: u32,
     address: [u32; 8],
 }
 
@@ -109,7 +116,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             pages.write_at(8 * index, &c.address);
         }
         if let Some(pages) = &*heap.strides.borrow() {
-            Self::write_stride_words(pages, index, c.stride, c.min_lod);
+            Self::write_stride_words(pages, index, c.stride, c.image_word);
         }
         if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
         if let Some(title) = c.title {
@@ -146,7 +153,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_srv: heap.twin_srvs.borrow().get(&index).copied(),
             depth_srv: heap.depth_srvs.borrow().get(&index).copied(),
             stride: self.stride_word(Some(view)),
-            min_lod: super::super::descriptors::min_lod_word(view, &self.resources.borrow()),
+            image_word: self.image_word(view),
             address: self.address_words(Some(view)),
         };
         let mut cache = self.mirror_cache.borrow_mut();

@@ -307,7 +307,7 @@ pub(crate) fn link_key(mesh: &[u8], pixel: Option<&[u8]>) -> LinkKey {
 /// The mesh and pixel containers linked, the mesh program made to fit Metal's limit if `fit`.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn link(mesh: &[u8], pixel: Option<&[u8]>, fit: bool) -> Result<Linked, String> {
-    link_fitted(mesh, pixel, fit, crate::native::shaders::options()).map(Linked::from_fitted)
+    link_fitted(mesh, pixel, fit, linked_options(pixel)).map(Linked::from_fitted)
 }
 
 #[cfg(target_os = "macos")]
@@ -342,6 +342,12 @@ impl Linked {
 }
 
 #[cfg(target_os = "macos")]
+fn linked_options(pixel: Option<&[u8]>) -> baremetal_shader::emit::Options {
+    let options = crate::native::shaders::options();
+    pixel.map_or(options, |pixel| crate::native::exposure::configure(pixel, options))
+}
+
+#[cfg(target_os = "macos")]
 fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> String {
     format!("{options:?};fit={fit}")
 }
@@ -350,7 +356,7 @@ fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> Stri
 /// whether it links (`false` for a refusal, which is cached as well).
 #[cfg(target_os = "macos")]
 pub(crate) fn link_into_cache(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
-    let options = crate::native::shaders::options();
+    let options = linked_options(pixel);
     let fit = crate::native::shaders::mesh_fit();
     let settings = linked_settings(&options, fit);
     let cached = crate::linked_cache::present(mesh, pixel, &settings);
@@ -389,7 +395,7 @@ impl Shader {
         }
         let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let settings = linked_settings(&crate::native::shaders::options(), crate::native::shaders::mesh_fit());
+        let settings = linked_settings(&linked_options(ps.as_deref()), crate::native::shaders::mesh_fit());
         crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
     }
 
@@ -409,7 +415,7 @@ impl Shader {
         slot.get_or_init(|| {
             let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-            let options = crate::native::shaders::options();
+            let options = linked_options(ps.as_deref());
             let fit = crate::native::shaders::mesh_fit();
             let settings = linked_settings(&options, fit);
             crate::native::shaders::keep(&mesh);

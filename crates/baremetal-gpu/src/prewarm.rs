@@ -19,45 +19,7 @@ const LIMIT: usize = 16_384;
 /// New first binds between two writes of the list: a run the watchdog ends loses at most these.
 const WRITE_EVERY: usize = 64;
 
-/// Workers in the pool: the performance cores but two (the title's render thread and one more),
-/// at least two; `cores` (all of them) where the kinds of core are not known. On a cold cache a
-/// pool of all cores but two (16 on an 18-core M5 Max) took the cores the title's frames need: the
-/// boot movie and menus dropped about 216 frames in 50 s, against about 54 with 4 workers, and the
-/// world still loaded (late shaders are put off, `glue::put_off`).
-pub(crate) fn pool_size(cores: usize) -> usize {
-    pool_for(cores, performance_cores())
-}
-
-/// [`pool_size`] given the core counts.
-fn pool_for(cores: usize, performance: Option<usize>) -> usize {
-    let fast = performance.unwrap_or(cores).min(cores);
-    fast.saturating_sub(2).max(2).min(cores).max(1)
-}
-
-/// The performance cores (`hw.perflevel0.physicalcpu`), on macOS.
-fn performance_cores() -> Option<usize> {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn sysctlbyname(
-                name: *const std::ffi::c_char,
-                old: *mut std::ffi::c_void,
-                old_len: *mut usize,
-                new: *mut std::ffi::c_void,
-                new_len: usize,
-            ) -> i32;
-        }
-        let mut n: i32 = 0;
-        let mut len = std::mem::size_of::<i32>();
-        // SAFETY: a documented sysctl name and an int-sized output.
-        let ok = unsafe {
-            sysctlbyname(c"hw.perflevel0.physicalcpu".as_ptr(), (&raw mut n).cast(), &mut len, std::ptr::null_mut(), 0)
-        } == 0;
-        (ok && n > 0).then_some(n as usize)
-    }
-    #[cfg(not(target_os = "macos"))]
-    None
-}
+pub(crate) use baremetal_platform::thread::pool_size;
 
 /// How long a frame may run, from its first new host pipeline, before pipelines whose shaders
 /// are not translated yet are put off ([`FrameBudget`]): well under the title's 30 s watchdog.
@@ -109,6 +71,31 @@ impl FrameBudget {
     pub(crate) fn spent_by_crash(&self) -> bool {
         self.crashed
     }
+}
+
+/// The remaining wall time since the frame first asked for a non-screen graphics pipeline.
+#[cfg(target_os = "macos")]
+pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duration {
+    use std::sync::{Mutex, OnceLock};
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    static FRAME: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
+    let limit = *LIMIT.get_or_init(|| {
+        baremetal_core::switches::GRAPHICS_BUDGET_MS.var().ok()?.trim().parse::<u64>()
+            .ok().map(Duration::from_millis)
+    });
+    let frame = crate::frame::current();
+    if let Some(limit) = limit
+        && graphics_budget_applies(screen, frame)
+    {
+        let left = FRAME.lock().unwrap_or_else(|e| e.into_inner()).left(frame, Instant::now(), limit);
+        return ordinary.min(left);
+    }
+    ordinary
+}
+
+#[cfg(target_os = "macos")]
+fn graphics_budget_applies(screen: bool, frame: u64) -> bool {
+    !screen && frame >= 300
 }
 
 /// Two queues: the shaders earlier runs bound first, then the others.
@@ -278,21 +265,8 @@ pub(crate) fn pairs(dir: &Path) -> Vec<(String, Option<String>)> {
     pairs
 }
 
-/// Runs the calling thread at the lowest priority of the default QoS class: below the title's
-/// threads, so its frame work goes first when cores are short. Not the utility class, which
-/// keeps a thread on the efficiency cores: there a pool of 16 translated each shader about twice
-/// as slowly as six at the default (220 against 100 ms in a run), with the title's thread waiting
-/// on the shaders it needed.
 #[cfg(target_os = "macos")]
-pub(crate) fn lower_priority() {
-    // `QOS_CLASS_DEFAULT` in <sys/qos.h>; -15 is the lowest relative priority it allows.
-    const QOS_CLASS_DEFAULT: u32 = 0x15;
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
-    }
-    // SAFETY: libSystem's documented call, for the calling thread only.
-    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15) };
-}
+pub(crate) use baremetal_platform::thread::lower_priority;
 
 #[cfg(test)]
 mod tests {
@@ -323,6 +297,21 @@ mod tests {
         q.push("c", false);
         q.push("d", true);
         assert_eq!([q.pop(), q.pop(), q.pop(), q.pop()], ["b", "d", "a", "c"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn graphics_budget_leaves_screen_passes_and_startup_alone() {
+        assert!(!graphics_budget_applies(false, 299));
+        assert!(!graphics_budget_applies(true, 300));
+        assert!(graphics_budget_applies(false, 300));
+        let mut budget = FrameBudget::new();
+        let now = Instant::now();
+        let limit = Duration::from_millis(25);
+        assert_eq!(budget.left(300, now, limit), limit);
+        assert_eq!(budget.left(300, now + Duration::from_millis(19), limit), Duration::from_millis(6));
+        assert_eq!(budget.left(300, now + limit, limit), Duration::ZERO);
+        assert_eq!(budget.left(301, now + limit, limit), limit);
     }
 
     #[test]
@@ -370,16 +359,6 @@ mod tests {
         assert!(!b.spent_by_crash(), "a frame out of time did not crash");
     }
 
-    #[test]
-    fn the_pool_is_the_performance_cores_but_two() {
-        // The performance cores but two, at least two: 4 of an M5 Max's 6, 2 of an M1's 4.
-        assert_eq!(pool_for(18, Some(6)), 4);
-        assert_eq!(pool_for(8, Some(4)), 2);
-        // Kinds of core unknown: all cores but two.
-        assert_eq!(pool_for(8, None), 6);
-        assert_eq!(pool_for(2, None), 2);
-        assert_eq!(pool_for(1, None), 1);
-    }
 
     #[test]
     fn the_list_keeps_earlier_runs_and_adds_this_ones() {

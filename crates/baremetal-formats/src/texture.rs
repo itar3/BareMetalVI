@@ -827,7 +827,7 @@ impl Layout {
             linear.len(),
             row_pitch,
             depth_pitch,
-            0..self.mips.get(mip as usize).map_or(0, |m| m.height),
+            None,
             |t, l, len| {
                 linear[l..][..len].copy_from_slice(&tiled[t..][..len]);
             },
@@ -860,17 +860,18 @@ impl Layout {
             return self.detile(tiled, mip, slice, linear, row_pitch, depth_pitch);
         }
         let band = height.div_ceil(threads);
-        let total = linear.len();
         let results: Vec<Result<(), Error>> = std::thread::scope(|scope| {
+            // `walk` with rows gives linear offsets from the band's first row.
             let jobs: Vec<_> = linear
                 .chunks_mut(band * row_pitch)
+                .take(height.div_ceil(band))
                 .enumerate()
                 .map(|(i, chunk)| {
                     let rows = (i * band) as u32..((i + 1) * band).min(height) as u32;
-                    let base = i * band * row_pitch;
                     scope.spawn(move || {
-                        self.walk(tiled.len(), mip, slice, total, row_pitch, depth_pitch, rows, |t, l, len| {
-                            chunk[l - base..][..len].copy_from_slice(&tiled[t..][..len]);
+                        let len = chunk.len();
+                        self.walk(tiled.len(), mip, slice, len, row_pitch, depth_pitch, Some(rows), |t, l, n| {
+                            chunk[l..][..n].copy_from_slice(&tiled[t..][..n]);
                         })
                     })
                 })
@@ -878,6 +879,44 @@ impl Layout {
             jobs.into_iter().map(|j| j.join().unwrap_or(Err(Error::Invalid))).collect()
         });
         results.into_iter().collect()
+    }
+
+    /// Detile block rows of a 2D mip into a buffer whose first row is `rows.start`.
+    pub fn detile_rows_band(
+        &self, tiled: &[u8], mip: u32, slice: u32, linear: &mut [u8],
+        row_pitch: usize, rows: std::ops::Range<u32>,
+    ) -> Result<(), Error> {
+        if self.desc.dimension != Dimension::Tex2d {
+            return Err(Error::Unsupported);
+        }
+        self.walk(tiled.len(), mip, slice, linear.len(), row_pitch, 0, Some(rows), |t, l, n| {
+            linear[l..][..n].copy_from_slice(&tiled[t..][..n]);
+        })
+    }
+
+    /// Conservative source spans for 2D row bands. Swizzled bands are aligned to a tile
+    /// row, so pipe-bank XOR moves bytes only within each band. Tail mips share the tail block.
+    pub fn row_band_sources(
+        &self, mip: u32, slice: u32,
+    ) -> impl Iterator<Item = (std::ops::Range<u32>, std::ops::Range<usize>)> + '_ {
+        let m = self.mips.get(mip as usize).filter(|_| {
+            self.desc.dimension == Dimension::Tex2d && self.addressable() && slice < self.slices
+        });
+        m.into_iter().flat_map(move |m| {
+            let base = (self.slice_size * u64::from(slice) + m.offset) as usize;
+            let rows = self.block[1].max(16);
+            let pitch = m.pitch as usize * self.desc.element_bytes as usize;
+            let tail = m.tail.is_some();
+            (0..m.height).step_by(if tail { m.height } else { rows } as usize).map(move |lo| {
+                if tail {
+                    (0..m.height, base..base + self.alignment as usize)
+                } else {
+                    let hi = (lo + rows).min(m.height);
+                    let end = hi.next_multiple_of(self.block[1]);
+                    (lo..hi, base + lo as usize * pitch..base + end as usize * pitch)
+                }
+            })
+        })
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -897,7 +936,7 @@ impl Layout {
             linear.len(),
             row_pitch,
             depth_pitch,
-            0..self.mips.get(mip as usize).map_or(0, |m| m.height),
+            None,
             |t, l, len| {
                 tiled[t..][..len].copy_from_slice(&linear[l..][..len]);
             },
@@ -914,11 +953,12 @@ impl Layout {
         linear_len: usize,
         row_pitch: usize,
         depth_pitch: usize,
-        rows: std::ops::Range<u32>,
+        rows: Option<std::ops::Range<u32>>,
         mut copy: impl FnMut(usize, usize, usize),
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
-        if rows.end > m.height {
+        let rows = rows.unwrap_or(0..m.height);
+        if rows.is_empty() || rows.end > m.height {
             return Err(Error::Invalid);
         }
         let depth = m.depth;
@@ -938,7 +978,7 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
-        let slice_bytes = (m.height as usize - 1)
+        let slice_bytes = (rows.len() - 1)
             .checked_mul(row_pitch)
             .and_then(|offset| offset.checked_add(bytes))
             .ok_or(Error::TooSmall)?;
@@ -1017,7 +1057,7 @@ impl Layout {
                     let row_base =
                         z_base + (((u64::from(sy / bh) * pitch_blocks) << log2) as usize);
                     let yz_xor = (xor.y[sy as usize & (XOR_XY - 1)] as usize) ^ z_xor;
-                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let linear_row = z as usize * depth_pitch + (y - rows.start) as usize * row_pitch;
                     match run_len {
                         Some(1) => copy_xor_runs::<1>(body, row_base, yz_xor, linear_row, &mut copy),
                         Some(2) => copy_xor_runs::<2>(body, row_base, yz_xor, linear_row, &mut copy),
@@ -1061,7 +1101,7 @@ impl Layout {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
             for y in rows.clone() {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                let linear_row = z as usize * depth_pitch + (y - rows.start) as usize * row_pitch;
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy(tiled_row as usize, linear_row, bytes);
@@ -1259,6 +1299,42 @@ mod tests {
             block: 1,
             samples: 1,
             swizzle,
+        }
+    }
+
+    #[test]
+    fn row_bands_match_full_detile_and_span_every_texel() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_D_X] {
+            for (block, bpe) in [(1, 4), (4, 16)] {
+                let layout = Layout::new(&Desc {
+                    depth: 2,
+                    block,
+                    ..desc(259, 513, 6, bpe, swizzle)
+                }).unwrap().with_pipe_bank_xor(3, PipeConfig::DEFAULT);
+                let tiled: Vec<u8> = (0..layout.size).map(|i| (i ^ (i >> 11)) as u8).collect();
+                for slice in 0..layout.slices {
+                    for (mip, m) in layout.mips.iter().enumerate() {
+                        let mip = mip as u32;
+                        let row_pitch = (m.width * bpe) as usize + 32;
+                        let mut whole = vec![0; row_pitch * m.height as usize];
+                        layout.detile(&tiled, mip, slice, &mut whole, row_pitch, 0).unwrap();
+                        let mut joined = Vec::new();
+                        for (rows, source) in layout.row_band_sources(mip, slice) {
+                            assert!(source.end <= tiled.len());
+                            for y in rows.clone() {
+                                for x in 0..m.width {
+                                    let at = layout.offset(mip, x, y, slice).unwrap() as usize;
+                                    assert!(source.start <= at && at + bpe as usize <= source.end);
+                                }
+                            }
+                            let mut band = vec![0; rows.len() * row_pitch];
+                            layout.detile_rows_band(&tiled, mip, slice, &mut band, row_pitch, rows).unwrap();
+                            joined.extend(band);
+                        }
+                        assert_eq!(joined, whole, "{swizzle:?}, slice {slice}, mip {mip}");
+                    }
+                }
+            }
         }
     }
 

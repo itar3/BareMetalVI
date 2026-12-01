@@ -13,7 +13,8 @@ static ORIGIN: OnceLock<Instant> = OnceLock::new();
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = baremetal_core::env_on("BAREMETAL_TRACE_FRAME_TIME");
+        let on = baremetal_core::switches::TRACE_FRAME_TIME.on()
+            || baremetal_core::switches::AB_SCHEDULE.var().is_ok_and(|s| !s.trim().is_empty());
         if on {
             let _ = ORIGIN.set(Instant::now());
         }
@@ -112,6 +113,8 @@ metrics! {
     SetCommit => ("set_commit", Ms),
     SafeReads => ("safe_reads", Count),
     SafeRead => ("safe_read", Ms),
+    PlainReads => ("plain_reads", Count),
+    KernelReads => ("kernel_reads", Count),
     ListFallback => ("list_fallback", Count),
     ListLocal => ("list_local", Count),
     MirrorBatches => ("mirror_batches", Count),
@@ -325,8 +328,34 @@ pub fn completed(
     }
 }
 
-/// One line at the end of every glue::present, after its TITLE guard and present timer drop.
-pub fn report() {
+/// The A/B settings used since this instant. An untagged report uses the launch settings.
+#[derive(Clone, Copy)]
+pub struct Phase {
+    pub number: u64,
+    pub started: Instant,
+}
+
+struct FrameLine<'a> {
+    phase: Option<Phase>,
+    now: Instant,
+    wall: Duration,
+    snapshot: &'a Snapshot,
+}
+
+impl fmt::Display for FrameLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "frame time: wall={:.1}", self.wall.as_secs_f64() * 1e3)?;
+        if let Some(phase) = self.phase {
+            let age = self.now.duration_since(phase.started);
+            let settled = age.saturating_sub(self.wall) >= Duration::from_secs(5);
+            write!(f, " ab_phase={} ab_settled={}", phase.number, u8::from(settled))?;
+        }
+        write!(f, "{}", self.snapshot)
+    }
+}
+
+/// One line after the title lock and present timer drop. Report before changing A/B settings.
+pub fn report(phase: Option<Phase>) {
     if !enabled() {
         return;
     }
@@ -336,12 +365,29 @@ pub fn report() {
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
     let snapshot = TOTAL.snapshot();
-    tracing::warn!("frame time: wall={:.1}{snapshot}", wall.as_secs_f64() * 1e3);
+    let line = FrameLine { phase, now, wall, snapshot: &snapshot };
+    tracing::warn!("{line}");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_tags_the_completed_phase_and_excludes_intervals_that_overlap_warmup() {
+        let started = Instant::now();
+        let snapshot = Counters::new().snapshot();
+        let line = |number: Option<u64>, elapsed_ms, wall_ms| {
+            let phase = number.map(|number| Phase { number, started });
+            let now = started + Duration::from_millis(elapsed_ms);
+            let wall = Duration::from_millis(wall_ms);
+            FrameLine { phase, now, wall, snapshot: &snapshot }.to_string()
+        };
+        assert!(line(None, 0, 16).starts_with("frame time: wall=16.0 lock_held=0.0"));
+        assert!(line(Some(1), 5015, 16).starts_with("frame time: wall=16.0 ab_phase=1 ab_settled=0 "));
+        assert!(line(Some(1), 5016, 16).starts_with("frame time: wall=16.0 ab_phase=1 ab_settled=1 "));
+        assert!(line(Some(2), 16, 16).starts_with("frame time: wall=16.0 ab_phase=2 ab_settled=0 "));
+    }
 
     #[test]
     fn add_and_snapshot_reset_totals_maxima_and_gpu_bounds() {

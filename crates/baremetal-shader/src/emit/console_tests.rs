@@ -128,6 +128,7 @@ fn with_native_parts<R>(
         narrow_waves: false,
         wave32_host: true,
         zero_copy_memory: true,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -701,5 +702,34 @@ fn a_root_constant_first_read_past_a_join_is_loaded_there() {
     for reverse in [false, true] {
         let got = l.values.as_ref().unwrap().run_paired_with_user_data(64, reverse, &[0, K]);
         assert_eq!(got.output, vec![K; 128], "reverse={reverse}");
+    }
+}
+
+#[test]
+fn lds_bounds_drop_out_of_range_accesses_in_a_paired_wave() {
+    let body = [
+        0x7E02_02FF, 1024, // v_mov_b32 v1, 1024
+        0xD834_0000, 0x0000_0001, // ds_write_b32 v1, v0
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000, 0x0300_0001, // ds_read_b32 v3, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFC_03FF, 1024, // s_mov_b32 m0, 1024
+        0xD8F8_0000, 0x0100_0000, // ds_append v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0303, // v_add_nc_u32 v2, v3, v1
+    ];
+    let options = super::Options {
+        wave32_host: true,
+        paired_waves: true,
+        lds_bounds: true,
+        ..Default::default()
+    };
+    let lowered = lower_body_options(&body, 128, 512, options).unwrap();
+    for reverse in [false, true] {
+        let got = lowered.values.as_ref().unwrap().run_paired(64, reverse);
+        assert_eq!(got.output, vec![0; 128]);
+        assert!(got.lds_writes.is_empty());
+        assert!(got.lds_reads.is_empty());
+        assert!(got.lds_atomics.is_empty());
     }
 }

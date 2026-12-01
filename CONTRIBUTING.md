@@ -10,7 +10,7 @@ Also: no AI attribution lines (`Co-Authored-By`, "Generated with ...") in commit
 
 ## Set up
 
-Follow [Get it running](README.md#get-it-running) in the README. The toolchain is pinned in `rust-toolchain.toml`; put its own `bin` first on PATH, or Homebrew's rustc breaks the build. The Windows target is no longer supported (the last Windows host is at the git tag `last-windows-host`), so no cross tools are needed.
+Follow [Get it running](README.md#get-it-running) in the README. Put the toolchain pinned in `rust-toolchain.toml` first on `PATH` to avoid mixing it with Homebrew's compiler. The runtime ships for native macOS. Cross tools are still needed for the PE test fixtures and the legacy Windows checks in `tools/macos/verify.sh`.
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
@@ -38,9 +38,8 @@ cargo xtask policy
 1. CI must pass on the merged result. One human merges, never the author.
 2. Never merge over CHANGES_REQUESTED; read every review comment.
 3. One issue per pull request, and at most 400 changed non-test lines. Larger work is a stack, landed bottom-up.
-4. At most 3 open pull requests per human (their agents included, drafts too), and at most 1 of those touching each of `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs`.
-5. Until those files are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
-6. No recreated pull requests and no history rewrites. A draft idle for 7 days is closed; the branch stays.
+4. Until `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs` are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
+5. No recreated pull requests and no history rewrites. A draft idle for 7 days is closed; the branch stays.
 
 ### Evidence
 
@@ -66,8 +65,8 @@ Every switch is a row in the switch registry in `crates/baremetal-core`; [docs/s
 
 ### Docs
 
-1. One fact, one file. Pull requests do not append to diaries; investigation notes live in the issue. `docs/native-host.md` and `docs/native-host-2.md` are frozen (code comments still cite them).
-2. Status numbers (fps, crash rate, percentages) appear only in `docs/status.md`, written by `bench.sh`. The README links to it.
+1. One fact, one file. Pull requests do not append to diaries; investigation notes live in the issue. The [native host diaries](docs/native-host.md) are frozen topic notes with indexes for the original links.
+2. Status numbers (fps, crash rate, percentages) appear only in `docs/status.md`, written by `bench.sh`. The README links to it. One exception: the README's progress table and badge, labelled as the maintainers' estimate, not a measurement.
 3. Code comments cite an issue number or a stable anchor, never a heading.
 4. Skills and the README may name only switches that are in the registry.
 
@@ -122,7 +121,7 @@ Other workflows: `triage.yml` labels each new issue `needs-triage`, `labeler.yml
 
 ## Debugging a run
 
-Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md) lists all of them, generated from the switch registry; [docs/native-host.md](docs/native-host.md) explains many under "Bring-up diagnostics". A few common ones:
+Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md) lists all of them, generated from the switch registry; [Bring-up diagnostics](docs/native-host-diagnostics.md#bring-up-diagnostics-native-path) explains many of them. A few common ones:
 
 | Variable | What it does |
 | --- | --- |

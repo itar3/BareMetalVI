@@ -42,7 +42,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The parent commit too, so a pull request's new files can be listed.
           fetch-depth: 2
@@ -105,6 +105,8 @@ jobs:
         run: /bin/bash tools/macos/tests/msc-check.sh
       - name: build-native-probe.sh names a missing cross tool (Bash 3.2)
         run: /bin/bash tools/macos/tests/probe-prerequisites.sh
+      - name: bench.sh passes a scene's keys file (Bash 3.2)
+        run: /bin/bash tools/macos/tests/bench-keys.sh
       - name: Run-log summary self-test (Bash 3.2)
         run: /bin/bash tools/macos/run-summary.sh --self-test
       - name: Run-log summary --compare (Bash 3.2)
@@ -121,7 +123,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cross tools (CONTRIBUTING.md, "Set up")
         run: brew install llvm lld mingw-w64
       - name: Toolchain
@@ -147,7 +149,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
@@ -187,7 +189,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The hle tests build their stand-in title with tools/macos/build-native-probe.sh (#661).
+      - name: Cross tools (CONTRIBUTING.md, "Set up")
+        run: brew install llvm lld mingw-w64
       - name: Toolchain
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
@@ -210,4 +215,12 @@ jobs:
         run: cargo test --locked -p baremetal-rt
       - name: baremetal-metal tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p baremetal-metal -- --test-threads=1
+        # GitHub's macOS runners have a paravirtual GPU that fails most Metal calls and segfaults on
+        # binary archives and mesh pipelines (#665): build the tests there, run them on a real GPU.
+        run: |
+          if [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" = 1 ]; then
+            echo "::notice::virtual machine (paravirtual GPU): baremetal-metal tests built, not run (#665)"
+            cargo test --locked -p baremetal-metal --no-run
+          else
+            cargo test --locked -p baremetal-metal -- --test-threads=1
+          fi

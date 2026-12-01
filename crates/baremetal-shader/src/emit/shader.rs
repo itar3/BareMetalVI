@@ -609,9 +609,9 @@ impl Shader {
         );
         let h = self.annotate(block, h, props.0, props.1);
         // Unordered typed, raw and structured buffers (kinds 10-12), and
-        // typed buffers read (their format kind, `Lower::view_word`).
+        // typed buffers read (their format kind), and 3D UAVs (their W range).
         let kind = props.0 & 0xFF;
-        if !sampler && (kind == 10 || props.0 & 0x1000 != 0 && (11..=12).contains(&kind)) {
+        if !sampler && (kind == 10 || props.0 & 0x1000 != 0 && matches!(kind, 4 | 11 | 12)) {
             self.view_index.insert(h, index);
         }
         // Texture shader views (kinds 1-9).

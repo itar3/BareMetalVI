@@ -262,3 +262,40 @@ fn one_rectangle_index_buffers_count_up_from_zero() {
     assert!(!one_rect(&narrow(&[0, 1, 3, 2]), false));
     assert!(!one_rect(&narrow(&[1, 2, 3]), false));
 }
+
+#[test]
+fn quad_sample_mask_selects_pixels_and_complementary_draws_cover_the_quad() {
+    let Some(mut r) = Rig::new() else { return };
+    let vs = shaders::translate(&synthetic::rect_vertex()).unwrap();
+    let ps = baremetal_shader::emit::translate_with(
+        &synthetic::rect_pixel(),
+        baremetal_shader::emit::Options { quad_sample_mask: true, ..shaders::options() },
+    ).unwrap();
+    let Pipe::Render(pso, binding) = r.t.render_pipe(&vs, Some(&ps), &state(), "quad coverage") else {
+        panic!("quad coverage pipeline: {:?}", r.t.shaders);
+    };
+    let c = corners(0);
+    r.f.put(AT, &[c[0], c[1], c[2], c[0], c[2], c[3]]);
+    let draw = |l: &mut NativeList<Metal>| l.draw_instanced(6, 1, 0, 0).unwrap();
+    let full = r.picture(false, draw);
+    let single = r.picture_of(&(pso.clone(), binding.clone()), false, |l| {
+        l.set_sample_mask(1);
+        draw(l);
+    });
+    let both = r.picture_of(&(pso, binding), false, |l| {
+        l.set_sample_mask(1);
+        draw(l);
+        l.set_sample_mask(u64::MAX ^ 1);
+        draw(l);
+    });
+    assert_eq!(both, full);
+    let mut kept = 0;
+    for y in 0..W {
+        for x in 0..W {
+            let want = if x % 2 == 0 && y % 2 == 0 { px(&full, x, y) } else { [0; 4] };
+            assert_eq!(px(&single, x, y), want, "pixel ({x},{y})");
+            kept += usize::from(want[3] != 0);
+        }
+    }
+    assert_eq!(kept, 8);
+}

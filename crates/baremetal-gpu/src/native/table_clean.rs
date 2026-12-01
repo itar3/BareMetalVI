@@ -1,6 +1,6 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
-use std::{cell::{Cell, RefCell}, collections::HashMap};
+use std::{cell::{Cell, RefCell}, collections::HashMap, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
@@ -9,12 +9,17 @@ pub(super) struct Dependencies {
     pub spans: u64,
 }
 
-type Table = (u64, usize, usize); // heap address, first entry, exclusive end
+pub(super) type Table = (u64, *const (), usize, usize); // title address, heap identity, first, end
+
+enum Coverage {
+    Full,
+    Partial(Range<usize>),
+}
 
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
-    entries: RefCell<HashMap<Table, Dependencies>>,
+    entries: RefCell<HashMap<Table, (Dependencies, Coverage)>>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -34,16 +39,32 @@ impl CleanTables {
     }
 
     pub fn contains(&self, table: Table, dependencies: Dependencies) -> bool {
-        self.active.get() && self.entries.borrow().get(&table) == Some(&dependencies)
+        self.active.get() && self.entries.borrow().get(&table).is_some_and(
+            |(saved, coverage)| *saved == dependencies && matches!(coverage, Coverage::Full),
+        )
     }
 
     pub fn mark(&self, table: Table, dependencies: Dependencies) {
-        if self.active.get() { self.entries.borrow_mut().insert(table, dependencies); }
+        if self.active.get() { self.entries.borrow_mut().insert(table, (dependencies, Coverage::Full)); }
+    }
+
+    pub fn mark_partial(&self, table: Table, dependencies: Dependencies, ordered: Range<usize>) {
+        if self.active.get() {
+            self.entries.borrow_mut().insert(table, (dependencies, Coverage::Partial(ordered)));
+        }
+    }
+
+    pub fn ordered_slots(&self, table: Table, dependencies: Dependencies) -> Option<Range<usize>> {
+        let entries = self.entries.borrow();
+        match entries.get(&table) {
+            Some((saved, Coverage::Partial(ordered))) if *saved == dependencies => Some(ordered.clone()),
+            _ => None,
+        }
     }
 
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
         if self.active.get() {
-            self.entries.borrow_mut().retain(|&(h, a, b), _| h != heap || end <= a || b <= first);
+            self.entries.borrow_mut().retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
         }
     }
 }
@@ -55,15 +76,17 @@ mod tests {
     fn boundaries_dependencies_and_overlapping_writes() {
         let clean = CleanTables::default();
         let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
-        let table = (100, 4, 16);
+        let heap = std::ptr::dangling::<()>();
+        let table = (100, heap, 4, 16);
         clean.mark(table, deps);
         assert!(!clean.contains(table, deps));
         {
             let _scope = clean.begin(true);
             clean.mark(table, deps);
             assert!(clean.contains(table, deps));
-            assert!(!clean.contains((100, 4, 17), deps));
-            assert!(!clean.contains((101, 4, 16), deps));
+            assert!(!clean.contains((100, heap, 4, 17), deps));
+            assert!(!clean.contains((101, heap, 4, 16), deps));
+            assert!(!clean.contains((100, std::ptr::null(), 4, 16), deps));
             for changed in [Dependencies { memory: 2, ..deps }, Dependencies { resources: 3, ..deps }, Dependencies { spans: 4, ..deps }] {
                 assert!(!clean.contains(table, changed));
             }
@@ -77,6 +100,13 @@ mod tests {
                 assert!(!clean.contains(table, deps));
             }
             clean.mark(table, deps);
+            clean.mark_partial(table, deps, 2..3);
+            assert!(!clean.contains(table, deps));
+            assert_eq!(clean.ordered_slots(table, deps), Some(2..3));
+            assert_eq!(clean.ordered_slots(table, Dependencies { memory: 2, ..deps }), None);
+            clean.invalidate(100, 8, 9);
+            assert_eq!(clean.ordered_slots(table, deps), None);
+            clean.mark(table, deps);
         }
         assert!(!clean.contains(table, deps));
         let _scope = clean.begin(true);
@@ -88,7 +118,7 @@ mod tests {
         let clean = CleanTables::default();
         let _scope = clean.begin(false);
         let deps = Dependencies { memory: 1, resources: 1, spans: 1 };
-        clean.mark((1, 0, 16), deps);
-        assert!(!clean.contains((1, 0, 16), deps));
+        clean.mark((1, std::ptr::dangling::<()>(), 0, 16), deps);
+        assert!(!clean.contains((1, std::ptr::dangling::<()>(), 0, 16), deps));
     }
 }

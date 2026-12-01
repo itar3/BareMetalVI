@@ -10,7 +10,7 @@
 use crate::descriptor::View;
 use std::collections::HashMap;
 use baremetal_backend::resources::{
-    Address, BorderColor, Compare, Filter, Format, SamplerDesc, ViewDesc, ViewDim,
+    Address, BorderColor, Compare, Filter, Format, SamplerDesc, SamplerReduction, ViewDesc, ViewDim,
 };
 
 /// A registered resource: title address and size for buffers, the native texture for images.
@@ -175,7 +175,30 @@ pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -
 
 /// The DXGI formats of textures the native host knows.
 pub fn format(dxgi: u32) -> Option<Format> {
-    Some(match crate::resource::pc_format(dxgi) {
+    let pc = crate::resource::pc_format(dxgi);
+    if baremetal_core::switch_on!(baremetal_core::switches::IMAGE_FORMATS) {
+        match pc {
+            4 => return Some(Format::Rgba32Sint),
+            12 => return Some(Format::Rgba16Uint),
+            14 => return Some(Format::Rgba16Sint),
+            18 => return Some(Format::Rg32Sint),
+            25 => return Some(Format::Rgb10a2Uint),
+            31 => return Some(Format::Rgba8Snorm),
+            32 => return Some(Format::Rgba8Sint),
+            37 => return Some(Format::Rg16Snorm),
+            38 => return Some(Format::Rg16Sint),
+            43 => return Some(Format::R32Sint),
+            52 => return Some(Format::Rg8Sint),
+            58 => return Some(Format::R16Snorm),
+            59 => return Some(Format::R16Sint),
+            63 => return Some(Format::R8Snorm),
+            64 => return Some(Format::R8Sint),
+            81 => return Some(Format::Bc4Snorm),
+            84 => return Some(Format::Bc5Snorm),
+            _ => {}
+        }
+    }
+    Some(match pc {
         28 | 27 => Format::Rgba8Unorm,
         39 => Format::R32Float,
         29 => Format::Rgba8UnormSrgb,
@@ -389,18 +412,47 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
     std::array::from_fn(|i| (mapping >> (3 * i) & 7).min(5) as u8)
 }
 
-/// The view-stride table's dword `HEAP_VIEWS + i` for `view` at index `i`: a texture shader
-/// view's minimum LOD clamp in 256ths of a mip (`VIEW_MIN_LOD_STEPS`), for samples at an
-/// explicit level, which Metal does not clamp; 0 for anything else.
-pub(super) fn min_lod_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> u32 {
+/// Image metadata at `HEAP_VIEWS + i`: an SRV's explicit minimum LOD clamp, or a 3D
+/// UAV's W range. Other descriptors write zero.
+pub(super) fn image_word<T>(
+    view: &View,
+    resources: &HashMap<usize, Res<T>>,
+    dropped: impl FnOnce(usize) -> usize,
+) -> u32 {
     let steps = baremetal_shader::emit::VIEW_MIN_LOD_STEPS as f32;
     match view {
         View::Shader(..) | View::Placed(false, ..) => match decode(view, resources) {
-            Some(Decoded::Image { min_lod, .. }) => (min_lod * steps).round() as u32,
+            Some(Decoded::Image { resource, mips: Some((first, _)), min_lod, .. }) => {
+                (host_min_lod(min_lod, first, dropped(resource)) * steps).round() as u32
+            }
             _ => 0,
         },
+        View::Unordered(_, _, Some(d)) if d[1] == TEXTURE_3D => volume_uav_word(d[3], d[4]),
+        View::Placed(true, res, d) if res[0] > BUFFER && d[1] == TEXTURE_3D => volume_uav_word(d[3], d[4]),
         _ => 0,
     }
+}
+
+fn volume_uav_word(first: u32, count: u32) -> u32 {
+    if !baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE) {
+        return 0;
+    }
+    let max = u32::from(u16::MAX);
+    // Word zero means that the whole mip is visible. An empty range must stay
+    // distinct from it even when the first slice is zero.
+    if count == 0 {
+        return max;
+    }
+    first.min(max) | (count.min(max) << 16)
+}
+
+/// The decoded clamp starts at the SRV's first title mip. If that mip was trimmed,
+/// the host view starts later, by the number of missing levels within the view.
+pub(super) fn host_min_lod(min_lod: f32, first: u32, dropped: usize) -> f32 {
+    if min_lod == 0.0 || !baremetal_core::switch_on!(baremetal_core::switches::TEXTURE_TRIMMED_LOD) {
+        return min_lod;
+    }
+    (min_lod - dropped.saturating_sub(first as usize) as f32).max(0.0)
 }
 
 /// Object and placed views have the same SRV/UAV union layout.
@@ -458,9 +510,8 @@ fn texture_view(
             if bad_format {
                 return None;
             }
-            // TEXTURE3D UAV's d[3..5] are FirstWSlice/WSize, not array layers or a
-            // plane. Metal's 3D mip view keeps the full depth. W sub-ranges are not
-            // implemented: they currently expose the whole selected mip.
+            // Metal's view keeps the full mip depth. For UAVs the shader applies
+            // FirstWSlice/WSize via the image metadata word.
             (Some(ViewDim::D3), std_mips, None)
         }
         (false, TEXTURE_CUBE) => {
@@ -644,6 +695,11 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
             } else {
                 Filter::Nearest
             },
+            reduction: match f.mode {
+                1 => SamplerReduction::Minimum,
+                2 => SamplerReduction::Maximum,
+                _ => SamplerReduction::WeightedAverage,
+            },
             address: f.address.map(mode),
             border_color: border_color.unwrap_or(BorderColor::TransparentBlack),
             max_anisotropy: if aniso {
@@ -710,6 +766,7 @@ pub(super) fn typed_buffer<T>(
         43 => Format::R32Uint,
         58 => Format::R16Snorm,
         63 => Format::R8Snorm,
+        14 | 32 | 38 | 52 | 59 | 64 | 81 | 84 => return None,
         _ => format(dxgi)?,
     };
     Some((fmt, writable, true))
@@ -756,6 +813,43 @@ mod tests {
         assert_eq!(word(View::Placed(true, resource, placed)), 12);
         resource[0] = 3;
         assert_eq!(word(View::Placed(true, resource, placed)), 0);
+    }
+
+    #[test]
+    fn dynamic_sampler_preserves_the_requested_reduction() {
+        use super::{Decoded, SamplerReduction, sampler};
+        for (bits, expected) in [
+            (0, SamplerReduction::WeightedAverage),
+            (0x100, SamplerReduction::Minimum),
+            (0x180, SamplerReduction::Maximum),
+        ] {
+            let mut words = [0; 13];
+            words[0] = bits | 0x15;
+            let Decoded::Sampler { desc, .. } = sampler(&crate::sampler::d3d12_fields(&words))
+                else { unreachable!() };
+            assert_eq!(desc.reduction, expected);
+        }
+    }
+
+    #[test]
+    fn native_image_formats_match_layout_and_descriptor_types() {
+        use super::{Decoded, TEXTURE_2D, texture_view};
+        for dxgi in [4, 12, 14, 18, 25, 31, 32, 37, 38, 43, 52, 58, 59, 63, 64, 81, 84] {
+            let f = super::format(dxgi).expect("a Metal image format");
+            let (bytes, block) = crate::resource::element(dxgi).expect("a title layout");
+            assert_eq!(f.block(), (block as usize, bytes as usize), "DXGI {dxgi}");
+            assert_eq!(f.is_integer(), matches!(dxgi, 4 | 12 | 14 | 18 | 25 | 32 | 38 | 43 | 52 | 59 | 64));
+            let mut d = [0; 10];
+            (d[0], d[1], d[5]) = (dxgi, TEXTURE_2D, 1);
+            assert!(matches!(texture_view(1, false, &d, None),
+                Some(Decoded::Image { format: Some(view_format), .. }) if view_format == f));
+            if block == 1 {
+                assert!(matches!(texture_view(1, true, &d, None),
+                    Some(Decoded::Image { format: Some(view_format), .. }) if view_format == f));
+            }
+        }
+        // Metal has no three-channel, 96-bit integer texture format.
+        assert_eq!(super::format(8), None);
     }
 
     #[test]
@@ -1307,8 +1401,6 @@ mod tests {
         assert_eq!(super::typed_buffer(&uav(0, 12, 0), &resources), None);
         assert_eq!(super::typed_buffer(&uav(41, 0, FLAG_RAW), &resources), None);
         assert_eq!(super::typed_buffer(&View::Constant(0x1000, 256), &resources), None);
-        // Typed-buffer-only DXGI formats decode on buffers without turning into texture formats.
-        assert_eq!(super::format(12), None);
         assert_eq!(
             super::typed_buffer(&uav(12, 0, 0), &resources),
             Some((Format::Rgba16Uint, true, true))

@@ -35,6 +35,14 @@ uint pack_air(float3 value) {
     return air_bits(value.r, 6) | (air_bits(value.g, 6) << 11) | (air_bits(value.b, 5) << 22);
 }
 
+kernel void scale_alpha_light(constant float &scale [[buffer(0)]],
+    texture3d<uint, access::read_write> volume [[texture(0)]],
+    uint3 at [[thread_position_in_grid]]) {
+    uint value = 0;
+    if (scale != 0.0f) value = pack_air(unpack_air(volume.read(at).x) * scale);
+    volume.write(uint4(value), at);
+}
+
 #define CX 64
 #define CY 36
 #define CELLS 2304

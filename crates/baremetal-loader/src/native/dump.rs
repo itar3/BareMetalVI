@@ -86,8 +86,9 @@ pub fn start() {
 const FAULT_WAIT: Duration = Duration::from_secs(60);
 
 /// With `BAREMETAL_DUMP_THREADS=0`, the dump is taken once: when the title first hits a breakpoint
-/// (its asserts, at the first chance) or an access violation that no handler took (its
-/// fatal-error path writes to address 0). `unhandled` says the dispatch is past every handler.
+/// (its asserts, at the first chance) or an access violation (its fatal-error path writes to
+/// address 0) or stack overflow that no handler took. `unhandled` says the dispatch is past
+/// every handler.
 pub fn report_at_fault(code: u32, unhandled: bool) {
     static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if seconds() != Some(0) || !claim(&TAKEN, code, unhandled) {
@@ -110,7 +111,8 @@ pub fn report_at_fault(code: u32, unhandled: bool) {
 fn claim(taken: &std::sync::atomic::AtomicBool, code: u32, unhandled: bool) -> bool {
     let wanted = match code {
         0x8000_0003 => true,
-        0xC000_0005 => unhandled,
+        // An access violation or a stack overflow nobody took (#541).
+        0xC000_0005 | 0xC000_00FD => unhandled,
         _ => false,
     };
     wanted && !taken.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -966,6 +968,15 @@ mod tests {
         assert!(!claim(&taken, 0x8000_0003, false));
         // A breakpoint dumps at the first chance.
         assert!(claim(&AtomicBool::new(false), 0x8000_0003, false));
+    }
+
+    /// A stack overflow nobody takes is as fatal as such an access violation (#541).
+    #[test]
+    fn an_unhandled_stack_overflow_takes_the_dump() {
+        let taken = AtomicBool::new(false);
+        assert!(!claim(&taken, 0xC000_00FD, false));
+        assert!(claim(&taken, 0xC000_00FD, true));
+        assert!(!claim(&taken, 0xC000_00FD, true));
     }
 
     #[test]

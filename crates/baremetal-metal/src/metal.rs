@@ -241,6 +241,8 @@ pub struct Queue(
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
+    /// Without sets it counts only submissions that held their signals behind fills Metal would
+    /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
     /// `BAREMETAL_NATIVE_DEPENDENCY_SYNC`: the submissions of this queue that may still be in
@@ -506,7 +508,8 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
 
 impl Queue {
     /// The value the queue's order event has reached and the number of command buffers encoded
-    /// with it: equal when every one of them has finished (0 and 0 when the host does not order).
+    /// with it: equal when every one of them has finished (when the host does not order, 0 and 0
+    /// unless a submission held its signals, see `Queue`'s order event).
     pub fn order_state(&self) -> (u64, u64) {
         (self.2.signaledValue(), self.3.get())
     }
@@ -696,67 +699,18 @@ type Job = Box<dyn FnOnce() + Send>;
 /// the one a frame may be waiting for, behind those earlier frames put off.
 static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
-/// How many `pipeline-compile` threads to start (#605): `BAREMETAL_PIPELINE_COMPILE_THREADS`, else
-/// half the performance cores (`hw.perflevel0.physicalcpu`), at least 2 and at most every core; a
-/// quarter of all cores where that count is missing. One thread per core took every core from the
-/// title when the world came into view and hundreds of cold pipelines were asked for at once.
-fn compile_threads() -> usize {
-    let all = std::thread::available_parallelism().map_or(4, |n| n.get());
-    if let Some(n) = baremetal_core::switches::PIPELINE_COMPILE_THREADS
-        .var()
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-    {
-        return n.min(all);
-    }
-    let mut perf: i32 = 0;
-    let mut len = std::mem::size_of::<i32>();
-    // SAFETY: a NUL-terminated name and an out value of the size given.
-    let found = unsafe {
-        libc::sysctlbyname(
-            c"hw.perflevel0.physicalcpu".as_ptr(),
-            (&raw mut perf).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } == 0;
-    if found && perf > 0 {
-        (perf as usize / 2).clamp(2, all)
-    } else {
-        (all / 4).clamp(2, all.max(2))
-    }
-}
-
-/// Puts the calling `pipeline-compile` thread in the utility QoS class (#605), unless
-/// `BAREMETAL_PIPELINE_COMPILE_QOS=default`. Metal's compiler service runs a request at the QoS of
-/// the thread that sends it, so this keeps cold compiles behind the title's and the host's threads.
-fn lower_compile_qos() {
-    if baremetal_core::switches::PIPELINE_COMPILE_QOS
-        .var()
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("default"))
-    {
-        return;
-    }
-    // `QOS_CLASS_UTILITY` in <sys/qos.h>.
-    const QOS_CLASS_UTILITY: u32 = 0x11;
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
-    }
-    // SAFETY: changes only the calling thread's scheduling class.
-    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
-}
-
-/// Runs `job` on one of the `pipeline-compile` threads ([`compile_threads`], started at the first).
+/// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
+/// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
+/// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
+/// per core at the default priority took every core from the title's threads while a cold world
+/// came into view, and the frame stopped until the backlog was gone (#605).
 fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
-        let n = compile_threads();
-        tracing::info!(threads = n, "pipeline-compile threads");
-        for _ in 0..n {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for _ in 0..baremetal_platform::thread::pool_size(cores) {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
-                lower_compile_qos();
+                baremetal_platform::thread::lower_priority();
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
@@ -1303,6 +1257,24 @@ mod tests {
         let before = queues_made();
         let _queues = [metal.create_queue().unwrap(), metal.create_queue().unwrap()];
         assert!(queues_made() >= before + 2);
+    }
+
+    /// Pipeline compiles run below the title's threads: Metal's compiler service takes the QoS of
+    /// the thread that asks, and a pool at the default priority starved the frame (#605).
+    #[test]
+    fn pipeline_compiles_run_at_the_lowest_default_priority() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        compile_later(Box::new(move || {
+            let _ = tx.send((
+                std::thread::current().name().map(str::to_owned),
+                baremetal_platform::thread::current_qos(),
+            ));
+        }));
+        let (name, qos) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a compile thread ran the job");
+        assert_eq!(name.as_deref(), Some("pipeline-compile"));
+        assert_eq!(qos, (baremetal_platform::thread::QOS_CLASS_DEFAULT, -15));
     }
 
     use super::*;

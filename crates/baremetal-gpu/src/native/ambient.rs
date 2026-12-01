@@ -52,6 +52,7 @@ pub(crate) enum Role {
     Sky,
     Radiance,
     Air,
+    Alpha(f32),
 }
 
 #[derive(Clone, Copy)]
@@ -113,12 +114,25 @@ impl Settings {
         if !matches!(mode.trim(), "1" | "estimate") {
             return None;
         }
-        // Pass selectors for the default console pipeline profile, measured in game
-        // (docs/switches/BAREMETAL_AMBIENT.md). An explicit switch replaces each one.
+        // Pass selectors for each console pipeline profile, measured in game
+        // (docs/switches/BAREMETAL_AMBIENT.md). With `BAREMETAL_CONSOLE_PIPELINES=0` the
+        // title uses its stream pipelines, whose passes are other containers. An explicit
+        // switch replaces each one. The registry's rule for the switch decides, as it does for
+        // the pipeline selector (`pipeline::console_pipelines`), so both pick the same profile.
+        let console = get("BAREMETAL_CONSOLE_PIPELINES");
+        let stream = !baremetal_core::switches::CONSOLE_PIPELINES
+            .on_for(console.as_deref().map(std::ffi::OsStr::new));
+        let pick = |console: &str, streamed: &str| {
+            Some(if stream { streamed } else { console }.to_owned())
+        };
         let default_selector = |key: &str| match (mode.trim(), key) {
-            ("1", "BAREMETAL_AMBIENT_PASS") => Some("546300fd7f197dfe:5.22".to_owned()),
-            ("1", "BAREMETAL_AMBIENT_REFLECT_PASS") => Some("2843d1ad7bad2a96:5.5".to_owned()),
-            ("1", "BAREMETAL_AMBIENT_SKY_PASS") => Some("816c71f1835ba589".to_owned()),
+            ("1", "BAREMETAL_AMBIENT_PASS") => {
+                pick("546300fd7f197dfe:5.22", "34fb51b8a0312e82:5.22")
+            }
+            ("1", "BAREMETAL_AMBIENT_REFLECT_PASS") => {
+                pick("2843d1ad7bad2a96:5.5", "6fad2980c2774c90:5.5")
+            }
+            ("1", "BAREMETAL_AMBIENT_SKY_PASS") => pick("816c71f1835ba589", "a7cfe758751c20aa"),
             _ => None,
         };
         let get = |key: &str| get(key).or_else(|| default_selector(key));
@@ -302,7 +316,31 @@ thread_local! {
     pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+const ALPHA_PROGRAM: &str = "0b922bb75dab88ed";
+
+fn alpha_scale(value: Option<&str>) -> Option<f32> {
+    let scale: f32 = value?.trim().parse().ok()?;
+    (scale.is_finite() && scale >= 0.0 && scale != 1.0).then_some(scale)
+}
+
+pub(super) fn alpha_on() -> bool {
+    alpha().is_some()
+}
+
+fn alpha() -> Option<f32> {
+    static SCALE: OnceLock<Option<f32>> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        if super::shaders::builder_runs() {
+            return None;
+        }
+        alpha_scale(baremetal_core::switches::ALPHA_LIGHT.var().ok().as_deref())
+    })
+}
+
 pub(crate) fn role(stage: &str, bytes: &[u8], hash: &str) -> Option<Role> {
+    if stage == "compute" && hash == ALPHA_PROGRAM && let Some(scale) = alpha() {
+        return Some(Role::Alpha(scale));
+    }
     settings()?.role(stage, bytes, hash)
 }
 
@@ -327,10 +365,26 @@ pub(super) fn after(
     pso: Option<&ComputePso<Metal>>,
     empty_dispatch: bool,
 ) {
-    let Some(settings) = settings() else { return };
     let Some(role) = crate::pipeline::ambient_role(l.pipeline as crate::object::This) else {
         return;
     };
+    if let Role::Alpha(scale) = role {
+        if pso.is_some() && !empty_dispatch {
+            l.list.ambient_after(
+                Request {
+                    stage: AmbientStage::Alpha,
+                    // UAV range at dword 24 of root table 1, with eight dwords per descriptor.
+                    output: Some((1, 3)),
+                    depth: None,
+                    constants: AmbientConstants::VolumeScale([scale.to_bits()]),
+                },
+                previous_len,
+                false,
+            );
+        }
+        return;
+    }
+    let Some(settings) = settings() else { return };
     let (stage, override_binding, mut output, depth) = match role {
         Role::Resolve => (
             AmbientStage::Raise,
@@ -357,6 +411,7 @@ pub(super) fn after(
             None,
         ),
         Role::Sky => (AmbientStage::Sky, None, None, None),
+        Role::Alpha(_) => unreachable!(),
     };
     if stage.is_sky() != pso.is_none() {
         return;
@@ -388,6 +443,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alpha_scale_handles_clear_scale_and_disabled_values() {
+        assert_eq!(alpha_scale(Some("0")), Some(0.0));
+        assert_eq!(alpha_scale(Some("0.25")), Some(0.25));
+        for value in [None, Some("1"), Some("off"), Some("-1"), Some("inf"), Some("nan")] {
+            assert_eq!(alpha_scale(value), None);
+        }
+    }
+
+    #[test]
     fn settings_default_on_without_the_builder() {
         let settings = Settings::read(|_| None).unwrap();
         assert_eq!(
@@ -404,6 +468,40 @@ mod tests {
             _ => None,
         };
         assert!(Settings::read(both).is_some());
+    }
+
+    #[test]
+    fn settings_default_to_the_stream_profile_passes_without_console_pipelines() {
+        let profile = |value: &'static str| {
+            move |key: &str| (key == "BAREMETAL_CONSOLE_PIPELINES").then(|| value.to_owned())
+        };
+        let stream = Settings::read(profile("0")).unwrap();
+        assert_eq!(
+            stream.role("compute", b"", "34fb51b8a0312e82"),
+            Some(Role::Resolve)
+        );
+        assert_eq!(stream.role("compute", b"", "546300fd7f197dfe"), None);
+        assert_eq!(stream.sky_hash.as_deref(), Some("a7cfe758751c20aa"));
+        let console = Settings::read(profile("1")).unwrap();
+        assert_eq!(
+            console.role("compute", b"", "546300fd7f197dfe"),
+            Some(Role::Resolve)
+        );
+        assert_eq!(console.sky_hash.as_deref(), Some("816c71f1835ba589"));
+        // The renderer keeps the console pipelines for anything but exactly "0", so the
+        // ambient light keeps their passes too.
+        let padded = Settings::read(profile(" 0 ")).unwrap();
+        assert_eq!(padded.sky_hash.as_deref(), Some("816c71f1835ba589"));
+        let explicit = Settings::read(|key| match key {
+            "BAREMETAL_CONSOLE_PIPELINES" => Some("0".into()),
+            "BAREMETAL_AMBIENT_PASS" => Some("546300fd7f197dfe:5.22".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            explicit.role("compute", b"", "546300fd7f197dfe"),
+            Some(Role::Resolve)
+        );
     }
 
     #[test]

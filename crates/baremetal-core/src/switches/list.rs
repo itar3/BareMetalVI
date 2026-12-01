@@ -45,14 +45,14 @@ super::switches! {
         "Patches the lookup miss path in the known build to exit, not loop; trimmed 0 leaves the code, 1 on";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
+    NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
+        "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
     PAIRS: List = "unset", App, Deprecated, Value,
         "Comma list of <vertex>+<pixel> shader names: translate builds a pipeline for each pair (Windows host only)";
     PATCH_MASKED: List = "unset", App, Deprecated, Value,
         "all, or comma list of hex RVAs: rewrites masked stores as plain stores at load (Windows host only)";
-    POKE: List = "unset", App, Deprecated, Value,
-        "<rva>:<byte>,... (hex): writes each byte into the title image twice a second (Windows host only)";
     PREBUILD_KEYS: String = "unset", App, Deprecated, Value,
         "File to write each pipeline record's key and shaders to; the pre-build then makes nothing (Windows host only)";
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
@@ -103,6 +103,8 @@ super::switches! {
         "File that receives the STACKS dumps as raw addresses, taking no locks (Windows host only)", requires STACKS;
     STEP_OVER: List = "unset", Loader, Experimental, Value,
         "Comma list of workarounds; only pool: resumes past a title int3; xor r,r trap with a null result";
+    TIME_STEP_MAX: Float = "unset", Loader, Experimental, Value,
+        "Raises the known simulation time step to a supported value up to 0.25 seconds (Rosetta, #627)";
     TRACE_CALLBACKS: Bool = "off", Loader, Diagnostic, Set,
         "Records title code addresses passed to host calls; the thread dump lists those never called back";
     TRACE_FAILS: Enum = "unset", Loader, Diagnostic, Value,
@@ -131,6 +133,8 @@ super::switches! {
         "Internal: the pid the audio recorder child records; the parent process sets it (Windows host only)";
     DSTORAGE_LOG: Bool = "off", Hle, Diagnostic, Set,
         "Logs DirectStorage staging bytes and per-lane queue counts every 3 s";
+    DSTORAGE_REUSE_FILE_INPUT: Bool = "off", Hle, Experimental, OnlyOne,
+        "Reuse up to 64 KiB of compressed file input per DirectStorage worker (#627; expires 2026-12-15)";
     DUMP_BCPACK: String = "unset", Hle, Diagnostic, Value,
         "Directory: writes the first 400 BC1/3/4/5 BCPack chunks, packed and as decoded";
     DUMP_DSP: String = "unset", Hle, Diagnostic, Value,
@@ -143,6 +147,14 @@ super::switches! {
         "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
         "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
+    MOUSE: String = "unset", Hle, Experimental, Value,
+        "#611, ends 14 days after merge: 1 gives the title a mouse; only also drops the stand-in pad; empty or 0 is off";
+    MOUSE_LOOK: Bool = "on", Hle, Stable, Number,
+        "#611: captured mouse drives the stand-in pad while the physical controller is idle";
+    MOUSE_LOOK_SENSITIVITY: Float = "0.025", Hle, Stable, Value,
+        "#611: positive stick deflection per mouse delta unit", requires MOUSE_LOOK;
+    MUTE: Bool = "off", Hle, Stable, Number,
+        "Plays no sound: the title's audio is mixed at the device clock and dropped, as with no audio device";
     READ_CACHE: String = "unset", Hle, Experimental, Value,
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     RELAUNCHED_FROM: Int = "unset", Hle, Deprecated, Value,
@@ -173,12 +185,16 @@ super::switches! {
         "Directory where the context words and input buffer of the first 32 enabled XMA voices are saved";
 
     // Gpu
+    ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
+        "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
+    BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Elides legacy barriers between read-only resource states on the native Metal path (#627)";
     BARRIER_OWNERSHIP: Bool = "off", Gpu, Experimental, Number,
         "Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload";
     BIAS_AS_GRADIENTS: Enum = "auto", Gpu, Deprecated, Value,
@@ -186,7 +202,7 @@ super::switches! {
     BUFFER_FAST: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
-        "Runs the title's ray-tracing structure builder; off, it is suppressed and rays report no hit";
+        "Runs the title's ray-tracing structure builder; off, ray tests use the empty scene fallback";
     CAPTURE: String = "unset", Gpu, Deprecated, Value,
         "Folder where power-of-two and listed presented frames are saved as PNG at half size (Windows host only)";
     CAPTURE_FRAMES: List = "unset", Gpu, Deprecated, Value,
@@ -205,8 +221,6 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COPIES_IN_VIDEO_MEMORY: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Puts host copies of title memory in CPU-mapped video memory to measure bus reads (Windows host only)";
-    COPY_FULL: Bool = "on", Gpu, KillSwitch, Number,
-        "A GPU copy to or from a level the host texture lacks remakes the texture with all levels; 0 turns off";
     COPY_MODE: Enum = "guarded", Gpu, Deprecated, Value,
         "How copies of title memory run: plain, none (skipped); any other value or unset is guarded (Windows host only)";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -231,10 +245,16 @@ super::switches! {
         "Drops every non-indexed draw, so targets hold only the indexed (content) draws";
     DENSE_ENTRIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
+    DESCRIPTOR_BATCH_SYNC: Enum = "off", Gpu, Experimental, Value,
+        "1 batches bound table sync once per submission, parallelizing raw Metal entry writes. check compares against per-draw sync (#537, expires 2026-12-15)";
+    DEPTH_TWIN_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 disables colour twins of depth planes for unordered views and later colour reads";
     DESCRIPTOR_AS_DATA: Bool = "off", Gpu, Experimental, OnlyOne,
         "Scalar loads through a root descriptor read the resource's memory (#11, ported from a fork); keyed only when on";
+    DSV_SUBRESOURCES: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: draws use base depth and clears reject non-base views (#528, expires 7 days after merge)";
     DUMP_ALL_SHADERS: Bool = "off", Gpu, Diagnostic, Set,
         "Writes every translated shader container to the DUMP_REFUSED folder, not only refused ones", requires DUMP_REFUSED;
     DUMP_DESC: Bool = "off", Gpu, Diagnostic, Set,
@@ -263,14 +283,22 @@ super::switches! {
         "Runs and times each list of a submission alone and logs slow ones with their commands (Windows host only)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
+    EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Steps the auto-exposure shader by the recent present interval (#627)";
+    GRAPHICS_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
+        "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
+    IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 records binds under the title lock again instead of in the list-local path";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores list recording under the title lock instead of the list-local path";
+    LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,
+        "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -313,6 +341,8 @@ super::switches! {
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
+    PLAIN_READS: Bool = "off", Gpu, Experimental, Number,
+        "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
     PRESENT_COMPOSITE: Bool = "off", Gpu, Deprecated, Number,
         "Composites the overlay plane over the picture in a compute pass at present (Windows host only)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,
@@ -323,6 +353,8 @@ super::switches! {
         "Number of shader prewarm threads; 0 or non-number uses performance cores minus 2, at least 2";
     PROBES_ASYNC: Bool = "off", Gpu, Experimental, OnlyOne,
         "Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait", requires SYNC_PROBES_OFFLOCK;
+    PROBE_ONCE_A_FRAME: Bool = "on", Gpu, KillSwitch, Number,
+        "Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork)";
     PROBE_PER_FRAME: Bool = "off", Gpu, Experimental, Number,
         "Hot and blank texture probes share one time budget per presented frame instead of per submission";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -331,6 +363,16 @@ super::switches! {
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
+    RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
+    SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge)";
+    SAMPLE_MASK: Bool = "off", Gpu, Experimental, Number,
+        "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
+    SHADER_PARTICLE_LOCAL_WAVES: Bool = "off", Gpu, Experimental, Number,
+        "Uses each Metal SIMD group to reduce its own lights for the particle light atlas (#12; review by 2026-12-15)";
+    SHADER_SHADOW_OCCLUSION: Bool = "off", Gpu, Experimental, Number,
+        "Uses a synthetic occluder for shadow rays when the BVH builder is off (#54; review by 2026-12-15)";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
@@ -351,8 +393,18 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
+    TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
+        "Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15)";
+    TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
+    TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
+    TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
+        "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
+    TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -461,8 +513,18 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
+    UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge)";
+    UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
+        "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
+    VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge)";
+    WRITTEN_BEFORE_SYNC: Bool = "off", Gpu, Experimental, Number,
+        "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
     // Metal
+    AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
+        "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
     COMPUTE_BUFFER_BARRIERS: Bool = "off", Metal, Experimental, OnlyOne,
@@ -525,16 +587,22 @@ super::switches! {
         "Path to dxil.dll for the DXIL validator; default is the newest Windows Kits copy (Windows host only)";
     EXPORT_INTERLEAVED: Bool = "off", Shader, Diagnostic, Set,
         "Emits each pixel export store right after its value (the old order) to compare pictures";
+    GUESS_VERTEX_CONSTANT_TAIL: Bool = "on", Shader, KillSwitch, Number,
+        "Extends a guessed vertex shader's trailing root constants through consecutive scalar inputs";
+    LDS_BOUNDS: Bool = "off", Shader, Experimental, Number,
+        "Bounds-checks shader LDS accesses (audit tracker #528; review by 2026-12-15)";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
-    NO_LOCKSTEP: Bool = "off", Shader, KillSwitch, Set,
-        "Turns off the lockstep fallback, so programs it would run are refused as before";
     NO_ORDERED_ATOMICS: Bool = "off", Shader, KillSwitch, Number,
         "Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views";
     PROVE_DESCRIPTOR_RELAYS: Bool = "on", Shader, KillSwitch, Number,
         "Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value";
+    PROVE_MESH_SPILL_COPIES: Bool = "on", Shader, KillSwitch, Number,
+        "Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08)";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
+    SHADER_OPT: Int = "0", Shader, Experimental, Value,
+        "Bit 64 groups raw loads. Bit 128 folds exact quad swaps (#627, review by 2026-12-15)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,

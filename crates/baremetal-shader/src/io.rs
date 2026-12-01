@@ -500,6 +500,7 @@ fn ps_prim_mask(p: &Program, user: u32, guessed: bool) -> Option<u8> {
 /// SGPR queries ([`PrimMaskUses::is_prim_mask_only`]): scanning every block and instruction per
 /// popped value was quadratic across spilled SGPRs in large pixel shaders.
 pub(crate) struct PrimMaskUses<'a> {
+    wave64: bool,
     phis: Map<Value, Vec<&'a Phi>>,
     insts: Map<Value, Vec<&'a Inst>>,
     /// The instruction writing each value.
@@ -533,6 +534,7 @@ impl<'a> PrimMaskUses<'a> {
             }
         }
         Self {
+            wave64: p.wave64,
             phis,
             insts,
             defs,
@@ -638,7 +640,7 @@ impl<'a> PrimMaskUses<'a> {
                             let Some(Operand::Vector { reg, .. }) = f.dst else {
                                 return false;
                             };
-                            let Some(lane) = crate::resource::lane_of(f.src[1]) else {
+                            let Some(lane) = crate::resource::lane_of(f.src[1], self.wave64) else {
                                 return false;
                             };
                             let Some(vv) = inst.write(Reg::V(reg)) else {
@@ -679,7 +681,7 @@ impl<'a> PrimMaskUses<'a> {
                                 ) if inst.read(Reg::V(*reg)) == Some(vv)
                             ) =>
                         {
-                            let Some(read_lane) = crate::resource::lane_of(f.src[1]) else {
+                            let Some(read_lane) = crate::resource::lane_of(f.src[1], self.wave64) else {
                                 return false;
                             };
                             if read_lane == lane {
@@ -708,7 +710,7 @@ impl<'a> PrimMaskUses<'a> {
                             let Some(Operand::Vector { reg, .. }) = f.dst else {
                                 return false;
                             };
-                            let Some(write_lane) = f.src.get(1).and_then(|o| crate::resource::lane_of(*o)) else {
+                            let Some(write_lane) = f.src.get(1).and_then(|o| crate::resource::lane_of(*o, self.wave64)) else {
                                 return false;
                             };
                             if write_lane != lane {

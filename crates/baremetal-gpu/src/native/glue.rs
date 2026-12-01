@@ -107,6 +107,7 @@ impl Drop for TitleGuard {
         super::list_local::drain_retired();
         let may_reclaim = self.may_reclaim_memory();
         let mut ready_memory = Vec::new();
+        let mut wake_timer = false;
         if let Some(guard) = self.guard.as_mut() {
             if !std::thread::panicking()
                 && REFRESH_DUE.swap(false, Ordering::AcqRel)
@@ -121,10 +122,14 @@ impl Drop for TitleGuard {
             {
                 ready_memory = t.0.host.take_ready_memory();
             }
-            TIMER_PENDING.store(
-                guard.as_ref().is_some_and(|t| t.0.timer_needed()),
-                Ordering::Release,
-            );
+            let pending = guard.as_ref().is_some_and(|t| t.0.timer_needed());
+            TIMER_PENDING.store(pending, Ordering::Release);
+            if super::timer_wake::enabled() {
+                wake_timer = super::timer_wake::publish(
+                    pending,
+                    guard.as_ref().is_some_and(|t| t.0.timer_poll_needed()),
+                );
+            }
         }
         if let Some(held) = self.held {
             frame_time::lock_released(held, self.kind);
@@ -132,6 +137,9 @@ impl Drop for TitleGuard {
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
         // `TITLE`).
         drop(self.guard.take());
+        if wake_timer {
+            super::timer_wake::wake();
+        }
         drop(ready_memory);
     }
 }
@@ -229,6 +237,9 @@ fn enqueue_deferred(op: DeferredOp) {
         let len = q.len();
         frame_time::count(Metric::MirrorsDeferred, 1);
         DEFERRED_ANY.store(true, Ordering::Release);
+        if prev == 0 {
+            super::timer_wake::wake();
+        }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
     if flush {
@@ -248,6 +259,9 @@ fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
         let len = q.len();
         frame_time::count(Metric::MirrorsDeferred, added);
         DEFERRED_ANY.store(true, Ordering::Release);
+        if prev == 0 {
+            super::timer_wake::wake();
+        }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
     if flush {
@@ -472,8 +486,16 @@ fn start_timer() {
             baremetal_core::promote_host_thread();
             let idle_check = std::env::var("BAREMETAL_TIMER_IDLE").as_deref() != Ok("0");
             let nonblock = std::env::var("BAREMETAL_TIMER_NONBLOCK").as_deref() != Ok("0");
+            let completion_wake = idle_check && super::timer_wake::enabled();
+            if completion_wake {
+                super::timer_wake::install();
+            }
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                if completion_wake {
+                    super::timer_wake::wait();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 let pending = TIMER_PENDING.load(Ordering::Acquire);
                 if idle_check && !pending && !DEFERRED_ANY.load(Ordering::Acquire) {
                     frame_time::count(Metric::TimerSkipped, 1);
@@ -521,7 +543,9 @@ fn refresh(t: &mut MetalTitle) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
+        if last.is_none_or(|l| l.elapsed().as_secs() >= 5)
+            && super::timer_wake::stuck_scan_due()
+        {
             let stuck = t.stuck(std::time::Duration::from_secs(2));
             if !stuck.is_empty() {
                 *last = Some(std::time::Instant::now());
@@ -769,6 +793,8 @@ fn keep_heap_draw_sources(
 fn census_once() -> bool {
     baremetal_core::env_on!("BAREMETAL_NATIVE_CENSUS_ONCE")
 }
+/// Submission order, also held when an A/B phase changes at a present boundary.
+static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
@@ -798,9 +824,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::UnderTitle<host_thread::Segments>>) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
-    static ORDER: Mutex<()> = Mutex::new(());
     let order_wait = Timer::new(Metric::OrderWait);
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
@@ -829,12 +854,7 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
-            if super::textures::barrier_ownership() {
-                drain_barrier_owned(t);
-                for key in t.host.take_gpu_written() {
-                    t.gpu_written(key);
-                }
-            }
+            take_dispatch_writes(t);
             if t.names_wanted() {
                 if census_once() {
                     // `BAREMETAL_NATIVE_CENSUS_ONCE`: one submission a frame takes the census;
@@ -873,19 +893,30 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
                 }
                 keep_heap_draw_sources(t, lists, &copied);
             }
+            // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
+            // first submission of a frame takes a round of probes; the others sync what is already
+            // known dirty or not loaded (`Title::take_probe_round`).
+            let frame = crate::frame::current();
             if let Some(w) = worker {
-                let mut jobs = Vec::new();
-                if let Some(results) = finished {
-                    jobs.extend(t.apply_probes(results));
-                }
-                if hand_over {
+                let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
+                let mut jobs = if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
                     w.hand_over(snapshot);
-                    jobs.extend(initial);
+                    initial
                 } else {
-                    jobs.extend(t.dirty_jobs());
+                    t.dirty_jobs()
+                };
+                // Keep the current write-event snapshot when both rounds name the same copy.
+                use super::textures::write_watch::{Mode, mode};
+                if mode() == Mode::On {
+                    jobs.extend(earlier);
+                    jobs
+                } else {
+                    earlier.extend(jobs);
+                    earlier
                 }
-                jobs
+            } else if !t.take_probe_round(frame) {
+                t.dirty_jobs()
             } else if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
@@ -935,6 +966,11 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
         let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
+        }
+        // Textures made while this submission read title memory off the lock: their first upload
+        // before the work below writes them, not at the next sync over what it wrote.
+        if unlocked && super::textures::load_before_write() {
+            t.load_before_gpu_writes();
         }
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532). Segments the speed stack's
@@ -1093,6 +1129,21 @@ static BARRIER_OWNED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std:
 pub(crate) fn barrier_gpu_owned(resource: This) {
     if !resource.is_null() && crate::resource::is_resource(resource) {
         BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).insert(resource as usize);
+    }
+}
+
+/// Before a submission's sync reads title memory: the barrier-owned textures
+/// (`BAREMETAL_BARRIER_OWNERSHIP`), and under it or `BAREMETAL_WRITTEN_BEFORE_SYNC` what earlier
+/// submissions' dispatches wrote, are the GPU's (off, those marks are taken after the sync, so a
+/// change in their memory meanwhile is still uploaded over what the dispatches wrote).
+pub(super) fn take_dispatch_writes(t: &mut MetalTitle) {
+    if super::textures::barrier_ownership() {
+        drain_barrier_owned(t);
+    }
+    if super::textures::barrier_ownership() || super::textures::written_before_sync() {
+        for key in t.host.take_gpu_written() {
+            t.gpu_written(key);
+        }
     }
 }
 
@@ -2104,6 +2155,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     pipeline_trace::present(frame);
     note_present_gap();
+    super::exposure::presented();
     pass_present(resource);
     let shown = with_title(|t| {
         super::ic_trace::present(t);
@@ -2112,6 +2164,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
         t.present(queue as usize, &keys)
     });
+    let presented = matches!(&shown, Some(Ok(true)));
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
         Some(Ok(false)) => {
@@ -2121,7 +2174,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     super::textures::maybe_log_watch_trace(false);
-    frame_time::report();
+    super::ab::present(presented, &SUBMIT_ORDER);
 }
 
 /// Nanoseconds since the first present, at the last present.
@@ -2239,9 +2292,14 @@ fn targets_from(
     records: impl FnOnce() -> (Vec<Option<crate::descriptor::RtvRecord>>, Option<crate::descriptor::RtvRecord>),
 ) {
     with_list_raw(this, |t, l| {
-        let (views, depth) = records();
-        let depth_key = depth.map(|r| r.resource as usize);
-        let depth = depth_key.and_then(|k| t.texture_of(k));
+        let (views, depth_view) = records();
+        let depth_key = depth_view.map(|r| r.resource as usize);
+        let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
+        let depth = if subresources {
+            depth_view.and_then(|record| t.depth_target_of(record))
+        } else {
+            depth_key.and_then(|key| t.texture_of(key).zip(t.format_of(key)))
+        };
         l.target_keys = views.iter().flatten().map(|r| r.resource as usize).chain(depth_key).collect();
         // A view the host cannot make keeps its slot: binding the rest would move every later
         // target down one, and `SV_TargetN` would write a surface this pass does not own.
@@ -2249,7 +2307,7 @@ fn targets_from(
             .iter()
             .map(|slot| slot.and_then(|r| t.target_of(r)))
             .collect();
-        let Some(made) = made else {
+        let Some(made) = made.filter(|_| !subresources || depth_view.is_none() || depth.is_some()) else {
             l.targets_ready = false;
             l.targets = TargetFormats::default();
             l.target_keys.clear();
@@ -2261,7 +2319,7 @@ fn targets_from(
         l.targets_ready = true;
         l.targets = TargetFormats {
             color: made.iter().map(|(_, format)| *format).collect(),
-            depth: depth_key.and_then(|k| t.format_of(k)),
+            depth: depth.as_ref().map(|(_, format)| *format),
         };
         let color: Vec<_> = made.into_iter().map(|(texture, _)| texture).collect();
         // Debugging: no depth attachment at all.
@@ -2269,7 +2327,7 @@ fn targets_from(
         if drop_depth {
             l.targets.depth = None;
         }
-        l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth));
+        l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth).map(|(texture, _)| texture));
         super::list_local::sync_targets(l);
     });
 }
@@ -2277,12 +2335,10 @@ fn targets_from(
 /// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names; a buffer view is filled, when the value is one byte repeated
-/// (what a fill can write). The title was not seen calling these in its first world
-/// frames (2026-11-27), so this is exercised by the GPU test only.
-/// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
-/// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).
-pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool) {
+/// writable twin the view names. The uint clear copies each value's low bits into its channel
+/// (D3D12), and a buffer clear requires an element of repeated bytes: [`super::uav_clear`] (#528).
+/// All zeros clear any supported target, even when its format is unknown.
+pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool, rects: &[crate::list::Rect]) {
     let Some(view) = crate::descriptor::view(cpu) else {
         warn_once("an unordered access clear of a slot without a view");
         return;
@@ -2290,16 +2346,28 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
     // `BAREMETAL_NATIVE_LOCK_SPLIT`: the view is read now, as D3D12 reads the CPU descriptor.
     if split::on() {
         let owned = view.clone();
-        if split::deferred(this, move |this| clear_unordered_view(this, &owned, values, float)) {
+        let rects_owned = rects.to_vec();
+        if split::deferred(this, move |this| clear_unordered_view(this, &owned, values, float, &rects_owned)) {
             return;
         }
     }
-    clear_unordered_view(this, &view, values, float);
+    clear_unordered_view(this, &view, values, float, rects);
 }
 
 /// [`clear_unordered`] of the view the title's descriptor held.
-fn clear_unordered_view(this: This, view: &crate::descriptor::View, values: [u32; 4], float: bool) {
+fn clear_unordered_view(
+    this: This,
+    view: &crate::descriptor::View,
+    values: [u32; 4],
+    float: bool,
+    rects: &[crate::list::Rect],
+) {
     with_list(this, |t, l| {
+        let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+        let placed = regions.then(|| super::uav_clear_regions::placed_texture(&view)).flatten();
+        if let Some((address, desc)) = placed {
+            apply_realize(t, crate::descriptor::CreatedRealize::Placed(address, *desc), false);
+        }
         // The texture the view names is realized first (the host only knows realized ones).
         if let crate::descriptor::View::Unordered(r, ..) = view
             && crate::resource::is_resource(*r as This)
@@ -2320,19 +2388,43 @@ fn clear_unordered_view(this: This, view: &crate::descriptor::View, values: [u32
                 seen.push((what, values, float));
             }
         }
+        use super::host::ClearTarget;
+        let staged = matches!(target, ClearTarget::StagedTexture(..));
         match target {
-            super::host::ClearTarget::Texture(texture) => {
-                let color = if float { values.map(f32::from_bits) } else { values.map(|v| v as f32) };
-                l.list.clear_render_target(&texture, color);
-            }
-            super::host::ClearTarget::Buffer(addr, len) => {
-                let bytes = values[0].to_le_bytes();
-                if bytes.iter().all(|&b| b == bytes[0]) {
-                    l.list.fill(addr, len, bytes[0]);
+            ClearTarget::Texture(texture, format) | ClearTarget::StagedTexture(texture, format) => {
+                let color = if values == [0; 4] {
+                    [0.0; 4]
+                } else if float {
+                    values.map(|v| f64::from(f32::from_bits(v)))
+                } else if let Some(color) = format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
+                    color
                 } else {
-                    warn_once("an unordered access clear of a buffer to a value that is not one byte repeated: not done");
+                    warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done");
+                    return;
+                };
+                if regions {
+                    match view {
+                        crate::descriptor::View::Unordered(resource, ..) => trace_bump(*resource, 1),
+                        _ => {
+                            if let Some((address, desc)) = placed {
+                                trace_bump(super::textures::placed_key(address, desc), 1);
+                            }
+                        }
+                    }
+                }
+                if regions && !rects.is_empty() {
+                    l.list.clear_render_target_rects_exact(&texture, color, rects);
+                } else if staged {
+                    let whole = crate::list::Rect { left: 0, top: 0, right: i32::MAX, bottom: i32::MAX };
+                    l.list.clear_render_target_rects_exact(&texture, color, &[whole]);
+                } else {
+                    l.list.clear_render_target_exact(&texture, color);
                 }
             }
+            ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
+                Some(byte) => l.list.fill(addr, len, byte),
+                None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
+            },
         }
     });
 }
@@ -2388,27 +2480,42 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     if tracing_targets() {
         trace_clear_dsv(flags, depth);
     }
-    // Neither rectangle bounds nor attachment mip/layer selection are represented by
-    // NativeList's clear command. Do not widen an unsupported clear to the base texture.
+    // Rectangle depth clears remain unsupported.
     if count != 0 || flags & 3 == 0 {
         return;
     }
-    let Some(record) = crate::descriptor::dsv_record(handle).filter(|r| r.native_dsv_base_view()) else {
+    let Some(record) = crate::descriptor::dsv_record(handle) else {
         return;
     };
-    if !crate::resource::native_dsv_clear_supported(record.resource) {
+    let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
+    let flags = if subresources { flags & record.writable_dsv_planes() } else { flags };
+    if flags & 3 == 0 || (!subresources && (!record.native_dsv_base_view()
+        || !crate::resource::native_dsv_clear_supported(record.resource)))
+    {
         return;
     }
-    if split::deferred(this, move |this| clear_dsv_record(this, record, flags, depth, stencil)) {
+    if split::deferred(this, move |this| clear_dsv_record(this, record, flags, depth, stencil, subresources)) {
         return;
     }
-    clear_dsv_record(this, record, flags, depth, stencil);
+    clear_dsv_record(this, record, flags, depth, stencil, subresources);
 }
 
 /// [`clear_dsv`] of descriptor record `record`.
-fn clear_dsv_record(this: This, record: crate::descriptor::RtvRecord, flags: u32, depth: f32, stencil: u8) {
+fn clear_dsv_record(
+    this: This,
+    record: crate::descriptor::RtvRecord,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    subresources: bool,
+) {
     with_list_raw(this, |t, l| {
-        if let Some(tex) = t.texture_of(record.resource as usize) {
+        let tex = if subresources {
+            t.depth_target_of(record).map(|(texture, _)| texture)
+        } else {
+            t.texture_of(record.resource as usize)
+        };
+        if let Some(tex) = tex {
             trace_bump(record.resource as usize, 1);
             if pass_on() {
                 pass_note_op(l, &format!("clear-dsv flags={flags} depth={depth}"), None, Some(record.resource as usize));
@@ -4414,8 +4521,23 @@ fn flow_dxgi_format(format: baremetal_backend::resources::Format) -> u32 {
         Bgr5a1Unorm => 86,
         Abgr4Unorm => 115,
         Bc6hSigned => 96,
-        // Formats only buffer views use have no texture statistics.
-        _ => 0,
+        Rgba16Uint => 12,
+        Rgb10a2Uint => 25,
+        Rgba8Snorm => 31,
+        Rg16Snorm => 37,
+        R16Snorm => 58,
+        R8Snorm => 63,
+        Rgba32Sint => 4,
+        Rgba16Sint => 14,
+        Rg32Sint => 18,
+        Rgba8Sint => 32,
+        Rg16Sint => 38,
+        R32Sint => 43,
+        Rg8Sint => 52,
+        R16Sint => 59,
+        R8Sint => 64,
+        Bc4Snorm => 81,
+        Bc5Snorm => 84,
     }
 }
 
@@ -5405,6 +5527,12 @@ pub(crate) fn stencil_ref(this: This, reference: u32) {
         return;
     }
     with_plain_list(this, |l| l.list.set_stencil_ref(reference));
+}
+
+pub(crate) fn sample_mask(this: This, mask: u64) {
+    if super::shaders::sample_mask_on() {
+        with_plain_list(this, |l| l.list.set_sample_mask(mask));
+    }
 }
 
 /// `IASetIndexBuffer`: the buffer's address, byte size, and whether its indices are 32 bits.

@@ -114,6 +114,14 @@ impl Lower<'_> {
             let four = self.s.m.i32(4);
             let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
             let none = self.s.m.i32(INVALID);
+            if self.shadow_occlusion {
+                let extent = word(self, 1 + usize::from(wide))?;
+                let result = self.shadow_occluder(ty, is_tri, extent);
+                for (k, value) in result.into_iter().enumerate() {
+                    self.write(inst, Reg::V(out + k as u8), value, guard);
+                }
+                return Ok(());
+            }
             for (k, m) in [f32::INFINITY.to_bits(), 1.0f32.to_bits(), 0, 0].into_iter().enumerate() {
                 let miss = self.s.m.i32(m);
                 let value = self.s.m.select(c, is_tri, miss, none);
@@ -207,6 +215,41 @@ impl Lower<'_> {
             self.write(inst, Reg::V(out + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Empty scene fallback for shadow rays (#54). A box enters a triangle one node
+    /// after the root. The hit is near the end of the ray, inside a positive extent.
+    /// The shader's traversal still decides how to store the occlusion result.
+    fn shadow_occluder(&mut self, kind: V, is_tri: V, extent: V) -> [V; 4] {
+        let c = self.cur;
+        let extent = self.as_float(extent);
+        let scale = self.s.m.f32(0.996_f32.to_bits());
+        let far = self.s.m.f32(1e38_f32.to_bits());
+        let t = self.s.m.bin(c, Bin::Mul, extent, scale);
+        let near = self.s.m.cmp(c, pred::OLT, t, far);
+        let t = self.s.m.select(c, near, t, far);
+        let zero = self.s.m.f32(0);
+        let positive = self.s.m.cmp(c, pred::OGT, t, zero);
+        let inside = self.s.m.cmp(c, pred::OLT, t, extent);
+        let hit = self.s.m.bin(c, Bin::And, positive, inside);
+        let t = self.as_int(t);
+        let six = self.s.m.i32(6);
+        let four = self.s.m.i32(4);
+        let kind = self.s.m.bin(c, Bin::And, kind, six);
+        let is_box = self.s.m.cmp(c, pred::EQ, kind, four);
+        let valid_box = self.s.m.bin(c, Bin::And, hit, is_box);
+        let invalid = self.s.m.i32(INVALID);
+        let child = self.s.m.i32(8); // byte offset 64, triangle type 0
+        let first = self.s.m.select(c, valid_box, child, invalid);
+        let boxes = [first, invalid, invalid, invalid];
+        let [one, quarter, inf, zero] = [1.0_f32, 0.25, f32::INFINITY, 0.0]
+            .map(|value| self.s.m.i32(value.to_bits()));
+        let triangle = [t, one, quarter, quarter];
+        let miss = [inf, one, zero, zero];
+        std::array::from_fn(|k| {
+            let triangle = self.s.m.select(c, hit, triangle[k], miss[k]);
+            self.s.m.select(c, is_tri, triangle, boxes[k])
+        })
     }
 
     /// The four result dwords of `ray` against the node `node` points to.

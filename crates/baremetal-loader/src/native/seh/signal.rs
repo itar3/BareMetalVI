@@ -3,8 +3,9 @@
 //! The handler runs on the faulting thread (on its alternate stack, if
 //! it has one, else below the signal frame) and does only this: tell title
 //! code (GS = the TEB) from host code, copy the thread state into a
-//! `CONTEXT` and an `EXCEPTION_RECORD` on the thread's own stack, and set
-//! the saved state to enter `baremetal_exception_entry` there. Returning from
+//! `CONTEXT` and an `EXCEPTION_RECORD` on the thread's own stack (on the
+//! TEB's emergency stack after an overflow), and set the saved state to
+//! enter `baremetal_exception_entry` there. Returning from
 //! the handler is then the thread's jump into the dispatcher. A fault in
 //! host code, or any other signal state, goes to the handler that was
 //! installed before ours (Rust's stack-overflow handler, then the default).
@@ -804,5 +805,79 @@ mod watch_tests {
         assert_eq!(seen[0].1 as u32, low_guard);
         assert_eq!(seen[0].2 as u64, seen[0].1);
         assert_eq!(seen[1], (EXCEPTION_ACCESS_VIOLATION, 0x100, 0x100));
+    }
+
+    /// Title code that runs its thread's stack into the guard page, with no handler to take it
+    /// (#541): the process ends with the fault line on stderr and an abort, not a silent
+    /// exit 139 or a hang. The overflow ends the process, so it runs in a child: the test binary
+    /// run again on this test alone, with `CHILD` on its command line.
+    #[test]
+    fn an_unhandled_stack_overflow_prints_the_fault_line() {
+        // An extra test-name filter that, with `--exact`, matches no test: it only marks the child.
+        const CHILD: &str = "stack-overflow-child";
+        if std::env::args().any(|arg| arg == CHILD) {
+            super::install();
+            let page = mem::page_size();
+            // again: sub rsp, 0x1000; mov qword ptr [rsp], 0; jmp again
+            let code: [u8; 17] = [
+                0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00, 0x48, 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00,
+                0x00, 0xEB, 0xEF,
+            ];
+            // SAFETY: fresh executable page for the test stub.
+            let stub = unsafe {
+                let p = mem::alloc(None, page, Protect::READ_WRITE).unwrap();
+                std::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
+                mem::protect(p, page, Protect::READ_EXECUTE).unwrap();
+                p as usize
+            };
+            let worker = baremetal_platform::thread::spawn("seh-overflow", 1 << 20, move || {
+                // SAFETY: the stub takes no arguments; it never returns.
+                unsafe { crate::native::bridge::call_win64(stub, &[]) };
+                0
+            })
+            .unwrap();
+            worker.join();
+            eprintln!("the overflow returned");
+            std::process::exit(3);
+        }
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::seh::signal::watch_tests::an_unhandled_stack_overflow_prints_the_fault_line",
+                CHILD,
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A fault that cannot be delivered may also leave the child spinning: it gets a minute.
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if start.elapsed() > std::time::Duration::from_secs(60) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let mut stderr = String::new();
+        let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
+        let status = status.unwrap_or_else(|| panic!("the child hung\n{stderr}"));
+        assert_eq!(status.signal(), Some(6), "{status:?}\n{stderr}");
+        assert!(
+            stderr.contains("baremetal: unhandled exception 0xc00000fd"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("fault on ") && stderr.contains("code=0xc00000fd"),
+            "{stderr}"
+        );
     }
 }

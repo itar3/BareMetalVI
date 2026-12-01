@@ -869,7 +869,7 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, false, false)
+    structure_as(program, true, false, false, false, false)
 }
 
 /// The per-lane form with a pixel's discarded lanes taken out of the live
@@ -877,13 +877,13 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// what a program needs whose discarded lanes would read values no
 /// surviving lane does (see [`Structured::discards`]).
 pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, false, false, false)
+    structure_as(program, false, false, false, false, false)
 }
 
 /// Every lane follows the console's wave-wide branches; EXEC guards vector work.
 /// A join cannot assume that arriving lanes have their EXEC bit set.
 pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false, true, false, false)
+    structure_as(program, false, true, false, false, false)
 }
 
 /// The form a console wave run in lockstep takes (`emit/lockstep.rs`): every branch tests a
@@ -891,19 +891,24 @@ pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
 /// whole mask first, [`crate::emit`]'s `lockstep_branches`), so every lane reaches every block
 /// and each vector instruction keeps EXEC as its guard.
 pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, true, false)
+    structure_as(program, true, false, true, false, false)
 }
 
 /// [`lockstep`] with a swap's last XOR taken for what it gives back ([`Lanes::swap_copy`]). Tried
 /// only where every other form refuses (`emit_kept`), so what translated before is unchanged.
 pub fn lockstep_swaps(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true, false, true, true)
+    structure_as(program, true, false, true, true, false)
+}
+
+/// Retry mesh structure after an unmade mask reaches a join.
+pub(crate) fn structure_spill_copies(program: &Program) -> Result<Structured, ShaderError> {
+    structure_as(program, true, false, false, false, true)
 }
 
 fn structure_as(
-    program: &Program, helpers: bool, console: bool, lockstep: bool, swaps: bool,
+    program: &Program, helpers: bool, console: bool, lockstep: bool, swaps: bool, spill_copies: bool,
 ) -> Result<Structured, ShaderError> {
-    let mut l = Lanes::new(program)?;
+    let mut l = Lanes::new(program, spill_copies)?;
     l.console = console;
     l.lockstep = lockstep;
     l.swaps = swaps;
@@ -1099,7 +1104,7 @@ struct SopMasks {
 const MAX_ROUNDS: usize = 256;
 
 impl<'a> Lanes<'a> {
-    fn new(p: &'a Program) -> Result<Self, ShaderError> {
+    fn new(p: &'a Program, spill_copies: bool) -> Result<Self, ShaderError> {
         let blocks = &p.blocks;
         let order = crate::ir::reverse_postorder(blocks);
         let mut index = vec![usize::MAX; blocks.len()];
@@ -1165,9 +1170,11 @@ impl<'a> Lanes<'a> {
             if let Fields::Valu(v) = &inst.fields
                 && inst.name() == "v_readlane_b32"
                 && let [Operand::Vector { reg, .. }, lane] = v.src[..]
-                && let Some(lane) = lane_of(lane)
+                && let Some(lane) = lane_of(lane, p.wave64)
                 && let Some(spill) = inst.read(Reg::V(reg))
-                && let Ok(Some(s)) = l.spilled(spill, lane, &mut Vec::new())
+                && let Some(s) = l.spilled(spill, lane, &mut Vec::new()).ok().flatten().or_else(|| {
+                    spill_copies.then(|| l.spilled_copies(spill, lane)).flatten()
+                })
                 && let Some(&(_, r)) = inst.writes.first()
             {
                 match s {
@@ -1214,7 +1221,7 @@ impl<'a> Lanes<'a> {
         if inst.name() != "v_writelane_b32" {
             return Err(());
         }
-        if lane_of(*at).ok_or(())? != lane {
+        if lane_of(*at, self.p.wave64).ok_or(())? != lane {
             return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
         }
         match *value {
@@ -1233,6 +1240,55 @@ impl<'a> Lanes<'a> {
             Operand::Literal(x) => Ok(Some(Spilled::Const(x))),
             _ => Err(()),
         }
+    }
+
+    /// If both arms spilled copies of the same scalar dword, restoring the slot gives that
+    /// dword. Require its definition to run at most once so that different arms cannot have
+    /// captured it on different iterations.
+    fn spilled_copies(&self, spill: Value, lane: u32) -> Option<Spilled> {
+        let &(b, i) = self.phis.get(&spill)?;
+        let block = &self.p.blocks[b];
+        if block.preds.iter().any(|&q| self.index[q] >= self.index[b]) {
+            return None;
+        }
+        let def = |v| self.defs.get(&v).map(|&(b, i)| &self.p.blocks[b].insts[i]);
+        let mut common = None;
+        for &a in &block.phis[i].args {
+            let Spilled::Value(mut v) = self.spilled(a, lane, &mut Vec::new()).ok()?? else {
+                return None;
+            };
+            for _ in 0..8 {
+                let Some(i) = def(v).filter(|i| matches!(i.name(), "s_mov_b32" | "s_mov_b64")) else {
+                    break;
+                };
+                let Some(x) = copied(i, v, def) else { break };
+                v = x;
+            }
+            if common.is_some_and(|leaf| leaf != v) {
+                return None;
+            }
+            common = Some(v);
+        }
+        let v = common?;
+        let source = self.defs.get(&v).or_else(|| self.phis.get(&v));
+        if let Some(&(db, _)) = source {
+            if self.index[db] >= self.index[b] {
+                return None;
+            }
+            let mut seen = vec![false; self.p.blocks.len()];
+            let mut pending = self.p.blocks[db].exit.successors();
+            while let Some(q) = pending.pop() {
+                if q == db {
+                    return None;
+                }
+                if !std::mem::replace(&mut seen[q], true) {
+                    pending.extend(self.p.blocks[q].exit.successors());
+                }
+            }
+        } else if !self.p.inputs.iter().any(|&(_, input)| input == v) {
+            return None;
+        }
+        Some(Spilled::Value(v))
     }
 
     fn reset(&mut self) {
@@ -3523,7 +3579,7 @@ mod tests {
             ],
             false,
         );
-        let l = Lanes::new(&p).unwrap();
+        let l = Lanes::new(&p, false).unwrap();
         let insts = &p.blocks[0].insts;
         let folded: Vec<_> = (0..3).map(|i| l.const32(insts[i].write(Reg::S(i as u8)).unwrap())).collect();
         // 1.0 is 0x3f800000: its low half is 0.
@@ -4313,6 +4369,54 @@ mod tests {
             s.bools.node(g),
             Some((Atom::Uniform(scc), Bool::FALSE, Bool::TRUE))
         );
+    }
+
+    #[test]
+    fn a_spill_join_restores_only_copies_of_one_scalar_definition() {
+        let program = |right_source, looped| {
+            let mut words = vec![
+                0xBF80_0000, // s_nop
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0006, // s_cbranch_scc1 RIGHT
+                0xBE94_046A, // s_mov_b64 s[20:21], vcc
+                0xD761_0001, 0x0001_0014, // v_writelane_b32 v1, s20, 0
+                0xD761_0001, 0x0001_0215, // v_writelane_b32 v1, s21, 1
+                0xBF82_0006, // s_branch JOIN
+                0xBE98_046A, // RIGHT: s_mov_b64 s[24:25], vcc
+                right_source,
+                0xD761_0001, 0x0001_0018, // v_writelane_b32 v1, s24, 0
+                0xD761_0001, 0x0001_0219, // v_writelane_b32 v1, s25, 1
+                0xD760_000A, 0x0001_0101, // JOIN: v_readlane_b32 s10, v1, 0
+                0xD760_000B, 0x0001_0301, // v_readlane_b32 s11, v1, 1
+                0xBE96_240A, // s_and_saveexec_b64 s[22:23], s[10:11]
+            ];
+            if looped {
+                words.extend([
+                    0xBF06_8001, // s_cmp_eq_u32 s1, 0
+                    0xBF84_FFEA, // s_cbranch_scc0 to the compare defining VCC
+                ]);
+            }
+            words.push(S_ENDPGM);
+            build(&words, true)
+        };
+        let restores = |p: &Program, st: &Structured| {
+            let insts = p.blocks.iter().flat_map(|b| &b.insts);
+            let pair = insts.clone().find(|i| i.name() == "v_cmp_eq_u32").unwrap();
+            let mut restored = insts.filter(|i| i.name() == "v_readlane_b32");
+            [VCC, VCC + 1].map(|r| {
+                let out = restored.next().unwrap().writes[0].1;
+                st.restored.get(&out).copied() == pair.write(Reg::S(r))
+            })
+        };
+        let nop = 0xBF80_0000;
+        let same = program(nop, false);
+        assert_eq!(restores(&same, &structure(&same).unwrap()), [false, false]);
+        assert_eq!(restores(&same, &structure_spill_copies(&same).unwrap()), [true, true]);
+        let changed = program(0xBE99_0381, false); // s_mov_b32 s25, 1
+        assert_eq!(restores(&changed, &structure_spill_copies(&changed).unwrap()), [true, false]);
+        let looped = program(nop, true);
+        assert_eq!(restores(&looped, &structure_spill_copies(&looped).unwrap()), [false, false]);
     }
 
     #[test]

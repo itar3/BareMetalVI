@@ -380,11 +380,15 @@ pub extern "system" fn ReadFile(
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
+                #[cfg(target_os = "macos")]
+                baremetal_gpu::native::note_texture_write(buffer as usize, done);
                 set_error(ERROR_ACCESS_DENIED);
                 return 0;
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::native::note_texture_write(buffer as usize, done);
     if !read.is_null() {
         // SAFETY: the title's out-pointer.
         unsafe { read.write(done as u32) };

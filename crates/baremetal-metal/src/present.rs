@@ -8,7 +8,7 @@
 
 use crate::metal::{Metal, Queue};
 use crate::frame_time::{Metric, Timer};
-use crate::gfx::Texture;
+use crate::gfx::{Encoding, Texture};
 use crate::resources::{PresentBackend};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -429,15 +429,20 @@ impl PresentBackend for Metal {
             a.setTexture(Some(&target));
             a.setLoadAction(MTLLoadAction::DontCare);
             a.setStoreAction(MTLStoreAction::Store);
+            // The pipelines are made before the encoder: one that fails returns with no encoder
+            // open (#477). The guard ends the encoder on any other way out.
+            let states = (0..sources.len())
+                .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
+                .collect::<Result<Vec<_>, _>>()?;
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             let pending = self.begin_present_dependencies(queue, &cb)?;
-            let e = cb
-                .renderCommandEncoderWithDescriptor(&pass)
-                .ok_or("no render encoder")?;
-            for (i, source) in sources.iter().enumerate() {
+            let e = Encoding::new(
+                cb.renderCommandEncoderWithDescriptor(&pass)
+                    .ok_or("no render encoder")?,
+            );
+            for (i, (source, state)) in sources.iter().zip(&states).enumerate() {
                 let view = if i == 0 { src.clone() } else { source.view_without_srgb(self) };
-                let state = pipeline(self, surface, target.pixelFormat(), i > 0)?;
-                e.setRenderPipelineState(&state);
+                e.setRenderPipelineState(state);
                 // SAFETY: slot 0 of the fragment stage takes the source texture.
                 unsafe { e.setFragmentTexture_atIndex(Some(&view), 0) };
                 // SAFETY: three vertices, no buffers.
@@ -445,7 +450,7 @@ impl PresentBackend for Metal {
                     e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
                 };
             }
-            e.endEncoding();
+            e.end();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
             if let Some(pending) = pending {
                 self.end_present_dependencies(queue, &cb, pending);
@@ -573,6 +578,52 @@ mod tests {
             assert_eq!(px(0), [0, 0, 255, 255], "red picture at x 0, row {y}");
             assert_eq!(px(3), [255, 0, 0, 255], "blue overlay at x 3, row {y}");
         }
+    }
+
+    /// A present whose copy pipeline cannot be made returns the error and leaves no open encoder
+    /// behind: Metal aborts the process when it releases an encoder that was never ended (#477).
+    #[test]
+    fn a_present_whose_pipeline_fails_returns_the_error() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        // A recovery of every flight would signal this test's fence before its present ran.
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(metal) = Metal::new() else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let source = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        // A fragment function that reads an input the vertex function never writes: the
+        // pipeline fails to link, as one for a drawable format Metal cannot render to would.
+        let broken = SHADER
+            .replace(
+                "fragment float4 present_fragment(Out in [[stage_in]]",
+                "struct In { float4 position [[position]]; float2 uv; float4 missing [[user(missing)]]; };\n\
+                 fragment float4 present_fragment(In in [[stage_in]]",
+            )
+            .replace("source.sample(s, in.uv);", "source.sample(s, in.uv) + in.missing;");
+        assert!(broken.contains("fragment float4 present_fragment(In in [[stage_in]]"));
+        assert!(broken.contains("source.sample(s, in.uv) + in.missing;"));
+        let library = std::mem::replace(
+            &mut surface.library,
+            metal
+                .dev
+                .newLibraryWithSource_options_error(&NSString::from_str(&broken), None)
+                .unwrap(),
+        );
+        // Before the fix the process aborted here, as the present's autorelease pool drained:
+        // "Command encoder released without endEncoding".
+        let err = metal.present(&queue, &surface, &[&source]).unwrap_err();
+        // Metal's link error names the input the vertex function never writes.
+        assert!(err.contains("user(missing)"), "{err}");
+        assert_eq!(surface.frames(), 0);
+        // The failure left the queue and the surface usable: the next present shows a frame.
+        surface.library = library;
+        metal.present(&queue, &surface, &[&source]).unwrap();
+        assert_eq!(surface.frames(), 1);
     }
 
     /// [`HIDDEN`] is the process's: the tests that present take turns.

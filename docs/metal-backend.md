@@ -187,7 +187,7 @@ export BAREMETAL_MSC_DYLIB=<folder>/MetalShaderConverter.pkg/Payload/usr/local/l
 ```
 
 Use it for both `--target aarch64-apple-darwin` and `--target x86_64-apple-darwin`.
-See [native mesh diagnostics](native-host.md#native-mesh-pipelines-known-containers-raw-0x1c8-layout-still-open) for the execution,
+See [native mesh diagnostics](native-host-gpu.md#native-mesh-pipelines-known-containers-raw-0x1c8-layout-still-open) for the execution,
 rasterization, culling and amplification tests. Fixture compilation still uses the
 separate `BAREMETAL_DXC_DYLIB`; running committed fixtures does not require DXC.
 
@@ -279,7 +279,7 @@ Failures:
   at 34 816 to 38 400 bytes (vertex plus primitive output memory of the shader's declared maxima).
   Needs the translator to declare tighter output maxima, or a split.
   (Done for mesh programs linked to their pixel programs: outputs reordered, then drawn in four
-  passes; `docs/native-host.md`, "Mesh programs over Metal's output limit".)
+  passes; [Mesh programs over Metal's output limit](native-host-gpu.md#mesh-programs-over-metals-output-limit).)
 - Nothing else failed: no `UnsupportedInstruction`, `CompilationError`, root-signature or link errors.
 
 How pipelines were built (a harness, not the real render path, so the pixel and vertex numbers say "Metal

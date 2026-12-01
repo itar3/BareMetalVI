@@ -118,6 +118,23 @@ fn is_hex_oid(s: &str) -> bool {
     s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The branch that was checked out when the binary was built.
+pub fn branch(start: &Path) -> String {
+    let Some(head) =
+        git_dirs(start).and_then(|(git_dir, _)| std::fs::read_to_string(git_dir.join("HEAD")).ok())
+    else {
+        return "unknown".into();
+    };
+    let head = head.trim();
+    if let Some(name) = head.strip_prefix("ref: refs/heads/").filter(|name| !name.is_empty()) {
+        name.to_owned()
+    } else if is_hex_oid(head) {
+        "detached".into()
+    } else {
+        "unknown".into()
+    }
+}
+
 /// Short commit hash for `BAREMETAL_GIT_COMMIT`: asks `git rev-parse --short HEAD`
 /// first, then falls back to `.git` files, else `"unknown"`.
 pub fn short_commit(start: &Path) -> String {

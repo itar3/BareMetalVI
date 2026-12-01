@@ -99,7 +99,7 @@ fn landing_pads(img: &Image, f: &Func) -> Vec<u64> {
 /// only an indirect transfer (an unrecovered table, an EH continuation) can enter it.
 fn reachable_targets(img: &Image, groups: &[(Func, Vec<Func>)]) -> (HashSet<u64>, HashSet<u64>, HashSet<u64>) {
     let base = img.info.image_base;
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = worker_count();
     std::thread::scope(|sc| {
         let hs: Vec<_> = groups
             .chunks(groups.len().div_ceil(threads).max(1))
@@ -253,7 +253,7 @@ pub fn groups(img: &Image, extra: &[u32]) -> Result<Vec<(Func, Vec<Func>)>> {
         };
         let starts: HashSet<u64> = groups.iter().map(|(f, _)| base + f.begin as u64).collect();
         let is_func = |va: u64| starts.contains(&va);
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let threads = worker_count();
         let found: BTreeSet<u32> = std::thread::scope(|sc| {
             let hs: Vec<_> = groups
                 .chunks(groups.len().div_ceil(threads).max(1))
@@ -385,6 +385,15 @@ fn write_if_changed(path: &std::path::Path, data: impl AsRef<[u8]>) -> std::io::
     std::fs::write(path, data)
 }
 
+/// Bound the recompiler's parallel work when it shares a machine with other runs.
+fn worker_count() -> usize {
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::env::var("BMVI_LIFT_JOBS")
+        .ok()
+        .and_then(|value| value.parse::<std::num::NonZeroUsize>().ok())
+        .map_or(available, |jobs| jobs.get().min(available))
+}
+
 /// Largest amount of x86 code (bytes) one split unit may hold.
 pub const UNIT_BYTES: usize = 600_000;
 
@@ -454,7 +463,7 @@ pub fn lift_image_split(
         chunks.push((unit_name(ext, &mut n_old, &mut n_new), &part[from..]));
     }
     }
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = worker_count();
     let (next, lifted, stubbed) = (AtomicUsize::new(0), AtomicUsize::new(0), std::sync::Mutex::new(vec![]));
     std::thread::scope(|sc| -> Result<()> {
         let hs: Vec<_> = (0..threads)
@@ -536,7 +545,7 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
         image_base: base,
         is_func: &is_func,
     };
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = worker_count();
     let chunk = funcs.len().div_ceil(threads).max(1);
     let mut cov = Coverage::default();
     std::thread::scope(|sc| {

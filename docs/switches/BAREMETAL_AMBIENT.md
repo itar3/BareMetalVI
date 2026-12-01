@@ -26,6 +26,16 @@ export BAREMETAL_AMBIENT_REFLECT_PASS=2843d1ad7bad2a96:5.5
 export BAREMETAL_AMBIENT_SKY_PASS=816c71f1835ba589
 ```
 
+With `BAREMETAL_CONSOLE_PIPELINES=0` the title uses its stream pipelines, and mode `1` defaults to
+their passes instead (measured on 1 December: with the console-profile selectors no ambient pass
+was encoded in a run of the opening cutscene; with these, all three stages were):
+
+```sh
+export BAREMETAL_AMBIENT_PASS=34fb51b8a0312e82:5.22
+export BAREMETAL_AMBIENT_REFLECT_PASS=6fad2980c2774c90:5.5
+export BAREMETAL_AMBIENT_SKY_PASS=a7cfe758751c20aa
+```
+
 In estimate mode, the same profile can select the radiance and scattering passes explicitly.
 
 ```sh

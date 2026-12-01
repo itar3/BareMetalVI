@@ -1618,19 +1618,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = Archive::open_in(&dev, dir.path()).unwrap();
         let (tx, rx) = mpsc::channel();
+        // Add 2 alone outlasts the budget and the others take no time, so a slow machine
+        // can't stop the round early (#665).
         let slow = |n: u8| -> (&'static str, Add) {
             let tx = tx.clone();
             (
                 "test add",
                 Box::new(move |_| {
-                    std::thread::sleep(Duration::from_millis(30));
+                    if n == 2 {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
                     tx.send(n).unwrap();
                     false
                 }),
             )
         };
         a.pending.lock().unwrap().extend([slow(1), slow(2), slow(3)]);
-        assert_eq!(a.save_within(Duration::from_millis(50)), 1, "one left: the writer goes again at once (#217)");
+        assert_eq!(a.save_within(Duration::from_millis(100)), 1, "one left: the writer goes again at once (#217)");
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2]);
         a.pending.lock().unwrap().push(slow(4));
         assert_eq!(a.save_within(Duration::MAX), 0);

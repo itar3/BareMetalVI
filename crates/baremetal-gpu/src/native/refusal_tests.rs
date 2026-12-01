@@ -63,6 +63,8 @@ fn a_queue_signal_whose_fence_cannot_be_made_yet_is_kept() {
     t.host.backend.refuse_fences.set(true);
     t.signal_queue(1, 7, 0, 5);
     t.host.backend.refuse_fences.set(false);
+    // The pump asks the backend again at most every `UNMADE_RETRY` (#486): skip the wait.
+    t.retry_unmade_now();
     t.pump();
     assert_eq!(t.fence_value(7, 0), 5, "the queue's signal was dropped");
 }
@@ -75,6 +77,8 @@ fn a_queue_signal_whose_queue_cannot_be_made_yet_is_kept() {
     t.host.backend.refuse_queues.set(true);
     t.signal_queue(1, 7, 0, 5);
     t.host.backend.refuse_queues.set(false);
+    // The pump asks the backend again at most every `UNMADE_RETRY` (#486): skip the wait.
+    t.retry_unmade_now();
     t.pump();
     assert_eq!(t.fence_value(7, 0), 5, "the queue's signal was dropped");
 }

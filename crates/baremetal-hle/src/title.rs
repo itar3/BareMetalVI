@@ -186,9 +186,27 @@ pub mod arm64 {
         }
     }
 
-    /// `RaiseException(rcx: code, edx: flags, r8d: count, r9: arguments)`: dispatches the exception from the
-    /// caller's context. Ends in a landing pad or the unhandled path; a handler that continues execution of
-    /// a software exception is not supported (the dispatcher resumes at landing pads only).
+    /// Dispatch a software exception from a raw import. If a handler continues at the
+    /// return address, reload the edited registers when the lifted caller returns.
+    ///
+    /// # Safety
+    /// `cpu` points to the live state of a lifted import call.
+    unsafe fn dispatch_software_exception(cpu: *mut Cpu, mut ctx: Context, mut rec: ExceptionRecord) {
+        // SAFETY: the context and record live through dispatch. Handlers can call back into the guest.
+        if unsafe { baremetal_loader::native::seh::raise_record_continuable(&raw mut ctx, &raw mut rec) } {
+            // SAFETY: the handler returned, and the raw import still owns this Cpu.
+            let cpu = unsafe { &mut *cpu };
+            cpu.r = ctx.gpr;
+            // The import bridge adds eight bytes when it returns to the caller.
+            cpu.r[reg::RSP] = cpu.r[reg::RSP].wrapping_sub(8);
+            for (i, x) in cpu.x.iter_mut().enumerate() {
+                *x = *ctx.xmm(i);
+            }
+        }
+    }
+
+    /// `RaiseException(rcx: code, edx: flags, r8d: count, r9: arguments)`: dispatches the exception
+    /// from the caller's context. A handler can continue at the return address.
     ///
     /// # Safety
     /// Called by the runtime with the `Cpu` of a lifted call.
@@ -198,7 +216,7 @@ pub mod arm64 {
             let c = &*cpu;
             let rsp = c.r[reg::RSP];
             let ret = (rsp as *const u64).read_unaligned();
-            let mut ctx = context_of(c, ret, rsp + 8);
+            let ctx = context_of(c, ret, rsp + 8);
             let mut rec = ExceptionRecord::new(c.r[reg::RCX] as u32, c.r[reg::RDX] as u32, ret as usize);
             let count = (c.r[reg::R8] as usize).min(15);
             rec.number_parameters = count as u32;
@@ -206,8 +224,7 @@ pub mod arm64 {
             if !args.is_null() {
                 std::ptr::copy_nonoverlapping(args, rec.information.as_mut_ptr(), count);
             }
-            // A handler that continues a software exception returns to the caller.
-            baremetal_loader::native::seh::raise_record_continuable(&raw mut ctx, &raw mut rec);
+            dispatch_software_exception(cpu, ctx, rec);
         }
     }
 
@@ -222,9 +239,9 @@ pub mod arm64 {
             let c = &*cpu;
             let rsp = c.r[reg::RSP];
             let ret = (rsp as *const u64).read_unaligned();
-            let mut ctx = context_of(c, ret, rsp + 8);
-            let mut rec = ExceptionRecord::new(seh_context::EXCEPTION_BREAKPOINT, 0, ret as usize);
-            baremetal_loader::native::seh::raise_record_continuable(&raw mut ctx, &raw mut rec);
+            let ctx = context_of(c, ret, rsp + 8);
+            let rec = ExceptionRecord::new(seh_context::EXCEPTION_BREAKPOINT, 0, ret as usize);
+            dispatch_software_exception(cpu, ctx, rec);
         }
     }
 
@@ -613,13 +630,17 @@ pub mod arm64 {
     /// does nothing before an image is loaded.
     ///
     /// # Safety
-    /// `this` is a live object of ours whose first word is such a table pointer, in writable memory.
+    /// `this` is a live object of ours whose first word is such a table pointer, kept in an `AtomicPtr`
+    /// (or inside an `UnsafeCell`): the store here goes through a shared pointer and may race other
+    /// threads' reads.
     pub unsafe fn expose_object(this: *const (), len: usize, area: &'static str) {
         use std::sync::atomic::{AtomicPtr, Ordering};
         if !baremetal_rt::is_loaded() {
             return;
         }
-        // SAFETY: the first word is a pointer-sized table pointer.
+        // SAFETY: the caller's word, an `AtomicPtr` by contract. The GPU crate's `Object` and
+        // `xgameruntime::Object` keep it so; GameInput's objects, XG's computer and the ACP do not
+        // yet (a `&'static` table: #657).
         let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
         let raw = word.load(Ordering::Acquire).cast_const();
         if is_bridged(raw) {
@@ -645,6 +666,44 @@ pub mod arm64 {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn continued_raise_exception_applies_register_edits() {
+            use baremetal_loader::native::seh::{self, Handler};
+            use seh_context::{
+                EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, ExceptionPointers,
+            };
+
+            const CODE: u32 = 0x406d_1388;
+            const SIMD: [u8; 16] = [0x26; 16];
+            extern "C" fn edit(ptrs: *mut ExceptionPointers) -> i32 {
+                // SAFETY: the test registers this as a vectored handler, which gets live pointers.
+                let ptrs = unsafe { &mut *ptrs };
+                if unsafe { (*ptrs.record).code } != CODE {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                // SAFETY: the context belongs to the active exception.
+                let ctx = unsafe { &mut *ptrs.context };
+                ctx.gpr[reg::RAX] = 42;
+                ctx.gpr[reg::RSP] += 8;
+                *ctx.xmm_mut(7) = SIMD;
+                EXCEPTION_CONTINUE_EXECUTION
+            }
+
+            let return_slot = [0x1234u64, 0, 0];
+            let stack = return_slot.as_ptr() as u64;
+            let mut cpu = Cpu { r: [0; 16], x: [[0; 16]; 16], xh: [[0; 16]; 16], gs_base: 0, rip: 0 };
+            cpu.r[reg::RCX] = u64::from(CODE);
+            cpu.r[reg::RSP] = stack;
+            let handler = seh::add_vectored_handler(true, Handler::Host(edit));
+            // SAFETY: the synthetic call has a readable return slot and no arguments to copy.
+            unsafe { raise_exception(&raw mut cpu) };
+            assert!(seh::remove_vectored_handler(handler));
+            assert_eq!(cpu.r[reg::RAX], 42);
+            assert_eq!(cpu.x[7], SIMD);
+            // The import bridge still adds 8 for the implicit return.
+            assert_eq!(cpu.r[reg::RSP] + 8, stack + 16);
+        }
 
         /// A method that takes a float by value, in a table built with a plain cast (no `fn_addr!`).
         extern "system" fn probe_volume(_this: *mut u8, volume: f32, set: u32) -> u32 {

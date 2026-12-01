@@ -340,39 +340,96 @@ pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])])
     Patched::Done
 }
 
+/// Resolution switches read once, before the native launch opens the image.
+pub struct Requested {
+    output: Option<(u32, u32)>,
+    render_scale: Option<f32>,
+    upscaler: Option<u32>,
+    series_s_720p: bool,
+}
+
+impl Requested {
+    fn read_switches() -> Self {
+        Self {
+            output: asked_output(),
+            render_scale: asked_render_scale(),
+            upscaler: asked_upscaler(),
+            series_s_720p: false,
+        }
+    }
+
+    pub fn from_switches(rosetta_series_s: bool) -> Result<Self, &'static str> {
+        Self::read_switches().for_console(rosetta_series_s)
+    }
+
+    fn for_console(mut self, rosetta_series_s: bool) -> Result<Self, &'static str> {
+        // The shipping FidelityFX configuration rejects 720p on Series S (#714).
+        self.series_s_720p = rosetta_series_s && self.output == Some((1280, 720));
+        if self.series_s_720p && self.upscaler != Some(6) {
+            return Err(
+                "Series S at 1280x720 requires the built-in upscaler because FidelityFX requires 1920x1080. Set BAREMETAL_UPSCALER=6 or unset BAREMETAL_OUTPUT.",
+            );
+        }
+        Ok(self)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn groups(self) -> Vec<(Group, String, bool)> {
+        let mut asked = Vec::new();
+        // The pool check and resized output must agree. At 720p on Series S, the built-in
+        // upscaler must be selected in the same patch group before any of these changes apply.
+        if let Some((w, h)) = self.output {
+            let mut group = vec![(&OUTPUT, output_code(w, h))];
+            if (w, h) != (3840, 2160) {
+                group.push((&POOL_CHECK, pool_check_code()));
+            }
+            let mut value = format!("{w}x{h}");
+            if self.series_s_720p {
+                group.push((&PICKER, picker_code(6)));
+                value.push_str(" with built-in upscaler (6)");
+            }
+            asked.push((group, value, self.series_s_720p));
+        }
+        if let Some(s) = self.render_scale {
+            asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}"), false));
+        }
+        if let Some(kind) = self.upscaler.filter(|_| !self.series_s_720p) {
+            asked.push((
+                vec![(&PICKER, picker_code(kind))],
+                format!("returns {kind}"),
+                false,
+            ));
+        }
+        asked
+    }
+}
+
 /// Sites written together, each with its replacement.
 #[cfg(any(windows, target_os = "macos"))]
 type Group = Vec<(&'static Site, Vec<u8>)>;
 
-/// Applies what the switches ask for; a line each in the log and on
-/// standard output.
+/// Applies the switches for the offline patcher, which has no console selection.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and writable. No thread runs its code yet.
+#[cfg(any(windows, target_os = "macos"))]
+pub unsafe fn apply_asked(base: usize, size: usize) {
+    // SAFETY: the caller's promise. An unguarded request has no required patch group.
+    let _ = unsafe { apply_requested(base, size, Requested::read_switches()) };
+}
+
+/// Applies the native launch's validated request and logs each patch result.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet. On macOS it must still be writable, before `NativeImage::finalize`.
 #[cfg(any(windows, target_os = "macos"))]
-pub unsafe fn apply_asked(base: usize, size: usize) {
-    // Sites that only make sense together go in one group, written all or
-    // none: a smaller output with the pool check left in stops the title,
-    // and the check gone without a smaller output is pointless.
-    let mut asked: Vec<(Group, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
-        let mut group = vec![(&OUTPUT, output_code(w, h))];
-        if (w, h) != (3840, 2160) {
-            group.push((&POOL_CHECK, pool_check_code()));
-        }
-        asked.push((group, format!("{w}x{h}")));
-    }
-    if let Some(s) = asked_render_scale() {
-        asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
-    }
-    if let Some(kind) = asked_upscaler() {
-        asked.push((
-            vec![(&PICKER, picker_code(kind))],
-            format!("returns {kind}"),
-        ));
-    }
-    for (group, value) in asked {
+pub unsafe fn apply_requested(
+    base: usize,
+    size: usize,
+    asked: Requested,
+) -> Result<(), &'static str> {
+    for (group, value, required) in asked.groups() {
         let parts: Vec<(&Site, &[u8])> = group.iter().map(|(s, c)| (*s, c.as_slice())).collect();
         // SAFETY: the caller's promise.
         let done = unsafe { write_together(base, size, &parts) };
@@ -394,12 +451,71 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
                 site.what
             );
         }
+        if required && done != Patched::Done {
+            return Err(
+                "Could not apply the Series S 1280x720 output and built-in upscaler patches together. Unset BAREMETAL_OUTPUT to use the default output.",
+            );
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(
+        rosetta_series_s: bool,
+        output: Option<(u32, u32)>,
+        upscaler: Option<u32>,
+    ) -> Result<Requested, &'static str> {
+        Requested {
+            output,
+            upscaler,
+            render_scale: None,
+            series_s_720p: false,
+        }
+        .for_console(rosetta_series_s)
+    }
+
+    #[test]
+    fn series_s_720p_requires_the_builtin_upscaler() {
+        let hd = Some((1280, 720));
+        assert!(request(true, hd, None).is_err());
+        assert!(request(true, hd, Some(7)).is_err());
+        assert!(request(true, hd, Some(6)).is_ok());
+        assert!(request(true, None, None).is_ok());
+        assert!(request(true, Some((1920, 1080)), Some(7)).is_ok());
+        assert!(request(false, hd, None).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn series_s_720p_refuses_an_image_without_the_picker_patch_site() {
+        let mut image = vec![0; POOL_CHECK.at + POOL_CHECK.bytes.len()];
+        let output = OUTPUT.at..OUTPUT.at + OUTPUT.bytes.len();
+        let pool_check = POOL_CHECK.at..POOL_CHECK.at + POOL_CHECK.bytes.len();
+        image[output.clone()].copy_from_slice(OUTPUT.bytes);
+        image[pool_check.clone()].copy_from_slice(POOL_CHECK.bytes);
+        let requested = || request(true, Some((1280, 720)), Some(6)).unwrap();
+        let base = image.as_mut_ptr() as usize;
+
+        // SAFETY: a writable byte buffer with no executing code.
+        assert!(unsafe { apply_requested(base, image.len(), requested()) }.is_err());
+        assert_eq!(&image[output.clone()], OUTPUT.bytes);
+        assert_eq!(&image[pool_check], POOL_CHECK.bytes);
+
+        let picker = PICKER.at..PICKER.at + PICKER.bytes.len();
+        image[picker].copy_from_slice(PICKER.bytes);
+        // SAFETY: the same writable byte buffer, now with all the expected sites.
+        assert!(unsafe { apply_requested(base, image.len(), requested()) }.is_ok());
+        assert_eq!(&image[output], output_code(1280, 720));
+        let picker_patch = picker_code(6);
+        assert_eq!(
+            &image[PICKER.at..PICKER.at + picker_patch.len()],
+            picker_patch
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

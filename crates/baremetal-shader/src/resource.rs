@@ -1568,7 +1568,7 @@ impl<'a> Tracer<'a> {
         let read = self.def(v).filter(|i| i.name() == "v_readlane_b32")?;
         let Fields::Valu(f) = &read.fields else { return None };
         let [Operand::Vector { reg, .. }, lane] = f.src[..] else { return None };
-        let lane = lane_of(lane)?;
+        let lane = lane_of(lane, self.p.wave64)?;
         let mut x = read.read(Reg::V(reg))?;
         loop {
             if let Some((b, i)) = self.phis[x.0 as usize] {
@@ -1577,7 +1577,7 @@ impl<'a> Tracer<'a> {
             let w = self.def(x).filter(|i| i.name() == "v_writelane_b32")?;
             let Fields::Valu(f) = &w.fields else { return None };
             let (Some(Operand::Vector { reg, .. }), [_, at]) = (f.dst, &f.src[..]) else { return None };
-            if lane_of(*at)? == lane {
+            if lane_of(*at, self.p.wave64)? == lane {
                 return None;
             }
             x = w.read(Reg::V(reg))?;
@@ -1607,7 +1607,7 @@ impl<'a> Tracer<'a> {
         let w = self.def(v).filter(|i| i.name() == "v_writelane_b32").ok_or(())?;
         let Fields::Valu(f) = &w.fields else { return Err(()) };
         let (Some(Operand::Vector { reg, .. }), [value, at]) = (f.dst, &f.src[..]) else { return Err(()) };
-        if lane_of(*at).ok_or(())? != lane {
+        if lane_of(*at, self.p.wave64).ok_or(())? != lane {
             return self.slot(w.read(Reg::V(reg)).ok_or(())?, lane, seen);
         }
         self.term(w, value).map(Some).ok_or(())
@@ -2956,7 +2956,7 @@ impl Tracer<'_> {
         let [Operand::Vector { reg, .. }, lane] = v.src[..] else {
             return None;
         };
-        self.spilled(inst.read(Reg::V(reg))?, lane_of(lane)?, o, &mut Vec::new())
+        self.spilled(inst.read(Reg::V(reg))?, lane_of(lane, self.p.wave64)?, o, &mut Vec::new())
             .ok()
     }
 
@@ -2998,7 +2998,7 @@ impl Tracer<'_> {
         if inst.name() != "v_writelane_b32" {
             return Err(());
         }
-        if lane_of(*at).ok_or(())? != lane {
+        if lane_of(*at, self.p.wave64).ok_or(())? != lane {
             return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, o, seen);
         }
         match *value {
@@ -3013,13 +3013,14 @@ impl Tracer<'_> {
     }
 }
 
-/// A lane select given as a constant.
-pub(crate) fn lane_of(op: Operand) -> Option<u32> {
-    match op {
-        Operand::Const(c) => inline(c),
-        Operand::Literal(x) => Some(x),
-        _ => None,
-    }
+/// A constant readlane/writelane selector, masked to the console wave width (RDNA 2 ISA §12.12).
+pub(crate) fn lane_of(op: Operand, wave64: bool) -> Option<u32> {
+    let selector = match op {
+        Operand::Const(c) => inline(c)?,
+        Operand::Literal(x) => x,
+        _ => return None,
+    };
+    Some(selector & if wave64 { 63 } else { 31 })
 }
 
 /// Fold scalar descriptor construction using already-proven operands. SCC is
@@ -3506,21 +3507,25 @@ pub(crate) mod tests {
 
     #[test]
     fn spilled_sgprs_are_followed_through_vgpr_lanes() {
-        let r = track_words(
-            &[
-                0xD761_0000,
-                0x0001_0609, // v_writelane_b32 v0, s9, 3
-                0xD760_0002,
-                0x0001_0700, // v_readlane_b32 s2, v0, 3
-                0xBE83_0380, // s_mov_b32 s3, 0
-                0xF40C_0001,
-                0xFA00_0020, // s_load_dwordx8 s[0:7], s[2:3], 0x20
-                S_ENDPGM,
-            ],
-            &[param(Table, 9, 1)],
-            HwStage::Ps,
-        );
-        assert_eq!(r.scalar, [((0, 3), at(0, 0x20))]);
+        for (write_lane, read_lane) in [(3, 3), (35, 3), (3, 35)] {
+            let r = track_words(
+                &[
+                    0xD761_0000,
+                    0x0001_0608, // v_writelane_b32 v0, s8, 3
+                    0xD761_0000,
+                    9 | (128 + write_lane) << 9, // v_writelane_b32 v0, s9, write_lane
+                    0xD760_0002,
+                    256 | (128 + read_lane) << 9, // v_readlane_b32 s2, v0, read_lane
+                    0xBE83_0380, // s_mov_b32 s3, 0
+                    0xF40C_0001,
+                    0xFA00_0020, // s_load_dwordx8 s[0:7], s[2:3], 0x20
+                    S_ENDPGM,
+                ],
+                &[param(Table, 9, 1)],
+                HwStage::Ps,
+            );
+            assert_eq!(r.scalar, [((0, 4), at(0, 0x20))]);
+        }
     }
 
     #[test]

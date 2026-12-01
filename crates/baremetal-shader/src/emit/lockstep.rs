@@ -46,8 +46,6 @@ pub(super) fn fits(native: &NativeProgram, st: &Structured, options: &Options) -
         && native.stage == HwStage::Cs
         && !st.lockstep
         && (!native.wave64 || lanes <= 64 || options.paired_waves && lanes.is_multiple_of(64))
-        // BAREMETAL_NO_LOCKSTEP=1: refuse as the fast path does (for comparisons).
-        && std::env::var_os("BAREMETAL_NO_LOCKSTEP").is_none()
 }
 
 /// A title barrier in a block a group of several console waves may reach unevenly: each wave

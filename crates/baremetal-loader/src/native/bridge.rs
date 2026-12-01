@@ -764,14 +764,17 @@ pub fn is_bridged(table: *const *const ()) -> bool {
 ///
 /// # Safety
 /// `this` is a live object of ours whose first word is such a table
-/// pointer, in writable memory.
+/// pointer, kept in an `AtomicPtr` (or inside an `UnsafeCell`): the store
+/// here goes through a shared pointer and may race other threads' reads.
 pub unsafe fn expose_object(this: *const (), len: usize, area: &'static str) {
     // Nothing to hand it to (unit tests of the runtime call methods directly).
     if !super::seh::unwind::any_image() {
         return;
     }
     use std::sync::atomic::{AtomicPtr, Ordering};
-    // SAFETY: the first word is a pointer-sized table pointer.
+    // SAFETY: the caller's word, an `AtomicPtr` by contract. The GPU crate's `Object` and
+    // `xgameruntime::Object` keep it so; GameInput's objects, XG's computer and the ACP do not
+    // yet (a `&'static` table: #657).
     let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
     let raw = word.load(Ordering::Acquire).cast_const();
     // SAFETY: forwarded.

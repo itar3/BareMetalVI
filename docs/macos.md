@@ -2,7 +2,22 @@
 
 This file tracks the work to run baremetal on Apple Silicon Macs. No game files are used or needed for any step that is marked as done.
 
-The Wine route below (Route A) is retired: the game now runs natively (`tools/macos/native-setup.sh`, `tools/macos/run-native.sh`, `docs/native-host.md`). Its setup and run scripts (`setup.sh`, `tools/macos/baremetal.sh`, `build-crossover-wine.sh`, `build-deps.sh`, `native-build-tools.sh`) and the test fleet (`tools/fleet`) were removed; this file keeps what was learned. `tools/macos/test-wine.sh` still runs the Windows tests under a Wine you supply.
+Route A records findings from the retired Wine route. For native macOS setup and launch instructions, see the [README](../README.md#get-it-running). The Windows test runner is [test-wine.sh](../tools/macos/test-wine.sh).
+
+## Launcher settings
+
+Open **Settings…** from the app menu (⌘,) during a windowed run. Before launch,
+open the same panel with `tools/macos/run-native.sh --settings`.
+
+In **Icon**, **App name** changes the name shown in Finder, the Dock, and the
+game window. **Apply Name and Restart** starts a fresh game session with the
+same launch arguments and save profile. Standalone Settings saves the name for
+the next launch. **Restore Default Name** restores `baremetal`. The app keeps
+its bundle identifier. Use **Apply Icon** to save an imported icon.
+
+Click the HUD corner button to switch between compact and expanded views.
+The choice is restored on the next launch. **Minimal HUD** preserves the
+standard size for when you switch back.
 
 ## Done on 24 November 2026
 

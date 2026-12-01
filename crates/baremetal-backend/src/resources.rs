@@ -74,6 +74,17 @@ pub enum Format {
     R16Snorm,
     R8Snorm,
     Rgb10a2Uint,
+    Rgba32Sint,
+    Rgba16Sint,
+    Rg32Sint,
+    Rgba8Sint,
+    Rg16Sint,
+    R32Sint,
+    Rg8Sint,
+    R16Sint,
+    R8Sint,
+    Bc4Snorm,
+    Bc5Snorm,
     /// The stencil plane of a depth-stencil texture as a shader reads it: the 8-bit stencil in
     /// green (DXGI `X32_TYPELESS_G8X24_UINT` and `X24_TYPELESS_G8_UINT`, the console's 120). A
     /// view of a `D32FloatS8` texture only, never a texture of its own.
@@ -86,15 +97,15 @@ impl Format {
         use Format::*;
         match self {
             Rgba8Unorm | Rgba8UnormSrgb | Bgra8Unorm | Bgra8UnormSrgb | R32Float | D32Float => (1, 4),
-            Rgb10a2Unorm | Rg11b10Float | Rgba8Uint | Rg16Float | Rg16Unorm | R32Uint | Rgb9e5Float => (1, 4),
-            Rg16Uint | Rgba8Snorm | Rg16Snorm | Rgb10a2Uint => (1, 4),
+            Rgb10a2Unorm | Rg11b10Float | Rgba8Uint | Rgba8Sint | Rg16Float | Rg16Unorm | R32Uint | R32Sint | Rgb9e5Float => (1, 4),
+            Rg16Uint | Rg16Sint | Rgba8Snorm | Rg16Snorm | Rgb10a2Uint => (1, 4),
             D32FloatS8 | X32Stencil8 => (1, 8),
-            Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint | Rgba16Uint => (1, 8),
-            Bc1 | Bc1Srgb | Bc4 => (4, 8),
-            Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
-            R8Unorm | A8Unorm | R8Uint | R8Snorm => (1, 1),
-            R16Unorm | R16Float | R16Uint | R16Snorm | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
-            Rgba32Float | Rgba32Uint => (1, 16),
+            Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint | Rg32Sint | Rgba16Uint | Rgba16Sint => (1, 8),
+            Bc1 | Bc1Srgb | Bc4 | Bc4Snorm => (4, 8),
+            Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc5Snorm | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
+            R8Unorm | A8Unorm | R8Uint | R8Sint | R8Snorm => (1, 1),
+            R16Unorm | R16Float | R16Uint | R16Sint | R16Snorm | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Sint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
+            Rgba32Float | Rgba32Uint | Rgba32Sint => (1, 16),
         }
     }
 
@@ -104,14 +115,23 @@ impl Format {
         matches!(
             self,
             Rgba8Uint
+                | Rgba8Sint
                 | R32Uint
+                | R32Sint
                 | R8Uint
+                | R8Sint
                 | Rgba32Uint
+                | Rgba32Sint
                 | Rg32Uint
+                | Rg32Sint
                 | Rg16Uint
+                | Rg16Sint
                 | Rg8Uint
+                | Rg8Sint
                 | R16Uint
+                | R16Sint
                 | Rgba16Uint
+                | Rgba16Sint
                 | Rgb10a2Uint
                 | X32Stencil8
         )
@@ -227,11 +247,20 @@ pub enum BorderColor {
     OpaqueWhite,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum SamplerReduction {
+    #[default]
+    WeightedAverage,
+    Minimum,
+    Maximum,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerDesc {
     pub min: Filter,
     pub mag: Filter,
     pub mip: Filter,
+    pub reduction: SamplerReduction,
     pub address: [Address; 3],
     pub border_color: BorderColor,
     pub max_anisotropy: usize,
@@ -246,6 +275,7 @@ impl Default for SamplerDesc {
             min: Filter::Nearest,
             mag: Filter::Nearest,
             mip: Filter::Nearest,
+            reduction: SamplerReduction::WeightedAverage,
             address: [Address::Clamp; 3],
             border_color: BorderColor::TransparentBlack,
             max_anisotropy: 1,
@@ -278,6 +308,14 @@ pub struct HeapAllocation {
     pub texture: bool,
 }
 
+/// One resolved raw buffer descriptor in a batch of increasing, distinct slots.
+pub struct BufferEntry<B> {
+    pub index: usize,
+    pub buffer: B,
+    pub address: *const u8,
+    pub size: u32,
+}
+
 /// Descriptor heaps, textures and samplers. Heap entries are the converter's 24-byte
 /// `IRDescriptorTableEntry`; a root descriptor table is the address of its first entry
 /// (`heap_address`), pushed into `RootArgs` like a root view. Resources a heap entry names are kept
@@ -299,6 +337,12 @@ pub trait ResourceBackend: ComputeBackend {
         title: *const u8,
         size: u32,
     );
+    /// Writes distinct raw buffer slots in increasing index order.
+    fn write_buffer_batch(&self, heap: &Self::Heap, entries: &[BufferEntry<std::rc::Rc<Self::Buffer>>]) {
+        for e in entries {
+            self.write_buffer(heap, e.index, &e.buffer, e.address, e.size);
+        }
+    }
     /// A buffer SRV or UAV that also carries a typed `texture_buffer` view (`format`) when the
     /// backend supports one, so both raw/structured accesses (`gpuVA`) and typed `bufferLoad` /
     /// `bufferStore` (`textureViewID`) work through the same heap entry. Returns whether a typed
@@ -349,6 +393,18 @@ pub trait ResourceBackend: ComputeBackend {
         tex: &Self::Texture,
         view: &ViewDesc,
     ) -> Result<Self::Texture, String>;
+    /// Whether `view` addresses the same storage as `texture`.
+    fn is_texture_view_of(&self, _view: &Self::Texture, _texture: &Self::Texture) -> bool {
+        false
+    }
+    /// A render attachment that addresses every array slice selected by the view.
+    fn create_layered_target_view(
+        &self,
+        tex: &Self::Texture,
+        view: &ViewDesc,
+    ) -> Result<Self::Texture, String> {
+        self.create_texture_view(tex, view)
+    }
     /// A 2D, single-mip texture whose texels are the title memory at `title` (zero copy): no upload,
     /// CPU and GPU see the same bytes. `title` and `row_pitch` must be multiples of `linear_alignment`.
     fn create_texture_over_memory(
@@ -370,6 +426,16 @@ pub trait ResourceBackend: ComputeBackend {
         row_pitch: usize,
         slice_pitch: usize,
     );
+    /// Whether the backend can replace a subset of rows in a mip.
+    const UPLOAD_TEXTURE_ROWS: bool = false;
+
+    fn upload_texture_rows(
+        &self, _tex: &Self::Texture, _subresource: (usize, usize),
+        _rows: std::ops::Range<usize>, _data: &[u8], _row_pitch: usize,
+    ) {
+        unreachable!("backend must advertise row uploads");
+    }
+
     fn read_texture(
         &self,
         tex: &Self::Texture,
@@ -664,8 +730,9 @@ pub struct MeshPipelineDesc<'a> {
 
 pub struct ColorTarget<'a, B: GraphicsBackend + ?Sized> {
     pub texture: &'a B::Texture,
-    /// `None` loads the previous contents.
-    pub clear: Option<[f32; 4]>,
+    /// `None` loads the previous contents. Doubles, as Metal's clear colour: one holds every
+    /// 32-bit integer exactly (an integer target's clear).
+    pub clear: Option<[f64; 4]>,
 }
 
 pub struct DepthTarget<'a, B: GraphicsBackend + ?Sized> {
@@ -726,6 +793,8 @@ pub struct DrawState {
     /// `RSSetScissorRects`: left, top, right, bottom (texels); clipped to the target.
     pub scissor: Option<[i32; 4]>,
     pub stencil_ref: u32,
+    /// Four single-sample coverage bits for each 2×2 pixel quad. `None` keeps every pixel.
+    pub quad_sample_mask: Option<u8>,
     pub blend_factor: [f32; 4],
 }
 
@@ -816,12 +885,13 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         row_pitch: usize,
         slice_pitch: usize,
     },
-    /// Level 0, slice 0 of one plane of a depth texture to (`to_texture`) or from a buffer, in
+    /// One mip at slice 0 of a plane of a depth texture to (`to_texture`) or from a buffer, in
     /// rows of `row_pitch` bytes: the depth plane as the texture has it (32-bit floats, or 16-bit
     /// normalised values), or with `stencil` the 8-bit stencil plane of a format that has one.
     /// How the native host moves a depth texture's contents to and from its writable twin.
     CopyDepthPlane {
         texture: &'a B::Texture,
+        mip: usize,
         stencil: bool,
         to_texture: bool,
         buffer: (&'a B::Buffer, *const u8),
@@ -837,6 +907,7 @@ pub enum AmbientStage {
     Keep,
     Raise,
     Air,
+    Alpha,
     Hold,
 }
 
@@ -851,6 +922,7 @@ impl AmbientStage {
             Self::Keep => "ambient_keep",
             Self::Raise => "ambient_raise",
             Self::Air => "ambient_air",
+            Self::Alpha => "ambient_alpha",
             Self::Hold => "ambient_hold",
         }
     }
@@ -869,6 +941,7 @@ pub struct AmbientPass<T> {
 pub enum AmbientConstants {
     Constant([u32; 17]),
     Estimate([u32; 29]),
+    VolumeScale([u32; 1]),
 }
 
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
@@ -878,7 +951,7 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
         target: &'a B::Texture,
-        color: [f32; 4],
+        color: [f64; 4],
         rects: &'a [ClearRect],
     },
 }

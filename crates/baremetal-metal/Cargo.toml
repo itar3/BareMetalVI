@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 baremetal-core.workspace = true
+baremetal-platform.workspace = true
 baremetal-backend.workspace = true
 baremetal-shader.workspace = true
 blake3.workspace = true

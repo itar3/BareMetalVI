@@ -15,6 +15,8 @@ if [[ "${1:-}" == --settings ]]; then
   exec /bin/bash "$(dirname "$0")/launcher-settings.sh"
 fi
 
+initial_directory="$PWD"
+launch_args=("$@")
 headless=()
 seconds=0
 console=""
@@ -108,6 +110,7 @@ export BAREMETAL_SETTINGS_BINARY="$bin"
 export BAREMETAL_SETTINGS_ICON_PATH="$settings_dir/AppIcon.icns"
 export BAREMETAL_SETTINGS_HUD_PATH="$settings_dir/StatsHUD"
 export BAREMETAL_SETTINGS_WINDOW_FRAME_PATH="$settings_dir/RememberWindowFrame"
+export BAREMETAL_SETTINGS_RESTART_PATH="$PWD/$run_dir/restart-requested"
 export BAREMETAL_SETTINGS_WINDOW_MODE=windowed
 if [[ -z "${headless[0]:-}" && -f "$settings_dir/WindowMode" &&
       $(cat "$settings_dir/WindowMode") == fullscreen ]]; then
@@ -135,6 +138,10 @@ rc=$?
 # For run-summary.sh: a host crash (139) writes no log line of its own.
 echo "# exit code $rc" >> "$log"
 stop_timer
+if [[ "$rc" == 0 && -f "$BAREMETAL_SETTINGS_RESTART_PATH" ]]; then
+  cd "$initial_directory" || exit 1
+  exec /bin/bash "$script_dir/run-native.sh" ${launch_args[@]+"${launch_args[@]}"}
+fi
 
 echo
 echo "Exit code $rc. Last lines of the log:"

@@ -21,6 +21,7 @@ enum Access {
     Store,
     LoadSrv,
     LoadUav,
+    Dimensions,
     Sample,
 }
 
@@ -100,11 +101,14 @@ fn program(access: Access, integer: bool) -> NativeProgram {
                 w.push(vop2(8, 9 + k, k, 9 + k)); // multiply by reciprocal extent
             }
             w.extend(image(0x27, 4, 9, 24, 32, 15)); // image_sample_lz
+        } else if access == Access::Dimensions {
+            w.push(vop1(1, 9, 0x80)); // level zero within the view
+            w.extend(image(0xe, 4, 9, 24, 0, 15)); // image_get_resinfo
         } else {
             w.extend(image(0, 4, 0, 24, 0, if integer { 1 } else { 15 })); // image_load
         }
         w.push(0xbf8c_3f70); // s_waitcnt vmcnt(0)
-        w.extend([0xe07c_1000, 0x8004_0408]); // buffer_store_dwordx4 v[4:7], v8, s[16:19], 0 offen
+        w.extend([0xe078_1000, 0x8004_0408]); // buffer_store_dwordx4 v[4:7], v8, s[16:19], 0 offen
     }
     w.push(0xbf81_0000);
     let param = |root, user_data, sgprs, slot| RootParam {
@@ -134,7 +138,7 @@ fn program(access: Access, integer: bool) -> NativeProgram {
     )];
     if access != Access::Store {
         resources.push(used(
-            if access == Access::LoadUav {
+            if matches!(access, Access::LoadUav | Access::Dimensions) {
                 ResourceType::Uav
             } else {
                 ResourceType::Srv
@@ -246,6 +250,10 @@ fn encoded(format: u32, [x, y, z]: [u32; 3]) -> Vec<u8> {
 /// Return each load/sample's register bits. Stores are checked directly against host texture
 /// bytes, so a matching bug in two image operations cannot hide a bad store.
 fn run(access: Access, format: u32, mip: u32) -> Option<Vec<u32>> {
+    run_view(access, format, mip, 0, SIZE[2])
+}
+
+fn run_view(access: Access, format: u32, mip: u32, first: u32, count: u32) -> Option<Vec<u32>> {
     let mut t = title()?;
     let f = Fixture::new(&t);
     let cs = translate(access, format == 42);
@@ -280,7 +288,7 @@ fn run(access: Access, format: u32, mip: u32) -> Option<Vec<u32>> {
     let handle = slots.as_ptr() as u64;
     let heap = t.host.heap(HeapKind::Resource, handle, 2).unwrap();
     if access == Access::Store {
-        let uav = [format, 8, mip, 0, SIZE[2], 0, 0, 0, 0, 0];
+        let uav = [format, 8, mip, first, count, 0, 0, 0, 0, 0];
         crate::descriptor::create_uav(std::ptr::null(), object, std::ptr::null(), &uav, handle);
     } else {
         let mut buffer = [0u32; 14];
@@ -289,8 +297,8 @@ fn run(access: Access, format: u32, mip: u32) -> Option<Vec<u32>> {
         (uav[1], uav[4], uav[8]) = (1, (TEXELS * 4) as u32, 1);
         [uav[10], uav[11]] = halves(VA_A + 0x4_0000);
         crate::descriptor::create_placed_uav(std::ptr::null(), &buffer, &uav, handle);
-        if access == Access::LoadUav {
-            let uav = [format, 8, mip, 0, SIZE[2], 0, 0, 0, 0, 0];
+        if matches!(access, Access::LoadUav | Access::Dimensions) {
+            let uav = [format, 8, mip, first, count, 0, 0, 0, 0, 0];
             crate::descriptor::create_uav(
                 std::ptr::null(),
                 object,
@@ -338,12 +346,14 @@ fn run(access: Access, format: u32, mip: u32) -> Option<Vec<u32>> {
             .zip(expected.chunks_exact(bpp))
             .enumerate()
         {
-            assert_eq!(
-                got,
-                want,
-                "{access:?} DXGI {format}, mip {mip}, xyz {:?}",
-                xyz(i)
-            );
+            let [x, y, z] = xyz(i);
+            if first == 0 && count == SIZE[2] {
+                assert_eq!(got, want, "{access:?} DXGI {format}, mip {mip}, xyz {:?}", xyz(i));
+            } else if z >= first && z - first < count {
+                assert_eq!(got, encoded(format, [x, y, z - first]), "store at xyz {:?}", xyz(i));
+            } else {
+                assert!(got.iter().all(|&byte| byte == 0xa5), "neighbor xyz {:?}", xyz(i));
+            }
         }
         // Narrowing a UAV to mip 1 must not accidentally bind/write mip 0.
         if mip != 0 {
@@ -420,7 +430,6 @@ fn check_read(access: Access, format: u32, mip: u32) -> bool {
 }
 
 #[test]
-#[ignore = "new and not yet understood: channel 3 of a DXGI 24 load reads an unwritten value in this test (2026-11-27); stores pass"]
 fn a_compute_load_reads_every_slice_of_a_3d_texture() {
     for access in [Access::LoadSrv, Access::LoadUav] {
         for format in FORMATS {
@@ -434,7 +443,6 @@ fn a_compute_load_reads_every_slice_of_a_3d_texture() {
 }
 
 #[test]
-#[ignore = "new and not yet understood: channel 3 of a DXGI 24 load reads an unwritten value in this test (2026-11-27); stores pass"]
 fn a_compute_sample_of_a_3d_texture_reaches_every_slice() {
     // Include R32_UINT as a value test too: the current sampleLevel lowering is float-typed,
     // so this checks whether MSC preserves integer bits on that path. Do not treat successful
@@ -445,5 +453,24 @@ fn a_compute_sample_of_a_3d_texture_reaches_every_slice() {
                 return;
             };
         }
+    }
+}
+
+#[test]
+fn a_partial_3d_uav_bounds_loads_stores_and_dimensions() {
+    if !shaders::options().volume_uav_range {
+        return;
+    }
+    let (first, count) = (1, 2);
+    let Some(_) = run_view(Access::Store, 42, 1, first, count) else { return };
+    let got = run_view(Access::LoadUav, 42, 1, first, count).unwrap();
+    for (i, texel) in got.chunks_exact(4).enumerate() {
+        let [x, y, z] = xyz(i);
+        let want = if z < count { x | y << 8 | (z + first) << 16 } else { 0 };
+        assert_eq!(texel[0], want, "load at xyz {:?}", xyz(i));
+    }
+    let dims = run_view(Access::Dimensions, 42, 1, first, count).unwrap();
+    for texel in dims.chunks_exact(4) {
+        assert_eq!(texel, [SIZE[0], SIZE[1], count, 1]);
     }
 }

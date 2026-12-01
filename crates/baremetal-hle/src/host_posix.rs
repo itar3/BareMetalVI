@@ -116,7 +116,27 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
-    thread::sleep(Duration::from_millis(u64::from(ms)));
+    sleep_with(ms, std::thread::yield_now, thread::sleep);
+}
+
+fn sleep_with(ms: u32, yield_now: impl FnOnce(), sleep: impl FnOnce(Duration)) {
+    if ms == 0 {
+        yield_now();
+    } else {
+        sleep(Duration::from_millis(u64::from(ms)));
+    }
+}
+
+#[test]
+fn zero_sleep_yields_and_positive_sleep_waits() {
+    let yielded = std::cell::Cell::new(false);
+    sleep_with(0, || yielded.set(true), |_| panic!("zero sleep waited"));
+    assert!(yielded.get());
+    let slept = std::cell::Cell::new(None);
+    sleep_with(17, || panic!("positive sleep yielded"), |duration| {
+        slept.set(Some(duration));
+    });
+    assert_eq!(slept.get(), Some(Duration::from_millis(17)));
 }
 
 // Memory.

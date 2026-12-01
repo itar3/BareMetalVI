@@ -720,16 +720,88 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
     };
     let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
     desc.render_target = true;
-    let color = t.host.texture(&desc).unwrap();
-    let mut list = NativeList::default();
-    list.set_render_targets(std::slice::from_ref(&color), None);
-    list.set_graphics_pipeline(&pso, Topology::Triangles);
-    list.set_graphics_binding(binding);
-    list.draw_instanced(3, 1, 0, 0).unwrap();
-    super::run(&t.host, &[&list]);
-    let mut pixels = [0; 8 * 8 * 4];
-    t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
-    assert!(pixels.chunks(4).all(|p| p == [19, 39, 0, 255]), "{pixels:?}");
+    // Cover both full and partial waves. The 6x2 scissor covers three quads, so
+    // the console's fixed lane 63 cannot hold a rasterized fragment.
+    for [width, height] in [[8, 8], [6, 2], [2, 2]] {
+        let color = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&color), None);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding.clone());
+        list.set_scissor(Some([0, 0, width, height]));
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        super::run(&t.host, &[&list]);
+        let mut pixels = [0; 8 * 8 * 4];
+        t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let at = (y * 8 + x) * 4;
+                assert_eq!(pixels[at..at + 4], [19, 39, 0, 255], "pixel ({x}, {y}) in {width}x{height}");
+            }
+        }
+    }
+}
+
+/// Quad permutations drawn: each pixel writes its quad lane `q` (lane index AND 3) and the
+/// value `v_mov_b32_dpp quad_perm` reads for it, as unorm bytes. The second byte must be the
+/// pattern's choice for `q` for the identity, a broadcast, the three swaps and a pattern with no
+/// single quad operation. Run it with `BAREMETAL_SHADER_OPT` unset and set to 128: both
+/// lowerings must draw the same bytes (`emit/lower/shader_opt.rs`).
+#[test]
+fn quad_permutations_read_the_lane_their_pattern_names_on_the_gpu() {
+    let pixel = |pattern: u32| {
+        [
+            0xD765_0000, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0xD766_0000, 0x0002_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0
+            0x3600_0083, // v_and_b32_e32 v0, 3, v0
+            0x7E02_02FA, 0xFF00_0000 | pattern << 8, // v_mov_b32_dpp v1, v0 quad_perm:<pattern>
+            0x7E04_0D00, // v_cvt_f32_u32_e32 v2, v0
+            0x7E06_0D01, // v_cvt_f32_u32_e32 v3, v1
+            0x1004_04FF, 0x3B80_8081, // v_mul_f32_e32 v2, 1/255, v2
+            0x1006_06FF, 0x3B80_8081, // v_mul_f32_e32 v3, 1/255, v3
+            0x7E08_0280, // v_mov_b32_e32 v4, 0
+            0x7E0A_02F2, // v_mov_b32_e32 v5, 1.0
+            0xF800_180F, 0x0504_0302, // exp mrt0 v2, v3, v4, v5 done vm
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let translate = |stage, words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(stage, &bytes, &[0; 0x10]).unwrap();
+        shaders::translate(&c).unwrap()
+    };
+    let vs = translate(HwStage::Vs, &SCREEN_TRIANGLE);
+    // The identity, a broadcast of lane 2, across X, across Y, across the diagonal, [1,1,3,3].
+    let patterns = [0xE4u32, 0xAA, 0xB1, 0x4E, 0x1B, 0xF5];
+    let pss: Vec<_> = patterns.iter().map(|&p| translate(HwStage::Ps, &pixel(p))).collect();
+    if baremetal_metal::msc::converter_for_test().is_none() {
+        return;
+    }
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
+    let mut t = Title::new(metal, Arc::new(crate::native::memory::PoolTable::default()));
+    for (&pattern, ps) in patterns.iter().zip(&pss) {
+        let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+        let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(ps), &state, "quad permutation") else {
+            panic!("{pattern:#04x}: {:?}", t.shaders);
+        };
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.render_target = true;
+        let color = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&color), None);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        super::run(&t.host, &[&list]);
+        let mut pixels = [0; 8 * 8 * 4];
+        t.host.backend.read_texture(&color, 0, 0, &mut pixels, 8 * 4, 0);
+        let lanes: std::collections::BTreeSet<u8> = pixels.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(lanes, (0..4).collect(), "{pattern:#04x}: every quad lane drew: {pixels:?}");
+        for p in pixels.chunks(4) {
+            let want = (pattern >> (2 * u32::from(p[0])) & 3) as u8;
+            assert_eq!(p, [p[0], want, 0, 255], "{pattern:#04x}: quad lane {} reads lane {want}", p[0]);
+        }
+    }
 }
 
 /// A 32-lane pixel program moving a compare's mask and a float in one `s_mov_b64`, either way

@@ -33,10 +33,76 @@ function kvnum(s, k,   p) {
   if (match(" " s, p)) return substr(" " s, RSTART + length(k) + 2, RLENGTH - length(k) - 2) + 0
   return 0
 }
+BEGIN {
+  ab_terms = split("wall lock_held lock_wait timer_pump sync_probe sync_prepare safe_read mirror prep execute build enc_compute enc_render present gpu_span", ab_keys)
+}
+function ab_value(line, key,   re) {
+  re = " " key "=[0-9]+([.][0-9]+)?"
+  if (match(line, re)) return substr(line, RSTART + length(key) + 2, RLENGTH - length(key) - 2) + 0
+  return ""
+}
+function ab_sort(a, lo, hi,   i, j, pivot, tmp) {
+  i = lo; j = hi; pivot = a[int((lo + hi) / 2)]
+  while (i <= j) {
+    while (a[i] < pivot) i++
+    while (a[j] > pivot) j--
+    if (i <= j) {
+      tmp = a[i]; a[i++] = a[j]; a[j--] = tmp
+    }
+  }
+  if (lo < j) ab_sort(a, lo, j)
+  if (i < hi) ab_sort(a, i, hi)
+}
+function ab_report(   p, i, j, n, key, a, median, p5, k) {
+  if (!ab_phases) return
+  print "-- A/B phases (first 5s excluded from each phase)"
+  for (i = 1; i <= ab_phases; i++) {
+    p = ab_order[i]
+    n = ab_n[p, "wall"]
+    printf "  phase %d: %s\n", p, (ab_label[p] == "" ? "(switch set missing)" : ab_label[p])
+    if (!n) { print "    no settled frames"; continue }
+    for (k = 1; k <= ab_terms; k++) {
+      key = ab_keys[k]
+      n = ab_n[p, key]
+      if (!n) continue
+      for (j = 1; j <= n; j++) a[j] = ab_data[p, key, j]
+      if (n > 1) ab_sort(a, 1, n)
+      median = (a[int((n + 1) / 2)] + a[int(n / 2) + 1]) / 2
+      if (key == "wall") {
+        # Nearest-rank fifth percentile of per-frame FPS, the inverse of sorted wall times.
+        p5 = 1000 / a[n - int((n + 19) / 20) + 1]
+        printf "    %d frames, measured wall %.3fs, median frame %.2fms, median FPS %.2f, p5 FPS %.2f\n", n, ab_wall[p] / 1000, median, 1000 / median, p5
+        printf "    median terms (ms):"
+      } else {
+        printf " %s=%.2f", key, median
+      }
+    }
+    print ""
+  }
+  print ""
+}
 {
   ts = ""
   if ($0 ~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) { ts = $1; t = secs(ts); if (!tset) { t0 = t; tset = 1 } tlast = t; nlines++ }
   line = $0
+  if (mode != "kv" && match(line, /ab phase [0-9]+: /)) {
+    abp = substr(line, RSTART + 9, RLENGTH - 11) + 0
+    if (!(abp in ab_label)) ab_order[++ab_phases] = abp
+    ab_label[abp] = substr(line, RSTART + RLENGTH)
+  }
+  if (mode != "kv" && line ~ /frame time: wall=.* ab_settled=1 /) {
+    abp = kvnum(line, "ab_phase")
+    abw = ab_value(line, "wall")
+    if (abp > 0 && abw > 0) {
+      if (!(abp in ab_label)) { ab_order[++ab_phases] = abp; ab_label[abp] = "" }
+      ab_wall[abp] += abw
+      for (abk = 1; abk <= ab_terms; abk++) {
+        abkey = ab_keys[abk]
+        abv = ab_value(line, abkey)
+        if (abv != "") ab_data[abp, abkey, ++ab_n[abp, abkey]] = abv
+      }
+    }
+  }
   if (match(line, /frame=[0-9]+/)) {
     f = substr(line, RSTART + 6, RLENGTH - 6) + 0
     if (ts != "" && (line ~ /native draws so far/ || line ~ /frame presented/)) {
@@ -275,6 +341,7 @@ END {
 
   printf "== %s\n", file
   printf "lines %d, log span %.1fs, last frame %d\n\n", nlines, tlast - t0, curframe
+  ab_report()
 
   if (w_off || w_tr_seen || w_cp_seen || n >= 1 || world != "") {
     print "-- startup / warm-up"
@@ -511,6 +578,15 @@ metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (0000000
 @ESC@[2m2026-01-01T00:00:08.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::cpu_watch: host CPU is busy with other work; loading and frame rate will be slower frame=128 other_cores=12.2 self_cores=2.1 metal_compile_cores=0.3 host_busy_pct=81 logical_cores=18 load_1m=7.4
 baremetal: unhandled exception 0xc0000005 at image+0x1234 [0]
 baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef
+baremetal_metal::frame_time: frame time: wall=999.0 prep=999.0
+@ESC@[33mWARN@ESC@[0m baremetal_gpu::native::ab: ab phase 1: BAREMETAL_PLAIN_READS=0
+baremetal_metal::frame_time: frame time: wall=800.0 ab_phase=1 ab_settled=0 prep=800.0
+baremetal_metal::frame_time: frame time: wall=50.0 ab_phase=1 ab_settled=1 prep=2.0
+baremetal_metal::frame_time: frame time: wall=20.0 ab_phase=1 ab_settled=1 prep=0.0
+baremetal_gpu::native::ab: ab phase 2: BAREMETAL_PLAIN_READS=1
+baremetal_metal::frame_time: frame time: wall=100.0 ab_phase=2 ab_settled=1 prep=4.0
+baremetal_gpu::native::ab: ab phase 3: BAREMETAL_PLAIN_READS=0
+baremetal_metal::frame_time: frame time: wall=900.0 ab_phase=3 ab_settled=0 prep=900.0
 LOG
   out=$(summarise "$f")
   sed "s/@ESC@/${esc}/g" > "$f2" <<'LOG2'
@@ -555,6 +631,13 @@ LOG2
   chk '       2  table-view compute bb slot=1 class=entry$'
   chk 'busy with other work: 1 lines'
   chk 't=+8.0s frame~128 other_cores=12.2 host_busy_pct=81'
+  chk 'phase 1: BAREMETAL_PLAIN_READS=0'
+  chk '2 frames, measured wall 0.070s, median frame 35.00ms, median FPS 28.57, p5 FPS 20.00'
+  chk 'median terms (ms): prep=1.00'
+  chk 'phase 2: BAREMETAL_PLAIN_READS=1'
+  chk '1 frames, measured wall 0.100s, median frame 100.00ms, median FPS 10.00, p5 FPS 10.00'
+  chk 'phase 3: BAREMETAL_PLAIN_READS=0'
+  chk 'no settled frames'
   [ "$ok" = 1 ] && echo "self-test ok" || { printf '%s\n' "$out"; exit 1; }
 }
 

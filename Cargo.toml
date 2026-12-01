@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
-# Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+# Fixtures are standalone crates built on demand by integration tests; apps/macos-launcher is
+# the SwiftUI tester launcher, a Swift package.
+exclude = ["tests/fixtures", "apps/macos-launcher"]
 
 [workspace.package]
 version = "0.1.0"

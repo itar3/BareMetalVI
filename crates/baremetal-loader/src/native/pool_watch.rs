@@ -14,6 +14,7 @@
 //! Signal safety: the fault and trap paths read and write atomics and fixed arrays, copy memory
 //! and call `mprotect`; no lock, no allocation, no logging.
 
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -44,11 +45,17 @@ const RING: usize = 4096;
 /// Threads that can be between a write fault and its step at once.
 const PENDING: usize = 128;
 
-/// One write, as the signal handler saw it.
-#[repr(C)]
+/// One ring entry: its state, and the write it holds. Only the thread that claimed the entry
+/// through `state` borrows `write`: a fault's thread from 1 to 3, the reader at 3.
 struct Hit {
     /// 0 free, 1 being written, 2 fault taken (waiting for the step), 3 done.
     state: AtomicU32,
+    write: UnsafeCell<Seen>,
+}
+
+/// One write, as the signal handler saw it.
+#[repr(C)]
+struct Seen {
     port: u32,
     time: u64,
     addr: usize,
@@ -122,8 +129,14 @@ pub unsafe fn on_write_fault(addr: usize, regs: *mut u64, (stack_limit, stack_ba
     if exact && !ring.is_null() {
         let i = NEXT.fetch_add(1, Ordering::Relaxed) % RING as u64;
         // SAFETY: the ring has RING entries for the life of the process.
-        let hit = unsafe { &mut *ring.add(i as usize) };
-        if hit.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        let entry = unsafe { &*ring.add(i as usize) };
+        if entry
+            .state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            // SAFETY: claimed (1): no other thread touches the write until it is 3.
+            let hit = unsafe { &mut *entry.write.get() };
             hit.port = port;
             // SAFETY: no arguments.
             hit.time = unsafe { mach_absolute_time() };
@@ -138,7 +151,7 @@ pub unsafe fn on_write_fault(addr: usize, regs: *mut u64, (stack_limit, stack_ba
             // SAFETY: this thread's own stack, from its rsp (checked inside it) up to its base.
             unsafe { std::ptr::copy_nonoverlapping(rsp as *const u64, hit.stack.as_mut_ptr(), n) };
             hit.stack_words = n;
-            hit.state.store(2, Ordering::Release);
+            entry.state.store(2, Ordering::Release);
             hit_index = i;
         } else {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -208,11 +221,13 @@ pub unsafe fn on_step(regs: *mut u64) -> bool {
     let i = packed & !(1 << 63);
     let ring = RING_AT.load(Ordering::Acquire);
     if i != NO_HIT && !ring.is_null() {
-        // SAFETY: an entry this thread claimed in `on_write_fault`.
-        let hit = unsafe { &mut *ring.add(i as usize) };
+        // SAFETY: the ring has RING entries for the life of the process.
+        let entry = unsafe { &*ring.add(i as usize) };
+        // SAFETY: an entry this thread claimed in `on_write_fault` (2): its write is still ours.
+        let hit = unsafe { &mut *entry.write.get() };
         // SAFETY: the word is in the watched range (readable).
         hit.after = unsafe { ((hit.addr & !3) as *const u32).read_volatile() };
-        hit.state.store(3, Ordering::Release);
+        entry.state.store(3, Ordering::Release);
     }
     PEND_HIT[k].store(NO_HIT, Ordering::Relaxed);
     PEND_PORT[k].store(0, Ordering::Release);
@@ -247,14 +262,16 @@ pub fn arm(start: usize, end: usize) {
         let ring: Box<[Hit]> = (0..RING)
             .map(|_| Hit {
                 state: AtomicU32::new(0),
-                port: 0,
-                time: 0,
-                addr: 0,
-                before: 0,
-                after: 0,
-                regs: [0; 21],
-                stack_words: 0,
-                stack: [0; STACK_WORDS],
+                write: UnsafeCell::new(Seen {
+                    port: 0,
+                    time: 0,
+                    addr: 0,
+                    before: 0,
+                    after: 0,
+                    regs: [0; 21],
+                    stack_words: 0,
+                    stack: [0; STACK_WORDS],
+                }),
             })
             .collect();
         RING_AT.store(Box::leak(ring).as_mut_ptr(), Ordering::Release);
@@ -299,15 +316,17 @@ fn drain() {
     let mut done = Vec::new();
     for i in 0..RING {
         // SAFETY: the ring's entries live for the process.
-        let hit = unsafe { &*ring.add(i) };
-        if hit.state.load(Ordering::Acquire) != 3 {
+        let entry = unsafe { &*ring.add(i) };
+        if entry.state.load(Ordering::Acquire) != 3 {
             continue;
         }
+        // SAFETY: done (3): the fault's thread has let go of it, and the reader is only one.
+        let hit = unsafe { &*entry.write.get() };
         let mut ctx = Context::zeroed();
         ctx.set_from_thread_state(&hit.regs);
         let chain = unwound(&ctx, hit);
         done.push((hit.addr & !3, Write { port: hit.port, time: hit.time, before: hit.before, after: hit.after, chain }));
-        hit.state.store(0, Ordering::Release);
+        entry.state.store(0, Ordering::Release);
     }
     if done.is_empty() {
         return;
@@ -325,7 +344,7 @@ fn drain() {
 }
 
 /// The writer's chain over its copied stack (as the thread dump unwinds a stopped thread's).
-fn unwound(ctx: &Context, hit: &Hit) -> Vec<usize> {
+fn unwound(ctx: &Context, hit: &Seen) -> Vec<usize> {
     let mut copy = hit.stack[..hit.stack_words].to_vec();
     let low = ctx.gpr[RSP] & !7;
     let high = low + 8 * copy.len() as u64;
@@ -531,6 +550,51 @@ mod tests {
         let h = history(p + 0x48);
         assert_eq!(h.len(), 1, "the write is kept");
         assert!(h[0].chain.len() <= 1, "nothing to unwind: {:x?}", h[0].chain);
+        disarm();
+    }
+
+    /// Threads faulting at once each claim their own ring entry (the claim is the state's CAS;
+    /// the entry's write is borrowed only after it) while the reader drains: no write is lost or
+    /// filed twice. Fewer writes per word than [`KEPT`], so a write filed twice is not trimmed.
+    #[test]
+    fn writes_of_threads_faulting_at_once_are_each_kept_once() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let page = mem::page_size();
+        // SAFETY: fresh memory of this test's.
+        let p = unsafe { mem::alloc(None, page, Protect::READ_WRITE) }.unwrap() as usize;
+        arm(p, p + 0x100);
+        const WRITES: usize = 3;
+        const { assert!(WRITES < KEPT) };
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for _ in 0..WRITES {
+                        // Made-up registers, as in the tests above.
+                        let mut regs = [0u64; 21];
+                        regs[T_RIP] = 0x1000;
+                        // SAFETY: the registers are ours; no stack is copied (no bounds given).
+                        assert!(unsafe { on_write_fault(p + 8 * t, regs.as_mut_ptr(), (0, 0)) });
+                        regs[T_RIP] = 0x1004;
+                        // SAFETY: as above.
+                        assert!(unsafe { on_step(regs.as_mut_ptr()) });
+                    }
+                    me()
+                })
+            })
+            .collect();
+        let ports: Vec<u32> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        for (t, port) in ports.into_iter().enumerate() {
+            let h = history(p + 8 * t);
+            assert_eq!(h.len(), WRITES, "thread {t}'s writes, each once");
+            assert!(
+                h.iter().all(|w| w.port == port),
+                "thread {t}'s writes name it"
+            );
+            assert!(
+                h.windows(2).all(|w| w[0].time < w[1].time),
+                "thread {t}'s writes are distinct"
+            );
+        }
         disarm();
     }
 

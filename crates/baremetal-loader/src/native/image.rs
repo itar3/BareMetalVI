@@ -16,6 +16,10 @@ use baremetal_platform::mem::{self, Protect};
 
 use super::seh;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "frame_step.rs"]
+mod frame_step;
+
 struct MappedMeta {
     base: usize,
     has_tls: bool,

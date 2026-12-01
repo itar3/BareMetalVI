@@ -238,11 +238,7 @@ impl Lower<'_> {
         let at = self.s.m.bin(c, Bin::Add, m0, o);
         let op = if inst.name() == "ds_append" { Rmw::Add } else { Rmw::Sub };
         let g = self.begin_guarded(Some(do_atomic));
-        let two = self.s.m.i32(2);
-        let index = self.s.m.bin(self.cur, Bin::LShr, at, two);
-        let lds = self.s.lds();
-        let p = self.s.m.element(self.cur, lds, index);
-        let old = self.s.m.atomic(self.cur, op, p, n);
+        let old = self.atomic_lds_counter(at, op, n);
         let old = self.end_guarded(g, &[(old, zero)])[0];
         let r = self.read_lane(old, lead);
         self.s.flags |= flags::WAVE_OPS;

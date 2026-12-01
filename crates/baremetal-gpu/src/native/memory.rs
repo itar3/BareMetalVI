@@ -145,11 +145,20 @@ impl Inner {
 pub struct PoolTable {
     inner: Mutex<Inner>,
     published_generation: std::sync::atomic::AtomicU64,
+    #[cfg(target_os = "macos")]
+    mapping_hull: [std::sync::atomic::AtomicUsize; 2],
 }
 
 impl PoolTable {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn may_intersect_mapping(&self, at: usize, len: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        at < self.mapping_hull[1].load(Relaxed)
+            && at.saturating_add(len) > !self.mapping_hull[0].load(Relaxed)
     }
 
     /// The pool `[addr, addr + len)` lies in, and the pool-mapping address of `addr`. The range may
@@ -507,6 +516,39 @@ impl PoolTable {
         Some(whole)
     }
 
+    /// Copies `[addr, addr + out.len())` of title memory out of the pool's own mapping when one
+    /// pool shows all of it in one contiguous run ([`Self::with_linear_mapping`]); false when it
+    /// does not (unmapped bytes, two pools, a gap), when `out` is empty or longer than
+    /// [`PLAIN_READ_MAX`], or when the pool has no mapping of its own. The caller then reads the
+    /// way it did before (`safe_read`'s kernel call), so a refusal changes nothing.
+    ///
+    /// Why it is safe without a kernel check: the copy runs while `inner` is held. A pool's own
+    /// mapping is never moved, protected or unmapped before `pool_released`, which needs `inner`,
+    /// and the runtime unmaps it only after that call returns (or later, at `let_go_of_pool`). So
+    /// the bytes stay mapped and readable for the whole copy. The title's view of the pool at
+    /// `addr` may change meanwhile; then the copy shows the bytes it showed a moment before, as a
+    /// kernel read that ran a moment earlier would.
+    ///
+    /// What differs from the kernel read: a title view the title protected against reads (none is
+    /// known) reads as its bytes here, which is what the GPU sees through the pool's buffer.
+    pub fn read_plain(&self, addr: usize, out: &mut [u8]) -> bool {
+        if out.is_empty() || out.len() > PLAIN_READ_MAX {
+            return false;
+        }
+        self.with_linear_mapping(addr as u64, out.len() as u64, |pool, src, _| {
+            if pool.base == 0 {
+                return false;
+            }
+            // SAFETY: `src` points into the pool's own read-write mapping for `out.len()` bytes
+            // (`with_linear_mapping` walked mappings covering the whole range in that pool), and
+            // the mapping stays mapped while `inner` is held (see above). Title threads and the
+            // GPU may store into those bytes concurrently: volatile reads take whatever is there
+            // and never let the compiler assume the memory is unchanged. `[u8; N]` has alignment 1.
+            unsafe { copy_volatile(src, out) };
+            true
+        }) == Some(true)
+    }
+
     /// Bytes of `[addr, addr + len)` currently mapped in a live pool, coalescing adjacent
     /// mappings like [`Self::read_mapped_with`]. 0 when no mapping overlaps the range.
     pub fn mapped_len(&self, addr: usize, len: usize) -> usize {
@@ -532,6 +574,29 @@ impl PoolTable {
             }
         }
         total
+    }
+}
+
+/// The longest read [`PoolTable::read_plain`] serves. It copies while holding the pool table's
+/// lock, which title threads take to map and unmap memory: 64 KiB is a few microseconds. Longer
+/// reads (whole textures, in 1 MiB chunks) pay one kernel call per chunk, which is little next to
+/// the copy itself.
+pub const PLAIN_READ_MAX: usize = 64 << 10;
+
+/// Copies `out.len()` bytes from `src` with volatile 8-byte (then 1-byte) loads.
+///
+/// # Safety
+/// `src..src + out.len()` must be mapped and readable for the whole call.
+unsafe fn copy_volatile(src: *const u8, out: &mut [u8]) {
+    let (words, tail) = out.as_chunks_mut::<8>();
+    for (i, dst) in words.iter_mut().enumerate() {
+        // SAFETY: in range by the caller's contract; `[u8; 8]` has alignment 1.
+        *dst = unsafe { src.add(i * 8).cast::<[u8; 8]>().read_volatile() };
+    }
+    let base = words.len() * 8;
+    for (j, b) in tail.iter_mut().enumerate() {
+        // SAFETY: in range by the caller's contract.
+        *b = unsafe { src.add(base + j).read_volatile() };
     }
 }
 
@@ -566,6 +631,13 @@ impl PoolObserver for PoolTable {
     }
 
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
+        #[cfg(target_os = "macos")]
+        if super::textures::write_watch::mode() != super::textures::write_watch::Mode::Off {
+            use std::sync::atomic::Ordering::Relaxed;
+            // Store the complemented lower bound so Default is an empty hull.
+            self.mapping_hull[0].fetch_max(!at, Relaxed);
+            self.mapping_hull[1].fetch_max(at.saturating_add(len), Relaxed);
+        }
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
@@ -1008,6 +1080,160 @@ mod signature_timing {
                 (1, 0x1000, (2 * PAGE - 0x1000) as u64),
                 (2, (2 * PAGE) as u64, PAGE as u64),
             ]
+        );
+    }
+}
+
+/// [`PoolTable::read_plain`]: what it serves from the pool's own mapping, and what it leaves to the
+/// kernel read (FoxHound's lesson: no kernel call on the hot path where our own table already
+/// knows the answer).
+#[cfg(test)]
+mod plain_read_tests {
+    use super::*;
+
+    /// A table with one pool over `pool_bytes`, whose first `len` bytes the title sees at
+    /// `title_bytes` (a different buffer, so a read shows which one it came from).
+    fn table_over(pool_bytes: &[u8], title_bytes: &[u8], len: usize) -> (PoolTable, PoolInfo) {
+        let t = PoolTable::default();
+        let pool = PoolInfo { id: 7, base: pool_bytes.as_ptr() as usize, len: pool_bytes.len(), memory_entry: None };
+        t.pool_created(&pool);
+        t.mapped(title_bytes.as_ptr() as usize, len, &pool, 0);
+        (t, pool)
+    }
+
+    #[test]
+    fn a_mapped_range_reads_the_pool_s_own_bytes() {
+        let pool_bytes: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+        let title_bytes = vec![0xAAu8; 8192];
+        let (t, _) = table_over(&pool_bytes, &title_bytes, 8192);
+        let at = title_bytes.as_ptr() as usize;
+        // Lengths with and without a tail after the 8-byte words, at an odd offset.
+        for (off, len) in [(0usize, 256usize), (5, 100), (4093, 13), (1, 8191)] {
+            let mut out = vec![0u8; len];
+            assert!(t.read_plain(at + off, &mut out), "offset {off}, length {len}");
+            assert_eq!(out, pool_bytes[off..off + len], "offset {off}, length {len}");
+        }
+    }
+
+    #[test]
+    fn what_one_pool_cannot_show_in_one_run_is_left_to_the_kernel_read() {
+        let pool_bytes = vec![1u8; 0x4000];
+        let title_bytes = vec![2u8; 0x4000];
+        let (t, pool) = table_over(&pool_bytes, &title_bytes, 0x1000);
+        let at = title_bytes.as_ptr() as usize;
+        let mut out = [9u8; 64];
+        // Past the mapped prefix.
+        assert!(!t.read_plain(at + 0x1000, &mut out));
+        // Over the end of the mapping.
+        assert!(!t.read_plain(at + 0x1000 - 32, &mut out));
+        assert_eq!(out, [9u8; 64], "a refused read leaves `out` alone");
+        // The next mapping continues the pool: one run again.
+        t.mapped(at + 0x1000, 0x1000, &pool, 0x1000);
+        assert!(t.read_plain(at + 0x1000 - 32, &mut out));
+        // A mapping that does not continue the pool's run: two runs, refused.
+        t.mapped(at + 0x2000, 0x1000, &pool, 0x3000);
+        assert!(!t.read_plain(at + 0x2000 - 32, &mut out));
+        // Empty and over-long reads.
+        assert!(!t.read_plain(at, &mut []));
+        let mut long = vec![0u8; PLAIN_READ_MAX + 1];
+        assert!(!t.read_plain(at, &mut long));
+    }
+
+    #[test]
+    fn a_released_pool_is_not_read() {
+        let pool_bytes = vec![3u8; 0x1000];
+        let title_bytes = vec![4u8; 0x1000];
+        let (t, pool) = table_over(&pool_bytes, &title_bytes, 0x1000);
+        let at = title_bytes.as_ptr() as usize;
+        let mut out = [0u8; 16];
+        assert!(t.read_plain(at, &mut out));
+        t.unmapped(at, 0x1000);
+        assert!(!t.read_plain(at, &mut out), "unmapped");
+        t.mapped(at, 0x1000, &pool, 0);
+        t.pool_released(&pool);
+        assert!(!t.read_plain(at, &mut out), "released");
+    }
+
+    #[test]
+    fn a_pool_without_its_own_mapping_is_not_read() {
+        let title_bytes = vec![5u8; 0x1000];
+        let t = PoolTable::default();
+        let pool = PoolInfo { id: 9, base: 0, len: 0x1000, memory_entry: None };
+        t.pool_created(&pool);
+        t.mapped(title_bytes.as_ptr() as usize, 0x1000, &pool, 0);
+        let mut out = [0u8; 16];
+        assert!(!t.read_plain(title_bytes.as_ptr() as usize, &mut out));
+    }
+
+    /// Title threads map and unmap while the host reads: a read sees the bytes before or after
+    /// a change, never a fault, and the table stays consistent.
+    #[test]
+    fn reads_race_mapping_changes_safely() {
+        let pool_bytes = vec![6u8; 0x10000];
+        let title_bytes = vec![0u8; 0x10000];
+        let (t, pool) = table_over(&pool_bytes, &title_bytes, 0x10000);
+        let at = title_bytes.as_ptr() as usize;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..2000usize {
+                    let page = (i % 16) * 0x1000;
+                    t.unmapped(at + page, 0x1000);
+                    t.mapped(at + page, 0x1000, &pool, page);
+                }
+            });
+            let mut out = [0u8; 256];
+            for i in 0..20_000usize {
+                let off = (i * 4096 + 64) % (0x10000 - 256);
+                if t.read_plain(at + off, &mut out) {
+                    assert!(out.iter().all(|&b| b == 6));
+                }
+            }
+        });
+    }
+}
+
+/// A cost measure, run by hand (`cargo test --release -p baremetal-gpu --lib
+/// plain_read_cost -- --ignored --nocapture`, with `--target x86_64-apple-darwin` for the Rosetta
+/// figure the game runs at): 256-byte reads spread over 64 MiB of a pool, through
+/// [`PoolTable::read_plain`] (table walk + copy) and through the kernel read `safe_read` makes
+/// without `BAREMETAL_PLAIN_READS`.
+#[cfg(all(test, target_os = "macos"))]
+mod plain_read_cost {
+    use super::*;
+
+    #[test]
+    #[ignore = "a timing, run by hand"]
+    fn plain_read_cost() {
+        const LEN: usize = 64 << 20;
+        const PAGE: usize = 1 << 16;
+        let pool_bytes = vec![1u8; LEN];
+        let title_bytes = vec![0u8; LEN];
+        let t = PoolTable::default();
+        let pool = PoolInfo { id: 1, base: pool_bytes.as_ptr() as usize, len: LEN, memory_entry: None };
+        t.pool_created(&pool);
+        // One mapping a 64 KiB page, as the title maps them, in reverse pool order.
+        for p in 0..LEN / PAGE {
+            t.mapped(title_bytes.as_ptr() as usize + p * PAGE, PAGE, &pool, LEN - (p + 1) * PAGE);
+        }
+        let at = title_bytes.as_ptr() as usize;
+        let n = 200_000usize;
+        let mut out = [0u8; 256];
+        let offset = |i: usize| (i * 4096 * 7) % LEN + 64;
+        let started = std::time::Instant::now();
+        for i in 0..n {
+            assert!(t.read_plain(at + offset(i), &mut out));
+        }
+        let plain = started.elapsed();
+        let started = std::time::Instant::now();
+        for i in 0..n {
+            assert!(super::super::kernel_read((at + offset(i)) as *const u8, &mut out));
+        }
+        let kernel = started.elapsed();
+        println!(
+            "256-byte reads: plain {:.3} us each, kernel {:.3} us each ({} mappings)",
+            plain.as_secs_f64() * 1e6 / n as f64,
+            kernel.as_secs_f64() * 1e6 / n as f64,
+            LEN / PAGE,
         );
     }
 }

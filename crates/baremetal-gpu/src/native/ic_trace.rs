@@ -459,8 +459,8 @@ fn gather_line(s: &Snap, got: &[(&'static str, Vec<u32>)]) -> String {
     )
 }
 
-/// An IEEE half as f32.
-fn half(h: u16) -> f32 {
+/// An IEEE half as f32, exactly (a NaN's payload too).
+pub(crate) fn half(h: u16) -> f32 {
     let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
     let bits = match e {
         0 if m == 0 => s << 31,

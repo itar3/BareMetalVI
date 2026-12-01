@@ -22,7 +22,7 @@ mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ShaderError;
 
@@ -73,16 +73,88 @@ impl Instruction {
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
+    Ok(decode_flows(code)?.0)
+}
+
+/// [`decode`], with each instruction's [`Flow`]. A far jump that another edge
+/// enters after its `s_getpc_b64` stays indirect ([`Flow::Stop`]): that edge
+/// reaches the `s_setpc_b64` with other register values, so the folded target
+/// is not the only one (#528, was #491). The entering branch may sit in code
+/// that only a fold reaches, so the folds entered in a first decode are
+/// refused in a second, which drops their targets' code. The first decode's
+/// edges are a superset of any later one's, and a fold kept in the second has
+/// the same add and carry as in the first, so one re-decode suffices. It may
+/// refuse a fold whose only entering branch went with the dropped code:
+/// conservative, as an indirect jump refuses the program, never misroutes it.
+pub(crate) fn decode_flows(code: &[u8]) -> Result<(Vec<Instruction>, Vec<Flow>), ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
+    let decoded = |refused: &BTreeSet<usize>| {
+        let list = reachable(code, refused)?;
+        let flows = list
+            .iter()
+            .map(|inst| {
+                control(inst, code.len(), refused, |at| {
+                    list[..list.partition_point(|i| i.offset < at)].last()
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, ShaderError>((list, flows))
+    };
+    let (list, flows) = decoded(&BTreeSet::new())?;
+    let entered = entered_far_jumps(&list, &flows);
+    if entered.is_empty() {
+        return Ok((list, flows));
+    }
+    let (list, flows) = decoded(&entered)?;
+    // Refused folds are no longer Jumps, so a fold entered now would be a new one.
+    debug_assert!(entered_far_jumps(&list, &flows).is_empty());
+    Ok((list, flows))
+}
+
+/// The `s_setpc_b64` offsets of the folded far jumps in `list` that an edge
+/// other than their own enters at the add, the carry or the setpc.
+fn entered_far_jumps(list: &[Instruction], flows: &[Flow]) -> BTreeSet<usize> {
+    // (target, index of the instruction that jumps or branches there)
+    let edges: BTreeSet<(usize, usize)> = flows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, flow)| match *flow {
+            Flow::Jump(t) | Flow::Branch(t) => Some((t, i)),
+            Flow::Next | Flow::Stop => None,
+        })
+        .collect();
+    let mut entered = BTreeSet::new();
+    for (i, (setpc, flow)) in list.iter().zip(flows).enumerate() {
+        // A fold is the only Jump of an s_setpc_b64; `far_jump` proved its add
+        // and carry are the two instructions before it, contiguous.
+        if !matches!(flow, Flow::Jump(_)) || setpc.name() != Some("s_setpc_b64") || i < 2 {
+            continue;
+        }
+        let add = list[i - 2].offset;
+        // A fold whose target is its own add, carry or setpc is exempt: that
+        // degenerate loop recomputes the same target.
+        if edges
+            .range((add, 0)..=(setpc.offset, usize::MAX))
+            .any(|&(_, from)| from != i)
+        {
+            entered.insert(setpc.offset);
+        }
+    }
+    entered
+}
+
+/// Every instruction reachable from offset 0, sorted by offset, folding the far
+/// jumps but those whose `s_setpc_b64` offset is in `refused`.
+fn reachable(code: &[u8], refused: &BTreeSet<usize>) -> Result<Vec<Instruction>, ShaderError> {
     let mut found = BTreeMap::new();
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
         while !found.contains_key(&offset) {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
-            let flow = control(&inst, code.len(), |at| {
+            let flow = control(&inst, code.len(), refused, |at| {
                 found.range(..at).next_back().map(|(_, i)| i)
             })?;
             found.insert(offset, inst);
@@ -118,15 +190,17 @@ pub(crate) enum Flow {
     Branch(usize),
 }
 
-/// Control flow after `inst`, resolving far jumps. `before(at)` returns the
-/// decoded instruction with the highest offset below `at`, if any.
-pub(crate) fn control<'a>(
+/// Control flow after `inst`, resolving far jumps but those whose `s_setpc_b64`
+/// offset is in `refused`. `before(at)` returns the decoded instruction with
+/// the highest offset below `at`, if any.
+fn control<'a>(
     inst: &Instruction,
     len: usize,
+    refused: &BTreeSet<usize>,
     before: impl Fn(usize) -> Option<&'a Instruction>,
 ) -> Result<Flow, ShaderError> {
     Ok(match flow(inst, inst.offset + 4 * inst.words.len(), len)? {
-        Flow::Stop if inst.name() == Some("s_setpc_b64") => {
+        Flow::Stop if inst.name() == Some("s_setpc_b64") && !refused.contains(&inst.offset) => {
             far_jump(before, inst, len)?.map_or(Flow::Stop, Flow::Jump)
         }
         flow => flow,

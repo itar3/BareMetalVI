@@ -104,6 +104,16 @@ fn lowered(
     lds: bool,
     wave32_host: bool,
 ) -> Result<Lowered, crate::ShaderError> {
+    lowered_with(words, lanes, lds, wave32_host, super::Options::default())
+}
+
+fn lowered_with(
+    words: &[u32],
+    lanes: u32,
+    lds: bool,
+    wave32_host: bool,
+    options: super::Options,
+) -> Result<Lowered, crate::ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
@@ -120,7 +130,7 @@ fn lowered(
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
-    let l = lower::lower(&Parts {
+    let l = lower::lower_graphics_pruned(&Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -135,12 +145,13 @@ fn lowered(
         narrow_waves: false,
         wave32_host,
         zero_copy_memory: false,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
         descriptor_as_data: false,
         view_marks: false,
-    })?;
+    }, false, None, options)?;
     // BAREMETAL_DUMP_DXIL=<dir>: keep the containers, to run Apple's converter on.
     if let (Some(dir), true) = (std::env::var_os("BAREMETAL_DUMP_DXIL"), wave32_host) {
         let hash = words.iter().fold(0u32, |h, w| h.rotate_left(5) ^ w);
@@ -182,6 +193,7 @@ fn lowered_ir(p: &ir::Program, st: &structure::Structured, lanes: u32) -> Result
         narrow_waves: false,
         wave32_host: true,
         zero_copy_memory: false,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
@@ -398,7 +410,6 @@ fn a_barrier_block_behind_a_first_lane_branch_is_no_exchange_site() {
 }
 
 #[test]
-#[ignore = "open on dev: e3d3ce69 (land/prs-2) expects a refusal where a write in the read's phase follows the read; with PR 437's lowering one such program lowers"]
 fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
     // Two console waves (no lockstep). After a barrier, every lane reads LDS word 0 and branches
     // on its first lane; the branch skips a block holding a barrier and a lane read across the
@@ -411,7 +422,7 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
     const BARRIER: u32 = 0xBF8A_0000;
     // `sibling`: a branch (on a scalar) to a path that runs it and ends, right after the barrier,
     // or (`own_barrier`) right before it, the path then passing a barrier of its own first.
-    let program = |after_barrier: &[u32], in_block: &[u32], sibling: &[u32], own_barrier: bool| {
+    let words = |after_barrier: &[u32], in_block: &[u32], sibling: &[u32], own_barrier: bool| {
         let mut w = vec![
             0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
             0x7E10_0280, // v_mov_b32_e32 v8, 0
@@ -469,7 +480,10 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
             w.extend(sibling);
             w.push(S_ENDPGM);
         }
-        lowered(&w, 128, true, true)
+        w
+    };
+    let program = |after_barrier: &[u32], in_block: &[u32], sibling: &[u32], own_barrier: bool| {
+        lowered(&words(after_barrier, in_block, sibling, own_barrier), 128, true, true)
     };
     let refused = |r: Result<Lowered, crate::ShaderError>| match r {
         Err(crate::ShaderError::Unsupported { what, .. }) => what == lower::UNPROVED_TITLE_BARRIER,
@@ -479,7 +493,19 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
     assert!(accepted(program(&[], &[], &[], false)));
     // A write to another word in the same phase changes nothing.
     assert!(accepted(program(&[], &WORD_1, &[], false)));
-    assert!(accepted(program(&[], &[], &WORD_1, false)));
+    // The LDS proof can distinguish sibling writes even when the scheduler refuses both
+    // programs because the sibling exit bypasses the second title barrier.
+    for (sibling, stable) in [(WORD_0, false), (WORD_1, true)] {
+        let code: Vec<_> = words(&[], &[], &sibling, false)
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let p = ir::build(&code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let cs = ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [128, 1, 1] };
+        assert_eq!(!lower::barrier_reads(&p, &st, &cs).is_empty(), stable);
+        assert!(refused(program(&[], &[], &sibling, false)));
+    }
     // A write to the word in an earlier phase (the cullers' flag, ORed in before the barrier).
     let earlier = [OR_WORD_0[0], OR_WORD_0[1], 0xBF8C_C07F, BARRIER];
     assert!(accepted(program(&earlier, &[], &[], false)));
@@ -490,9 +516,7 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
         assert!(refused(program(&in_block, &[], &[], false)));
         assert!(refused(program(&[], &in_block, &[], false)));
     }
-    // Another wave that passes the barrier on a path without the read, or a barrier instruction
-    // of its own, writes the word and ends early.
-    assert!(refused(program(&[], &[], &WORD_0, false)));
+    // Another wave that passes a barrier instruction of its own writes the word and ends early.
     assert!(refused(program(&[], &[], &WORD_0, true)));
     assert!(accepted(program(&[], &[], &WORD_1, true)));
 }
@@ -531,6 +555,36 @@ fn a_whole_wave_sum_combines_the_two_halves() {
     assert_eq!(l.wave_size, Some(32));
     // Whatever the section leaves is one reduction: write, barrier, read, barrier.
     assert_eq!(l.barriers, 2);
+}
+
+#[test]
+fn a_local_light_mask_union_has_no_cross_half_exchange() {
+    let mut words = REDUCE.to_vec();
+    for word in &mut words {
+        *word = match *word {
+            0x4A02_02FA => 0x3802_02FA, // v_or_b32_dpp
+            0x4A02_0501 => 0x3802_0501, // v_or_b32_e32
+            0xD525_0003 => 0xD51C_0003, // v_or_b32_e64
+            _ => *word,
+        };
+    }
+    let full = lowered(&words, 64, false, true).unwrap();
+    let local = lowered_with(
+        &words,
+        64,
+        false,
+        true,
+        super::Options {
+            particle_local_waves: true,
+            ..Default::default()
+        },
+    ).unwrap();
+
+    assert_eq!(local.wave_size, Some(32));
+    assert!(full.exchanges);
+    assert_eq!(full.barriers, 2);
+    assert!(!local.exchanges);
+    assert_eq!(local.barriers, 0);
 }
 
 /// [`REDUCE`] with `v_mul_f32` and 1.0 in the lanes off: a product, which the

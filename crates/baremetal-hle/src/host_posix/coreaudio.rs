@@ -33,8 +33,11 @@ pub trait Output: Send {}
 /// Opens an output of `channels` at `rate` that pulls frames from `render`.
 pub type Opener = fn(rate: u32, channels: u32, render: Render) -> io::Result<Box<dyn Output>>;
 
-/// CoreAudio, or the silent clock if it cannot open.
+/// CoreAudio, or the silent clock if it cannot open or `BAREMETAL_MUTE` is on.
 pub fn open_default(rate: u32, channels: u32, render: Render) -> io::Result<Box<dyn Output>> {
+    if baremetal_core::switches::MUTE.on() {
+        return Ok(Box::new(Silent::open(rate, channels, render)));
+    }
     match CoreAudio::open(rate, channels, render) {
         Ok(output) => Ok(Box::new(output)),
         Err((e, render)) => {

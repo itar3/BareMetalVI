@@ -364,8 +364,10 @@ fn report_written(shown: &[usize]) {
         tests::REPORTED.with(|r| r.borrow_mut().push(page));
         #[cfg(windows)]
         drop(baremetal_gpu::kernel_will_write(page, PAGE));
-        #[cfg(not(windows))]
-        let _ = page; // the GPU reads title memory itself
+        #[cfg(target_os = "macos")]
+        baremetal_gpu::native::note_texture_write(page, PAGE);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = page;
     }
 }
 

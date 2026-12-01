@@ -123,7 +123,8 @@ for i in $(seq 1 "$runs"); do
   tmp=$(mktemp -d) || exit 1
   cp -R "$BENCH_PROFILES/$scene/data.clean/." "$tmp/"
   keys=""; [ -f "$BENCH_PROFILES/$scene/keys" ] && keys=$(tr -d '[:space:]' < "$BENCH_PROFILES/$scene/keys")
-  out=$(BAREMETAL_DATA_DIR="$tmp" ${keys:+BAREMETAL_KEYS="$keys"} "$here/run-native.sh" --headless --seconds "$secs" "$game")
+  # env: a word that comes out of an expansion is never an assignment, so without it the key list ran as a command (#656).
+  out=$(BAREMETAL_DATA_DIR="$tmp" env ${keys:+"BAREMETAL_KEYS=$keys"} "$here/run-native.sh" --headless --seconds "$secs" "$game")
   rm -rf "$tmp"
   log=$(printf '%s\n' "$out" | sed -n 's/^Log: //p' | tail -1)
   [ -f "$here/../../$log" ] || { echo "run $i left no log" >&2; exit 1; }

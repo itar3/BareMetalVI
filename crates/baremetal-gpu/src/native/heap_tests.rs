@@ -2178,7 +2178,7 @@ fn a_compute_shader_reads_both_the_view_strides_and_the_view_addresses() {
 /// elements), with a 4-byte decoy at entry 1, verifies that the element size comes from the host's
 /// `VIEW_STRIDES` table at `table_base + descriptor_offset` and reads `0` past `NumElements`.
 #[test]
-fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() {
+fn batch_sync_preserves_indexed_structured_buffer_stride_and_bounds_on_the_gpu() {
     const CS_INDEXED_TABLE_SRV: &[u32] = &[
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -2213,10 +2213,11 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     uav_rec[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
 
     let c = crate::pipeline::test_compute_container(CS_INDEXED_TABLE_SRV, &[srv_rec, uav_rec], 2);
-    let cs = shaders::translate(&c).expect("translates");
+    let mut cs = shaders::translate(&c).expect("translates");
     assert_eq!(cs.root_srvs, [baremetal_shader::emit::VIEW_STRIDES]);
 
     let Some(mut t) = title() else { return };
+    t.host.enable_descriptor_batch_for_test();
     let f = super::addr_tests::Fixture::new(&t);
 
     // Decoy at VA_A + 0x800 (pool 0x2_0800), 8-byte elements at VA_A + 0x1000 (pool 0x2_1000),
@@ -2228,9 +2229,11 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     f.put(0x2_1000, &elem8);
     f.put(0x2_2000, &elem12);
 
-    let records = vec![0u32; 8 * 6];
-    let start = records.as_ptr() as u64;
-    let heap = t.host.heap(HeapKind::Resource, start, 6).unwrap();
+    // The wide bound span below makes the submission cross the parallel batch threshold.
+    const ENTRIES: usize = 4098;
+    let mut records = vec![0u32; 8 * ENTRIES];
+    let start = records.as_mut_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, ENTRIES).unwrap();
     let mut resource = [0u32; 14];
     resource[0] = 1;
 
@@ -2254,9 +2257,20 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
     ] {
         let at = start + 32 * entry;
         crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &view, at);
-        assert!(t.host.mirror(at).unwrap());
+
     }
 
+    for index in 4..ENTRIES {
+        // SAFETY: these are disjoint 32-byte records within the fixture's live storage.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (start + 2 * 32) as *const u8,
+                (start + 32 * index as u64) as *mut u8,
+                32,
+            );
+        }
+    }
+    cs.table_entries.push((0, ENTRIES as u32));
     let Pipe::Compute(pso) = t.compute_pipe(&cs, "indexed table srv without stride") else {
         panic!("{:?}", t.shaders)
     };
@@ -2273,6 +2287,9 @@ fn an_indexed_load_through_a_table_buffer_without_a_stride_reads_its_elements() 
         l.set_compute_root_table(1, &heap, 0);
         l.dispatch(1, 1, 1).unwrap();
         super::run(&t.host, &[&l]);
+        let copied = heap.heap.argument_words(2);
+        assert_ne!(copied[0], 0);
+        assert_eq!(heap.heap.argument_words(ENTRIES - 1), copied);
         let want: Vec<u32> = (0..32)
             .map(|lane| if lane < count { src[lane * words_per_elem + 1] } else { 0 })
             .collect();

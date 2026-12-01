@@ -263,10 +263,6 @@ impl Mixer {
         self.submixes.get_mut(&id)
     }
 
-    pub fn is_submix(&self, id: VoiceId) -> bool {
-        self.submixes.contains_key(&id)
-    }
-
     /// The gain from a voice's output to the speakers (0 if the chain does
     /// not end at the mastering voice).
     fn chain_gain(&self, mut to: Option<VoiceId>) -> f32 {

@@ -442,15 +442,15 @@ unsafe fn resume_with(ctx: *const Context, _ret: u64) -> ! {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        // The dispatches in progress are on host frames the resume drops; their `frame_addr`s are not
-        // comparable with a guest rsp, so all go (a dispatch begun inside a handler is forgotten).
-        ACTIVE.with(|a| a.borrow_mut().clear());
-        // A `RaiseException` the handler continued: back out of the dispatch to the call.
+        // A software continuation returns through its own import. Let that import remove the
+        // dispatch frames it started, keeping an outer handler active when the calls are nested.
         // SAFETY: valid, per the caller.
         let at = unsafe { (*ctx).rip };
         if _ret == 0 && at != 0 && CONTINUE_AT.get() == at {
             std::panic::resume_unwind(Box::new(Continued));
         }
+        // A guest jump drops the host dispatch frames. Their addresses cannot be compared to guest RSP.
+        ACTIVE.with(|a| a.borrow_mut().clear());
         // SAFETY: forwarded from the caller.
         unsafe { crate::native::guest::resume(ctx, _ret) }
     }
@@ -501,8 +501,8 @@ thread_local! {
 
 /// [`raise_record`] for `RaiseException` called from guest code: returns true when a handler (a vectored one, say,
 /// as for the debugger-name exception `0x406D1388`) continued execution at the instruction after the call, so the
-/// caller can return from the import; every other end is as for [`raise_record`]. A handler's changes to the
-/// registers are not carried back.
+/// caller can return from the import with the handler's changes to the context. Every other end is as for
+/// [`raise_record`].
 ///
 /// # Safety
 /// As [`raise_record`]; `ctx.rip` is the return address of the guest call that is being served.
@@ -511,9 +511,11 @@ pub unsafe fn raise_record_continuable(ctx: *mut Context, rec: *mut ExceptionRec
     // SAFETY: valid, per the caller.
     let rip = unsafe { (*ctx).rip };
     let saved = CONTINUE_AT.replace(rip);
+    let depth = ACTIVE.with(|a| a.borrow().len());
     // SAFETY: forwarded.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { raise_record(ctx, rec) }));
     CONTINUE_AT.set(saved);
+    ACTIVE.with(|a| a.borrow_mut().truncate(depth));
     match result {
         Err(payload) if payload.is::<Continued>() => true,
         Err(payload) => std::panic::resume_unwind(payload),
@@ -1147,6 +1149,55 @@ pub mod api {
             };
         }
         EXCEPTION_CONTINUE_SEARCH_DISPOSITION
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod continued_exception_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const OUTER: usize = 0x1000;
+    const INNER: usize = 0x2000;
+
+    thread_local! {
+        static OUTER_FRAME_SURVIVED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn continue_nested(ptrs: *mut ExceptionPointers) -> i32 {
+        // SAFETY: called by the dispatcher with live pointers.
+        let ptrs = unsafe { &*ptrs };
+        let address = unsafe { (*ptrs.record).address };
+        if address == OUTER {
+            let mut inner = Context::zeroed();
+            inner.rip = INNER as u64;
+            let mut rec = ExceptionRecord::new(0x406d_1388, 0, INNER);
+            // SAFETY: the synthetic context and record are kept live through dispatch.
+            unsafe { raise_record_continuable(&raw mut inner, &raw mut rec) };
+            let outer_is_active = ACTIVE.with(|active| {
+                active.borrow().last().is_some_and(|frame| frame.ctx == ptrs.context)
+            });
+            OUTER_FRAME_SURVIVED.set(outer_is_active);
+        }
+        if matches!(address, OUTER | INNER) {
+            EXCEPTION_CONTINUE_EXECUTION
+        } else {
+            EXCEPTION_CONTINUE_SEARCH
+        }
+    }
+
+    #[test]
+    fn continuing_a_nested_exception_keeps_the_outer_dispatch() {
+        let handler = add_vectored_handler(true, Handler::Host(continue_nested));
+        let mut outer = Context::zeroed();
+        outer.rip = OUTER as u64;
+        let mut record = ExceptionRecord::new(0x406d_1388, 0, OUTER);
+        // SAFETY: as in the nested handler.
+        let continued = unsafe { raise_record_continuable(&raw mut outer, &raw mut record) };
+        assert!(remove_vectored_handler(handler));
+        assert!(continued);
+        assert!(OUTER_FRAME_SURVIVED.get());
+        assert!(ACTIVE.with(|active| active.borrow().is_empty()));
     }
 }
 

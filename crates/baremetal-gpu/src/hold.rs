@@ -322,6 +322,14 @@ impl<S> Held<S> {
             .collect()
     }
 
+    /// Memory-value waits and ordered actions can progress without a Metal completion.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_polling_head(&self) -> bool {
+        self.queues.iter().any(|(_, items)| {
+            items.front().is_some_and(|(item, _, _)| !matches!(item, Item::FenceWait(..)))
+        })
+    }
+
     /// Whether no queue holds anything.
     pub(crate) fn is_empty(&self) -> bool {
         self.queues.is_empty()
@@ -398,6 +406,18 @@ mod tests {
             true
         };
         held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_head_that_can_progress_without_a_fence_needs_short_polling() {
+        let mut held = Held::new();
+        assert!(!held.has_polling_head());
+        held.push(1, Item::FenceWait(1, 5));
+        held.push(1, Item::Segment((), Vec::new()));
+        assert!(!held.has_polling_head(), "the segment waits behind the fence");
+        held.push(2, Item::Signal(10, 0));
+        assert!(held.has_polling_head(), "an ordered action can retry without GPU completion");
     }
 
     #[test]

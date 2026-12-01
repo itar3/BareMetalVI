@@ -23,7 +23,7 @@
 //!   more than it reads) and from its depth target. As on the D3D12 host, shaders that index
 //!   the heap themselves move nothing.
 //!
-//! shortcut: level 0 of slice 0 only (what the title's uses name).
+//! Models slice 0. Writable views select mip 0, while shader-resource views can read its mip chain.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -49,8 +49,22 @@ pub(super) struct Twin<B: GraphicsBackend> {
     scratch: B::Buffer,
     base: *mut u8,
     size: [usize; 2],
+    mips: usize,
     /// Which side is newer as of the commands planned so far.
     pub newer: Cell<u8>,
+}
+
+pub(super) fn preserve_view() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::DEPTH_TWIN_VIEWS)
+}
+
+pub(super) fn plane_view(format: Format, mips: Option<(u32, u32)>, swizzle: [u8; 4]) -> ViewDesc {
+    let (mips, swizzle) = if preserve_view() {
+        (mips.map_or((0, usize::MAX), |(first, count)| (first as usize, count as usize)), swizzle)
+    } else {
+        ((0, 1), ViewDesc::IDENTITY)
+    };
+    ViewDesc { format, dim: None, mips, slices: (0, 1), swizzle }
 }
 
 /// The twin's plane formats for a host depth format, with their texel sizes.
@@ -72,6 +86,7 @@ impl<B: GraphicsBackend> Twin<B> {
             return Err("a 3D depth texture".into());
         }
         let (w, h) = (desc.width, desc.height);
+        let mips = if preserve_view() { desc.mips } else { 1 };
         let mut planes = Vec::new();
         let mut at = 0;
         for &(format, bytes) in formats {
@@ -81,7 +96,7 @@ impl<B: GraphicsBackend> Twin<B> {
                 width: w,
                 height: h,
                 depth_or_layers: 1,
-                mips: 1,
+                mips,
                 // Attachable: an unordered access clear is a render pass's load action.
                 render_target: true,
                 unordered_access: true,
@@ -90,7 +105,7 @@ impl<B: GraphicsBackend> Twin<B> {
             at = (at + w * h * bytes).next_multiple_of(256);
         }
         let (scratch, base) = backend.host_buffer(at.max(256))?;
-        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], newer: Cell::new(DEPTH) })
+        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], mips, newer: Cell::new(DEPTH) })
     }
 
     /// Width and height.
@@ -101,39 +116,49 @@ impl<B: GraphicsBackend> Twin<B> {
     /// The blits that bring one side up to date from the other: each plane through the scratch
     /// buffer.
     pub(super) fn copy(&self, to_depth: bool) -> Vec<BlitOp<'_, B>> {
-        let [w, h] = self.size;
         let mut ops = Vec::new();
-        for (i, p) in self.planes.iter().enumerate() {
-            // SAFETY: the plane's rows lie in the scratch buffer (`new` sized it for them).
-            let buffer = (&self.scratch, unsafe { self.base.add(p.at) }.cast_const());
-            let (row_pitch, len) = (w * p.bytes, w * h * p.bytes);
-            let depth = BlitOp::CopyDepthPlane { texture: &*self.depth, stencil: i == 1, to_texture: to_depth, buffer, size: [w, h], row_pitch };
-            if to_depth {
-                ops.push(BlitOp::CopyTextureToBuffer {
-                    src: &*p.texture,
-                    src_mip: 0,
-                    src_slice: 0,
-                    src_origin: [0; 3],
-                    size: [w, h, 1],
-                    dst: buffer,
-                    len,
+        for mip in 0..self.mips {
+            let [w, h] = self.size.map(|n| (n >> mip).max(1));
+            for (i, p) in self.planes.iter().enumerate() {
+                // SAFETY: the scratch range holds the base mip; every smaller mip fits.
+                let buffer = (&self.scratch, unsafe { self.base.add(p.at) }.cast_const());
+                let (row_pitch, len) = (w * p.bytes, w * h * p.bytes);
+                let depth = BlitOp::CopyDepthPlane {
+                    texture: self.depth.as_ref(),
+                    mip,
+                    stencil: i == 1,
+                    to_texture: to_depth,
+                    buffer,
+                    size: [w, h],
                     row_pitch,
-                    slice_pitch: len,
-                });
-                ops.push(depth);
-            } else {
-                ops.push(depth);
-                ops.push(BlitOp::CopyBufferToTexture {
-                    src: buffer,
-                    len,
-                    row_pitch,
-                    slice_pitch: len,
-                    size: [w, h, 1],
-                    dst: &*p.texture,
-                    dst_mip: 0,
-                    dst_slice: 0,
-                    dst_origin: [0; 3],
-                });
+                };
+                if to_depth {
+                    ops.push(BlitOp::CopyTextureToBuffer {
+                        src: p.texture.as_ref(),
+                        src_mip: mip,
+                        src_slice: 0,
+                        src_origin: [0; 3],
+                        size: [w, h, 1],
+                        dst: buffer,
+                        len,
+                        row_pitch,
+                        slice_pitch: len,
+                    });
+                    ops.push(depth);
+                } else {
+                    ops.push(depth);
+                    ops.push(BlitOp::CopyBufferToTexture {
+                        src: buffer,
+                        len,
+                        row_pitch,
+                        slice_pitch: len,
+                        size: [w, h, 1],
+                        dst: p.texture.as_ref(),
+                        dst_mip: mip,
+                        dst_slice: 0,
+                        dst_origin: [0; 3],
+                    });
+                }
             }
         }
         ops
@@ -153,6 +178,57 @@ impl<B: GraphicsBackend> Twin<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writable_twin_blits_every_packed_depth_and_stencil_mip() {
+        use baremetal_backend::backend::ComputeBackend;
+        use baremetal_metal::metal::Metal;
+
+        let metal = Metal::new().expect("Metal device");
+        let desc = TextureDesc {
+            mips: 3,
+            render_target: true,
+            ..TextureDesc::d2(Format::D32FloatS8, 8, 8)
+        };
+        let depth = Rc::new(metal.create_texture(&desc).unwrap());
+        let twin = Twin::new(&metal, &depth, &desc).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let submit = |passes: &[Pass<'_, Metal>], value| {
+            metal.submit_passes(&queue, &PassSubmission {
+                waits: &[], passes, signals: &[(&fence, value)],
+            }).unwrap();
+            assert!(metal.wait(&fence, value, 10_000));
+        };
+        for mip in 0..3 {
+            let side = 8 >> mip;
+            let depth_value = (mip + 1) as f32 / 8.0;
+            let stencil_value = 80 + mip as u8;
+            metal.upload_texture(&twin.planes[0].texture, mip, 0,
+                &depth_value.to_ne_bytes().repeat(side * side), side * 4, 0);
+            metal.upload_texture(&twin.planes[1].texture, mip, 0,
+                &vec![stencil_value; side * side], side, 0);
+        }
+        submit(&[Pass::Blit(twin.copy(true))], 1);
+        for mip in 0..3 {
+            let side = 8 >> mip;
+            metal.upload_texture(&twin.planes[0].texture, mip, 0,
+                &vec![0u8; side * side * 4], side * 4, 0);
+            metal.upload_texture(&twin.planes[1].texture, mip, 0,
+                &vec![0u8; side * side], side, 0);
+        }
+        submit(&[Pass::Blit(twin.copy(false))], 2);
+        for mip in 0..3 {
+            let side = 8 >> mip;
+            let mut d = vec![0; side * side * 4];
+            let mut s = vec![0; side * side];
+            metal.read_texture(&twin.planes[0].texture, mip, 0, &mut d, side * 4, 0);
+            metal.read_texture(&twin.planes[1].texture, mip, 0, &mut s, side, 0);
+            assert!(d.as_chunks::<4>().0.iter().all(|p| f32::from_ne_bytes(*p) == (mip + 1) as f32 / 8.0));
+            assert!(s.iter().all(|&p| p == 80 + mip as u8));
+        }
+    }
 
     #[test]
     fn every_host_depth_format_has_twin_planes_of_its_own_texels() {

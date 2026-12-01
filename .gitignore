@@ -9,6 +9,8 @@
 
 # Build output
 /target/
+/apps/macos-launcher/.build/
+/apps/macos-launcher/build/
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)

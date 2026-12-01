@@ -1,0 +1,8 @@
+{
+  "id": "max-fps",
+  "order": 3,
+  "name": "Max FPS",
+  "symbol": "hare.fill",
+  "summary": "Set 720p output at full render scale. On Rosetta, use the built-in upscaler for Series S compatibility.",
+  "quick": { "quality": "performance" }
+}

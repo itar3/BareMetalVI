@@ -11,6 +11,8 @@ extern void bm_stats_set_position(void *hud, int position);
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        [defaults removeObjectForKey:@"StatsHUDCompact"];
         NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 800, 600)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         NSView *content = window.contentView;
@@ -85,6 +87,19 @@ int main(void) {
                 }
             }
         }
+
+        // A new HUD restores the standard size even if the previous HUD was minimal.
+        [hud removeFromSuperview];
+        hud = (__bridge NSView *)bm_stats_attach(window);
+        [content layoutSubtreeIfNeeded];
+        assert(NSHeight(hud.frame) == 46);
+        corner = hud.subviews.firstObject;
+        [corner performClick:nil];
+        [hud removeFromSuperview];
+        hud = (__bridge NSView *)bm_stats_attach(window);
+        [content layoutSubtreeIfNeeded];
+        assert(NSHeight(hud.frame) == 102);
+        [defaults removeObjectForKey:@"StatsHUDCompact"];
     }
     return 0;
 }

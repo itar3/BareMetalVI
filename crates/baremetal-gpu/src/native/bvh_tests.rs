@@ -9,7 +9,7 @@
 //! -mattr=+wavefrontsize32`. Skipped without the Metal Shader Converter.
 
 use super::addr_tests::{CANARY, Fixture, VA_A, dispatch, halves, title, translate_wave};
-use crate::native::shaders;
+use crate::native::{list::NativeList, shaders, title::Pipe};
 
 /// Per lane n: the ray at `s[0:1] + 64n` (extent, origin xyz, direction xyz, inverse direction
 /// xyz); the root (a box32 node at the structure's start, pointer type 5) of the structure at
@@ -148,15 +148,8 @@ fn rays() -> Vec<Ray> {
     ]
 }
 
-/// Walks the rays on the GPU, translated with node tests answering "no hit" when `no_hit`;
-/// returns the 32 lanes' eight result dwords, and the rays.
-fn walk(no_hit: bool) -> Option<Vec<[u32; 8]>> {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut t = title()?;
-    let fx = Fixture::new(&t);
-    let cs = translate_wave(WALK, 6, 0, 32, false, baremetal_shader::emit::Options { bvh_no_hit: no_hit, ..shaders::options() });
-    assert!(cs.memory, "the program reads title memory");
+/// Installs the ray inputs and returns the BVH's title address.
+fn prepare_walk(fx: &Fixture) -> u64 {
     let rays = rays();
     let mut data = vec![0u32; 32 * 16];
     for n in 0..32 {
@@ -173,6 +166,23 @@ fn walk(no_hit: bool) -> Option<Vec<[u32; 8]>> {
     fx.put(BVH, &structure());
     let base = VA_A + (BVH - RAYS) as u64;
     assert_eq!((base >> 8 << 5) >> 32, 2, "the node pointers' high dword is used");
+    base
+}
+
+/// Walks the rays on the GPU and returns each node test's result.
+fn walk(no_hit: bool) -> Option<Vec<[u32; 8]>> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = title()?;
+    let fx = Fixture::new(&t);
+    let options = baremetal_shader::emit::Options {
+        bvh_no_hit: no_hit,
+        shadow_occlusion: true,
+        ..shaders::options()
+    };
+    let cs = translate_wave(WALK, 6, 0, 32, false, options);
+    assert!(cs.memory, "the program reads title memory");
+    let base = prepare_walk(&fx);
     let [a, b] = halves(VA_A);
     let [c, d] = halves(base);
     let [e, g] = halves(VA_A + (OUT - RAYS) as u64);
@@ -230,6 +240,81 @@ fn with_no_hit_the_probe_rays_find_nothing_on_the_gpu() {
     }
 }
 
+#[test]
+fn shadow_rays_publish_occlusion_with_the_builder_off() {
+    use baremetal_backend::resources::HeapKind;
+
+    let Some(mut t) = title() else { return };
+    let fx = Fixture::new(&t);
+    let base = prepare_walk(&fx);
+
+    // Walk the same two nodes as the geometry fixture. Publish a packed
+    // visibility record only when the triangle is inside the ray extent.
+    let mut code = WALK[..WALK.len() - 6].to_vec();
+    code.extend([
+        0x7C22_0516, // v_cmpx_lt_f32 v22, v2 (distance < extent)
+        0xBF88_000D, // s_cbranch_execz END
+        0xBE9C_0304, // s_mov_b32 s28, s4
+        0xBE9D_0380, // s_mov_b32 s29, 0
+        0xF408_070E, 0xFA00_0000, // s_load_dwordx4 s[28:31], s[28:29], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD772_0016, 0x03FD_0100, 0x8000, // v_or3_b32 v22, v0, 0, 0x8000
+        0x7E2E_0316, // v_mov_b32 v23, v22
+        0x7E30_0316, // v_mov_b32 v24, v22
+        0x7E32_0316, // v_mov_b32 v25, v22
+        0xE01C_2000, 0x8007_1600, // buffer_store_format_xyzw v[22:25], v0, s[28:31], 0 idxen
+        0xBF81_0000, // END: s_endpgm
+    ]);
+    let mut root = [0u8; 32];
+    root[0] = 0x41;
+    root[4..6].copy_from_slice(&[2, 0]); // root constants
+    root[16] = 1;
+    root[20] = 4;
+    let mut table = root;
+    table[4..6].copy_from_slice(&[3, 3]); // table UAV
+    table[20..23].copy_from_slice(&[4, 4, 1]);
+    let container = crate::pipeline::test_compute_container_of(&code, &[root, table], 5, 32, false);
+
+    let slots = [0u32; 8 * 8];
+    let start = slots.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1; // buffer
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[4]) = (3, 1, 32); // R32G32B32A32_UINT
+    [view[10], view[11]] = halves(VA_A + (OUT - RAYS) as u64);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start);
+    assert!(t.host.mirror(start).unwrap());
+    let [a, b] = halves(VA_A);
+    let [c, d] = halves(base);
+
+    for shadow_occlusion in [false, true] {
+        fx.put(OUT, &[CANARY; 128]);
+        let cs = baremetal_shader::emit::translate_with(
+            &container,
+            baremetal_shader::emit::Options {
+                bvh_no_hit: true,
+                shadow_occlusion,
+                ..shaders::options()
+            },
+        ).unwrap();
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "visibility") else {
+            panic!("{:?}", t.shaders);
+        };
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_constants(0, &[a, b, c, d]);
+        list.set_compute_root_table(1, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        for (lane, entry) in fx.get(OUT, 128).chunks_exact(4).enumerate() {
+            let expected = if shadow_occlusion { 0x8000 | lane as u32 } else { CANARY };
+            assert_eq!(entry, [expected; 4], "lane {lane}, fallback {shadow_occlusion}");
+        }
+    }
+}
+
 /// The ray-tracing structure builder's compute pipelines (`crate::pipeline::is_builder`) are made
 /// even once the frame has spent its budget for new pipelines, where another pipeline whose shader
 /// is not translated yet is put off (its dispatches dropped); the same for dispatches of thread
@@ -238,7 +323,6 @@ fn with_no_hit_the_probe_rays_find_nothing_on_the_gpu() {
 #[test]
 fn the_bvh_builders_pipelines_are_made_past_the_frames_budget_or_held_back_together() {
     use crate::native::glue::{self, with_title};
-    use crate::native::title::Pipe;
     use crate::pipeline::{is_builder, test_compute, test_compute_container};
     if title().is_none() || with_title(|_| ()).is_none() {
         return;

@@ -391,6 +391,59 @@ test_launcher_icon_settings() {
   cmp "$work/converted.icns" "$saved"
 }
 
+test_app_name() {
+  local settings="$HOME/Library/Application Support/BareMetalVI"
+  local mach="$default/x86_64-apple-darwin/release/baremetal"
+  local name='My Game & Friends'
+  local bundle="$(dirname "$mach")/$name.app"
+  fixture "$default"
+  cp /usr/bin/true "$mach"
+
+  run_script launcher-settings.sh --apply-name "$name" "$mach"
+  [[ "$rc" == 0 && $(cat "$settings/AppName") == "$name" ]] || fail "custom name was not saved"
+  local plist="$bundle/Contents/Info.plist"
+  [[ $(/usr/bin/plutil -extract CFBundleDisplayName raw -o - "$plist") == "$name" ]] ||
+    fail "custom display name was not staged"
+  [[ $(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$plist") == dev.baremetal.native ]] ||
+    fail "custom name changed the bundle identity"
+  /usr/bin/codesign --verify --deep --strict "$bundle"
+  local test_icon="$(dirname "$repo")/test.icns"
+  cp /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns "$test_icon"
+  /usr/bin/xattr -w org.baremetalvi.rounded-icon 1 "$test_icon"
+  run_script launcher-settings.sh --apply-icon "$test_icon" "$mach"
+  [[ "$rc" == 0 ]] && cmp -s "$test_icon" "$bundle/Contents/Resources/AppIcon.icns" ||
+    fail "the icon update did not reach the renamed bundle"
+
+  run_script launcher-settings.sh --apply-name "../escape" "$mach"
+  [[ "$rc" != 0 && $(cat "$settings/AppName") == "$name" ]] || fail "invalid name changed the preference"
+  mkdir "$(dirname "$mach")/Occupied.app"
+  run_script launcher-settings.sh --apply-name Occupied "$mach"
+  [[ "$rc" != 0 && $(cat "$settings/AppName") == "$name" &&
+     ! -e "$(dirname "$mach")/Occupied.app/Contents" ]] || fail "an unrelated app was replaced"
+  run_script launcher-settings.sh --apply-name baremetal "$mach"
+  [[ "$rc" == 0 && $(cat "$settings/AppName") == baremetal ]] || fail "default name was not restored"
+}
+
+test_restart_with_app_name() {
+  fixture "$default"
+  cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
+#!/bin/bash
+printf '%s\n' "$0" "$@" "$BAREMETAL_DATA_DIR" >> "$RECORD"
+if [[ "$0" == */baremetal.app/* ]]; then
+  printf '%s' 'My Game' > "$HOME/Library/Application Support/BareMetalVI/AppName"
+  touch "$BAREMETAL_SETTINGS_RESTART_PATH"
+fi
+FIXTURE
+  cd "$(dirname "$input")"
+  local profile="$(dirname "$input")/isolated profile"
+  BAREMETAL_DATA_DIR="$profile" run_script run-native.sh --console series-s "$(basename "$input")"
+  [[ "$rc" == 0 && $(grep -Fc '/baremetal.app/Contents/MacOS/baremetal' "$RECORD") == 1 &&
+     $(grep -Fc '/My Game.app/Contents/MacOS/baremetal' "$RECORD") == 1 &&
+     $(grep -Fxc -- series-s "$RECORD") == 2 &&
+     $(grep -Fxc -- "$profile" "$RECORD") == 2 &&
+     $(grep -Fxc -- "$input" "$RECORD") == 2 ]] || fail "restart did not preserve the game and arguments"
+}
+
 test_launch_preferences() {
   local settings="$HOME/Library/Application Support/BareMetalVI"
   local game="$repo/title with spaces"
@@ -500,7 +553,7 @@ if [[ $# == 0 ]]; then
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings launch_preferences window_mode_preference hud_preference start_button_preference
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences window_mode_preference hud_preference start_button_preference
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

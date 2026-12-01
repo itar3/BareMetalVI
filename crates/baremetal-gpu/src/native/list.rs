@@ -5,7 +5,7 @@
 //! Title addresses are kept as addresses: they resolve to GPU buffers when the list is submitted, by
 //! which time the pool observer has told us about every mapping the title made.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use baremetal_backend::backend::{RootLayout, RootParam};
 use baremetal_backend::resources::{
@@ -26,10 +26,27 @@ pub struct PendingTyped {
     typed: Vec<u64>,
     explicit: Vec<u64>,
     explicit_count: usize,
+    /// The batch leaves typed candidates ordered even after their pending bits are drained.
+    batch_ordered: Option<BTreeSet<usize>>,
 }
 
 impl PendingTyped {
+    pub(super) fn new(track_batch: bool) -> Self {
+        Self { batch_ordered: track_batch.then(BTreeSet::new), ..Self::default() }
+    }
+
+    pub(super) fn batch_ordered(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        self.batch_ordered.iter().flat_map(move |slots| slots.range(range.clone()).copied())
+    }
+
     pub fn set(&mut self, index: usize, is_typed: bool, is_explicit: bool) {
+        if let Some(slots) = &mut self.batch_ordered {
+            if is_typed {
+                slots.insert(index);
+            } else {
+                slots.remove(&index);
+            }
+        }
         let word = index >> 6;
         if !is_typed && word >= self.typed.len() {
             return;
@@ -1658,7 +1675,7 @@ pub enum Cmd<B: GraphicsBackend> {
         slice_pitch: usize,
     },
     Clear {
-        color: Option<(Rc<B::Texture>, [f32; 4])>,
+        color: Option<(Rc<B::Texture>, [f64; 4])>,
         depth: Option<DepthClear<B::Texture>>,
         rects: Option<Rc<[ClearRect]>>,
     },
@@ -2452,9 +2469,19 @@ impl<B: GraphicsBackend> NativeList<B> {
         &self.state.targets.color
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn depth_target(&self) -> Option<&Rc<B::Texture>> {
+        self.state.targets.depth.as_ref()
+    }
+
     /// `ClearRenderTargetView`. shortcut: each clear is a render pass of its own (load action
     /// clear); folding it into the following draws' pass saves one pass per clear.
     pub fn clear_render_target(&mut self, target: &Rc<B::Texture>, color: [f32; 4]) {
+        self.clear_render_target_exact(target, color.map(f64::from));
+    }
+
+    /// The same, to a clear colour in doubles: an integer target's 32-bit values exactly.
+    pub fn clear_render_target_exact(&mut self, target: &Rc<B::Texture>, color: [f64; 4]) {
         self.cmds.push(Cmd::Clear {
             color: Some((target.clone(), color)),
             depth: None,
@@ -2466,6 +2493,15 @@ impl<B: GraphicsBackend> NativeList<B> {
         &mut self,
         target: &Rc<B::Texture>,
         color: [f32; 4],
+        rects: &[ClearRect],
+    ) {
+        self.clear_render_target_rects_exact(target, color.map(f64::from), rects);
+    }
+
+    pub fn clear_render_target_rects_exact(
+        &mut self,
+        target: &Rc<B::Texture>,
+        color: [f64; 4],
         rects: &[ClearRect],
     ) {
         self.cmds.push(Cmd::Clear {
@@ -2508,6 +2544,13 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// `OMSetStencilRef`.
     pub fn set_stencil_ref(&mut self, reference: u32) {
         self.state.draw.stencil_ref = reference;
+    }
+
+    /// `OMSetSampleMaskX`: the single-sample Metal target uses sample 0 of each pixel.
+    #[cfg(target_os = "macos")]
+    pub fn set_sample_mask(&mut self, mask: u64) {
+        let pixels = (0..4).fold(0, |bits, pixel| bits | (((mask >> (16 * pixel)) & 1) as u8) << pixel);
+        self.state.draw.quad_sample_mask = (pixels != 0xf).then_some(pixels);
     }
 
     /// `OMSetBlendFactor`.
@@ -2745,6 +2788,27 @@ mod cap_tests {
         l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
         l.set_index_buffer(0x1000, true);
         l
+    }
+
+    #[test]
+    fn quad_sample_mask_is_captured_per_draw_and_reset_with_the_list() {
+        let mut l = list();
+        l.set_sample_mask(0x0000_ffff_0000_ffff);
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+        l.set_sample_mask(0xffff_0000_ffff_0000);
+        l.draw_indexed_instanced(3, 1, 0, 0, 0).unwrap();
+        l.set_sample_mask(0x0002_0002_0002_0002);
+        l.dispatch_mesh(1, 1, 1).unwrap();
+        l.set_sample_mask(u64::MAX);
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+        let masks: Vec<_> = l.cmds.iter().map(|cmd| match cmd {
+            Cmd::Draw { state, .. } => state.quad_sample_mask,
+            _ => panic!("expected a draw"),
+        }).collect();
+        assert_eq!(masks, [Some(0b0101), Some(0b1010), Some(0), None]);
+        l.set_sample_mask(0);
+        l.reset();
+        assert_eq!(l.state.draw.quad_sample_mask, None);
     }
 
     #[test]

@@ -1035,8 +1035,8 @@ mod tests {
     /// Another test may switch layouts while this one runs, so the queue's
     /// own table decides.
     fn signal_slot(q: This) -> usize {
-        // SAFETY: one of our queues; its first field is the table.
-        let table = unsafe { *q.cast::<*const *const ()>() };
+        // SAFETY: one of our queues.
+        let table = unsafe { (*q).functions() };
         if table == NEWER_FUNCTIONS.f.as_ptr() {
             0x80
         } else {

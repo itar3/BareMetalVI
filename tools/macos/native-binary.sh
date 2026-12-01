@@ -53,6 +53,22 @@ launcher_settings_dir() {
   printf '%s/Library/Application Support/BareMetalVI\n' "$HOME"
 }
 
+valid_app_name() {
+  local LC_ALL=C
+  [[ -n "$1" && ${#1} -le 120 && "$1" != .* && "$1" != */* && "$1" != *:* &&
+     "$1" != *[[:cntrl:]]* && "$1" != [[:space:]]* && "$1" != *[[:space:]] ]]
+}
+
+launcher_app_name() {
+  local name file
+  file="$(launcher_settings_dir)/AppName"
+  if [[ -f "$file" ]] && name=$(cat "$file") && valid_app_name "$name"; then
+    printf '%s\n' "$name"
+  else
+    printf '%s\n' baremetal
+  fi
+}
+
 remember_game_path() {
   local directory pending
   directory=$(launcher_settings_dir) || return 1
@@ -106,7 +122,9 @@ stage_native_bundle() {
 # Prints the bundled executable path.
 stage_native_bundle_locked() {
   local bin="$1"
-  local bundle="$(dirname "$bin")/baremetal.app"
+  local name="${2-$(launcher_app_name)}"
+  valid_app_name "$name" || return 1
+  local bundle="$(dirname "$bin")/$name.app"
   local contents="$bundle/Contents"
   local macos="$contents/MacOS"
   local app_bin="$macos/baremetal"
@@ -117,6 +135,11 @@ stage_native_bundle_locked() {
   local src_hash
   src_hash=$(/usr/bin/shasum -a 256 "$bin" | /usr/bin/awk '{print $1}') || return 1
   local changed=0
+  if [[ -L "$bundle" ]] || { [[ "$name" != baremetal && -e "$bundle" ]] &&
+      [[ $(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$plist" 2>/dev/null) != dev.baremetal.native ]]; }; then
+    echo "An unrelated item already uses this app name: $bundle" >&2
+    return 1
+  fi
   mkdir -p "$macos" || return 1
   cat > "$plist.tmp" <<'PLIST' || return 1
 <?xml version="1.0" encoding="UTF-8"?>
@@ -150,6 +173,12 @@ stage_native_bundle_locked() {
 </dict>
 </plist>
 PLIST
+  if [[ "$name" != baremetal ]]; then
+    /usr/bin/plutil -replace CFBundleDisplayName -string "$name" "$plist.tmp" || return 1
+    if (( ${#name} <= 15 )); then
+      /usr/bin/plutil -replace CFBundleName -string "$name" "$plist.tmp" || return 1
+    fi
+  fi
   if [[ -n "$source_icon" && ! -f "$source_icon" ]]; then
     [[ -z "${BAREMETAL_APP_ICON+x}" ]] || echo "App icon not found: $source_icon" >&2
     source_icon=""
@@ -210,7 +239,7 @@ PLIST
       rm -f "$stamp"
       if [[ -n "$source_icon" ]]; then
         echo "Could not sign the bundle with its custom icon. Retrying with the default icon." >&2
-        BAREMETAL_APP_ICON= stage_native_bundle_locked "$bin"
+        BAREMETAL_APP_ICON= stage_native_bundle_locked "$bin" "$name"
         return $?
       fi
     fi

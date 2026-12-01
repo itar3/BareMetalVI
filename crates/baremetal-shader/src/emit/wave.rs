@@ -565,11 +565,7 @@ fn simulate(insts: &[Inst], end: usize, wave: u32, saved: Value) -> Section {
             else {
                 continue;
             };
-            let l = match *lane {
-                Operand::Const(c) => crate::resource::inline(c),
-                Operand::Literal(x) => Some(x),
-                _ => None,
-            };
+            let l = crate::resource::lane_of(*lane, wave == 64);
             let x = lanes(src, &vec, &uni);
             if let Some(w) = inst.write(Reg::S(code)) {
                 let s = l.and_then(|l| x.get(l as usize).copied());
@@ -761,15 +757,14 @@ fn simulate(insts: &[Inst], end: usize, wave: u32, saved: Value) -> Section {
             ("v_writelane_b32", Some(a)) => {
                 writes = all;
                 let lane = match v.src.get(1) {
-                    Some(&Operand::Const(c)) => crate::resource::inline(c),
-                    Some(&Operand::Literal(x)) => Some(x),
                     Some(&Operand::Scalar { code, .. }) if code != NULL => {
                         inst.read(Reg::S(code)).and_then(|v| match uni.get(&v) {
                             Some(&Sym::K(k)) => Some(k),
                             _ => None,
                         })
                     }
-                    _ => None,
+                    Some(&op) => crate::resource::lane_of(op, wave == 64),
+                    None => None,
                 };
                 match lane.filter(|&l| l < wave) {
                     Some(target) => (0..wave as usize)
@@ -1542,6 +1537,7 @@ mod tests {
                 narrow_waves: false,
                 wave32_host: true,
                 zero_copy_memory: false,
+                volume_uav_range: false,
                 rect_list: false,
                 copy_params: [0; 32],
                 view_marks: false,

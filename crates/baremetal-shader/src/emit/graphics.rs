@@ -227,6 +227,12 @@ fn infer_with(
         }
     }
     expand_constants(&mut layout);
+    let vertex_constant_tail = (stage == HwStage::Vs
+        && baremetal_core::switches::GUESS_VERTEX_CONSTANT_TAIL.on())
+        .then(|| layout.iter().max_by_key(|param| param.user_data))
+        .flatten()
+        .filter(|param| param.root == RootType::Constants)
+        .map(|param| (param.slot, param.user_data));
     let occupied = |layout: &[RootParam], reg: u8| {
         let r = u32::from(reg);
         layout
@@ -344,6 +350,21 @@ fn infer_with(
                 user_data: n,
                 slot: slot as u8,
             });
+        }
+    }
+    if let Some((slot, start)) = vertex_constant_tail {
+        // The metadata gives only the first register of the last constant block. Continue
+        // through consecutive scalar inputs, stopping at a gap or another inferred parameter.
+        // Otherwise the vertex-table fallback reads those constants as zero.
+        let limit = layout.iter().map(|param| param.user_data)
+            .filter(|&reg| reg > start).min().unwrap_or(32).min(32);
+        if let Some(param) = layout.iter_mut().find(|param| {
+            param.slot == slot && param.user_data == start && param.root == RootType::Constants
+        }) {
+            let end = u32::from(start) + param.sgprs;
+            param.sgprs += (end..u32::from(limit))
+                .take_while(|&reg| p.inputs.iter().any(|&(input, _)| input == Reg::S(reg as u8)))
+                .count() as u32;
         }
     }
     let top = p
@@ -1233,6 +1254,28 @@ mod tests {
         assert_eq!(rows(other).1, plain);
     }
 
+    /// A pixel program exporting only blue and alpha (`exp ... compr`, `en = 0xc`) or only alpha
+    /// (`en = 0x8`): the translated `SV_Target0` starts at red and marks only the exported
+    /// channels written. Metal Shader Converter maps a target's output from red onward, so an
+    /// element starting at blue put blue in red and alpha in green
+    /// (`state_tests::a_partial_pixel_export_writes_the_alpha_channel` draws it).
+    #[test]
+    fn a_partial_colour_export_keeps_its_channels() {
+        for (export, sources, written) in [
+            (0xF800_1C0C, 0x0000_0080, 0xC), // exp mrt0, off, off, v0, v0 done compr vm
+            (0xF800_1808, 0x0000_0000, 0x8), // exp mrt0, off, off, off, v0 done vm
+        ] {
+            let code = words(&[0x7E00_02F2, export, sources, ENDPGM]); // v_mov_b32 v0, 1.0
+            let c = container(HwStage::Ps, &code, &[0; 0x10]).unwrap();
+            let dxil = super::super::translate_with(&c, Default::default()).unwrap().dxil;
+            let part = crate::Container::parse(&dxil).unwrap().part(FourCC::OSG1).unwrap().data.to_vec();
+            // One 32-byte element: the mask at 24, the never-written mask at 25.
+            assert_eq!(crate::dxbc::u32_at(&part, 0).unwrap(), 1);
+            let at = crate::dxbc::u32_at(&part, 4).unwrap() as usize;
+            assert_eq!((part[at + 24], part[at + 25]), (0xF, !written & 0xF), "export {export:#x}");
+        }
+    }
+
     /// `v_interp_p1_f32 v2, v0, attr0.x`, `v_interp_p2_f32 v2, v1, attr0.x`, then `exp mrt0` of
     /// v2 in x and `s_endpgm`: a pixel shader of one attribute and one colour.
     fn pixel_code() -> Vec<u8> {
@@ -1411,6 +1454,28 @@ mod tests {
             None,
             "short image"
         );
+    }
+
+    #[test]
+    fn a_guessed_vertex_program_binds_its_trailing_draw_constants() {
+        let code = words(&[
+            0x7E00_020A, // v_mov_b32 v0, s10
+            0x7E02_020B, // v_mov_b32 v1, s11
+            0x7E04_020C, // v_mov_b32 v2, s12
+            0x7E06_020D, // v_mov_b32 v3, s13
+            0x7E08_020F, // v_mov_b32 v4, s15 (a separate live-in after the gap)
+            0xF800_0201, 0x0404_0404, // exp param0, v4, off, off, off
+            0xF800_08CF, 0x0302_0100, // exp pos0, v0, v1, v2, v3 done
+            ENDPGM,
+        ]);
+        let meta = meta_with(&[rec(0, 3, 8, 0), rec(0, 3, 9, 1), rec(2, 0, 10, 2)]);
+        let container = container(HwStage::Vs, &code, &meta).unwrap();
+        let shader = super::super::translate_with(&container, super::super::Options::default()).unwrap();
+        let entries: Vec<_> = shader.user_data.iter()
+            .filter(|arg| arg.root == RootType::Constants)
+            .map(|arg| (arg.slot, arg.index, arg.dword))
+            .collect();
+        assert_eq!(entries, [(2, 10, 0), (2, 11, 1), (2, 12, 2), (2, 13, 3)]);
     }
 
     /// The Series X upscale program reads its b500 root constants as s9, s10 and s12, not s11,
@@ -1755,6 +1820,104 @@ mod tests {
         let c = container(HwStage::Vs, &words(code), &meta_with(&[rec(2, 0, 0, 0)])).unwrap();
         let options = super::super::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
         super::super::translate_with(&c, options)
+    }
+
+    #[test]
+    fn mesh_spill_retry_restores_the_mask_from_both_arms() {
+        const NOP: u32 = 0xBF80_0000;
+        let code = [
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5 (128 mesh threads)
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0xD765_0000, 0x0201_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0xBF06_8008, // s_cmp_eq_u32 s8, 0
+            0xBF85_0006, // s_cbranch_scc1 RIGHT
+            0xBE94_046A, // s_mov_b64 s[20:21], vcc
+            0xD761_000E, 0x0001_0014, // v_writelane_b32 v14, s20, 0
+            0xD761_000E, 0x0001_0415, // v_writelane_b32 v14, s21, 2
+            0xBF82_0008, // s_branch RESTORE
+            0xBE98_046A, // RIGHT: s_mov_b64 s[24:25], vcc
+            0xD761_000E, 0x0001_0018, // v_writelane_b32 v14, s24, 0
+            0xD761_000E, 0x0001_0419, // v_writelane_b32 v14, s25, 2
+            NOP, NOP, NOP, // Room for a write with a literal lane selector.
+            0xD760_0014, 0x0001_010E, // RESTORE: v_readlane_b32 s20, v14, 0
+            0xD760_0015, 0x0001_050E, // v_readlane_b32 s21, v14, 2
+            0xBF06_8108, // s_cmp_eq_u32 s8, 1
+            0xBF85_0002, // s_cbranch_scc1 JOIN
+            0xD4C4_0014, 0x0002_0089, // v_cmp_gt_u32 s[20:21], 9, v0
+            0xD501_0001, 0x0051_0280, // JOIN: v_cndmask_b32 v1, 0, 1, s[20:21]
+            0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ];
+        let emit = |code: &[u32], enabled| {
+            let previous = super::super::PROVE_MESH_SPILL_COPIES.replace(Some(enabled));
+            let result = mesh(code);
+            super::super::PROVE_MESH_SPILL_COPIES.set(previous);
+            result
+        };
+        let err = emit(&code, false).unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderError::Unsupported { what: super::super::UNMADE_MASK_JOIN, .. }
+        ), "{err}");
+        let restored = emit(&code, true).unwrap();
+
+        let mut direct = code;
+        direct[10] = 0x0001_006A; // Spill vcc_lo directly in both arms.
+        direct[12] = 0x0001_046B; // Spill vcc_hi directly in both arms.
+        direct[16] = direct[10];
+        direct[18] = direct[12];
+        assert_eq!(restored.dxil, emit(&direct, false).unwrap().dxil);
+
+        for lane in [64, 66] {
+            let mut overwritten = code;
+            overwritten[19..22].copy_from_slice(&[0xD761_000E, 0x0001_FE81, lane]);
+            assert!(matches!(
+                emit(&overwritten, true),
+                Err(ShaderError::Unsupported { what: super::super::UNMADE_MASK_JOIN, .. })
+            ), "selector {lane}");
+        }
+
+        let mut dynamic = code;
+        dynamic[19..22].copy_from_slice(&[0xD761_000E, 0x0000_1081, NOP]); // Lane selector s8.
+        assert!(emit(&dynamic, true).is_err());
+
+        let mut wave32 = code;
+        wave32[0] = 0xBEFE_0381; // s_mov_b32 exec_lo, 1
+        wave32[2] = 0xBEFE_03C1; // s_mov_b32 exec_lo, -1
+        wave32[8] = 0xBE94_036A; // s_mov_b32 s20, vcc_lo
+        wave32[14] = 0xBE98_036A; // s_mov_b32 s24, vcc_lo
+        for first in [11, 17, 24] {
+            wave32[first..first + 2].fill(NOP); // No high dword on Wave32.
+        }
+        let err = emit(&wave32, false).unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderError::Unsupported { what: super::super::UNMADE_MASK_JOIN, .. }
+        ), "{err}");
+        assert_eq!(emit(&wave32, true).unwrap_err(), err);
+
+        let mut pixel = code[..27].to_vec();
+        pixel[..5].fill(NOP);
+        pixel.extend([
+            0xD4C4_0014, 0x0002_0089, // v_cmp_gt_u32 s20, 9, v0
+            0xD501_0001, 0x0051_0280, // v_cndmask_b32 v1, 0, 1, s20
+            0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            ENDPGM,
+        ]);
+        let pixel = container(HwStage::Ps, &words(&pixel), &meta_with(&[rec(2, 0, 8, 0)])).unwrap();
+        let c = crate::Container::parse(&pixel).unwrap();
+        let native = program(c.part(FourCC::ACCC).unwrap().data).unwrap();
+        assert_eq!(native.stage, HwStage::Ps);
+        assert!(native.wave64);
+        let previous = super::super::PROVE_MESH_SPILL_COPIES.replace(Some(false));
+        let off = super::super::translate(&pixel).map(|shader| shader.dxil);
+        super::super::PROVE_MESH_SPILL_COPIES.set(Some(true));
+        let on = super::super::translate(&pixel).map(|shader| shader.dxil);
+        super::super::PROVE_MESH_SPILL_COPIES.set(previous);
+        assert!(off == on, "pixel output must be independent of the mesh retry");
     }
 
     #[test]

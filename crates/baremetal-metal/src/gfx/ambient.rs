@@ -144,7 +144,7 @@ fn pass_image(stage: AmbientStage, image: &Texture) -> Result<RawTexture, String
         {
             return Ok(texture.clone());
         }
-        AmbientStage::Air
+        AmbientStage::Air | AmbientStage::Alpha
             if texture.textureType() == MTLTextureType::Type3D
                 && format == MTLPixelFormat::RG11B10Float => {}
         AmbientStage::Raise | AmbientStage::Hold
@@ -229,6 +229,7 @@ impl Metal {
             ],
             AmbientStage::Raise => &[("raise_light", grid, [8, 8, 1])],
             AmbientStage::Air => &[("bound_air", grid, [8, 8, 2])],
+            AmbientStage::Alpha => &[("scale_alpha_light", grid, [8, 8, 2])],
             AmbientStage::Hold => &[("hold_reflections", grid, [8, 8, 1])],
         };
         let pipelines = steps
@@ -244,6 +245,7 @@ impl Metal {
         let dummy = ambient.dummy(self)?;
         let mut constants = pass.constants;
         let data: &[u32] = match &mut constants {
+            AmbientConstants::VolumeScale(words) => words,
             AmbientConstants::Estimate(words) => {
                 words[7..9].copy_from_slice(&dims);
                 words[9] = u32::from(depth.is_none());
@@ -345,6 +347,34 @@ mod tests {
     fn unpack(pixel: u32) -> [f32; 3] {
         let scale = 2.0f32.powi((pixel >> 27) as i32 - 24);
         [0, 9, 18].map(|shift| ((pixel >> shift) & 511) as f32 * scale)
+    }
+
+    #[test]
+    fn alpha_light_scales_and_clears_the_entire_volume() {
+        let metal = Metal::new().unwrap();
+        let image = texture(&metal, Format::Rg11b10Float, TexDim::D3);
+        let white = 0x781e03c0u32.to_le_bytes();
+        metal.upload_texture(&image, 0, 0, &white.repeat(8 * 8 * 2), 32, 256);
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        for (serial, scale, expected) in [(1, 0.25f32, 0x681a0340u32), (2, 0.0f32, 0)] {
+            let pass = AmbientPass {
+                stage: AmbientStage::Alpha,
+                image: image.clone(),
+                depth: None,
+                constants: AmbientConstants::VolumeScale([scale.to_bits()]),
+                gather: false,
+            };
+            metal.submit_passes(&queue, &PassSubmission {
+                waits: &[],
+                passes: &[Pass::Ambient(&pass)],
+                signals: &[(&fence, serial)],
+            }).unwrap();
+            assert!(metal.wait(&fence, serial, 5_000));
+            let mut bytes = vec![0; 8 * 8 * 2 * 4];
+            metal.read_texture(&image, 0, 0, &mut bytes, 32, 256);
+            assert_eq!(bytes, expected.to_le_bytes().repeat(8 * 8 * 2));
+        }
     }
 
     #[test]

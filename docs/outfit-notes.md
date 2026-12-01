@@ -1,6 +1,6 @@
 # The opening cutscene's outfit and black faces: textures the GPU makes at run time (28 November 2026)
 
-Follows "The opening cutscene's outfit" in `native-host.md`. The fault: in the diner cutscene
+See [the opening cutscene's outfit](native-host-textures.md#the-opening-cutscenes-outfit-placed-copies-that-are-nulled-or-late-27-november-2026) for the earlier investigation. The fault: in the diner cutscene
 the player character wears the prison top (same garment, only the albedo differs), a waitress's head is black
 with its outlines visible, some materials come out exactly black from run to run. NOT FIXED: the
 switches below are off by default and no game run has judged them yet.
@@ -42,14 +42,16 @@ are the `Mip0` variants: the copies write level 0.
   cannot tell which entries it reads, and covered-clear (`BAREMETAL_COVERED_CLEAR`, default on) or
   the texture budget may have left those entries null (exact black in O1).
 
+## Copies that need every level
+
+Run T1 on 2026-11-27 recovered eyes and hair after enabling full-level copies.
+When a GPU copy needs a missing mip level, `Title::full_levels` remakes the host texture with every level.
+The host replaces every key and descriptor for the old texture.
+The next submission fills the replacement from title memory before the copy runs.
+If the GPU already wrote to the texture, the host skips and logs the copy because title memory lacks the latest contents.
+
 ## The switches (each `=1`; read once; logged as "texture switches on")
 
-* `BAREMETAL_COPY_FULL` (ON by default since run T1, 2026-11-27: faces with eyes and hair; `=0`
-  turns it off): a GPU copy to or from a level its host texture was made without gives
-  that texture every level (`Title::full_levels`): a new host texture under every key that
-  showed the old one, entries written again, filled from title memory at the next submission,
-  before the copy runs. Not for a texture the GPU wrote already (its levels are not in title
-  memory): that copy is still skipped and logged.
 * `BAREMETAL_PLACED_SHARE`: a placed view over the memory of a texture the GPU writes shows that
   texture when one host texture can show both (same format or its sRGB partner; Metal aborts on
   a block-compressed view of another compression, as pragya's #499 found on D3DMetal), whichever

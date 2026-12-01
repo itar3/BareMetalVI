@@ -74,6 +74,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         narrow_waves: false,
         wave32_host: false,
         zero_copy_memory: false,
+        volume_uav_range: false,
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,

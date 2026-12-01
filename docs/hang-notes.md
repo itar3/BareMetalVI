@@ -1,6 +1,6 @@
 # GPU hangs as the opening cutscene starts (notes, 2026-11-28)
 
-Status: open. This file collects what is known; `docs/native-host.md` is at its size limit.
+Status: open. This file collects current findings alongside the [frozen native host notes](native-host.md).
 
 ## The symptom
 

@@ -689,14 +689,31 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+#[cfg(target_os = "macos")]
+fn native_barrier_orders(b: &Barrier, elide_read_only: bool) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    // D3D12_RESOURCE_STATES: vertex/constant, index, depth, shader resource,
+    // indirect argument, copy source and resolve source.
+    const READ_ONLY: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000;
+    if b.kind != 0 {
+        return true;
+    }
+    if b.flags & BEGIN_ONLY != 0 {
+        return false;
+    }
+    let read_only = |state: u32| state != 0 && state & !READ_ONLY == 0;
+    !elide_read_only || b.flags != 0 || !read_only((b.second >> 32) as u32) || !read_only(b.last as u32)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(target_os = "macos")]
     if count > 0 && !barriers.is_null() {
-        const BEGIN_ONLY: u32 = 1;
+        static ELIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let elide = *ELIDE.get_or_init(|| baremetal_core::switches::BARRIER_LEGACY_READ_ONLY.on());
         // SAFETY: the title passes `count` barriers.
         let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        if slice.iter().any(|b| !(b.kind == 0 && b.flags & BEGIN_ONLY != 0)) {
+        if slice.iter().any(|b| native_barrier_orders(b, elide)) {
             crate::native::glue::barrier(this);
         }
     }
@@ -1914,7 +1931,7 @@ mod state {
 /// On the native host: the calls it runs are recorded, the rest is ignored.
 #[cfg(target_os = "macos")]
 mod state {
-    use super::This;
+    use super::{Rect, This};
     use crate::native::glue;
 
     /// `count` items at `items`, or none.
@@ -1931,19 +1948,18 @@ mod state {
 
     /// `ClearUnorderedAccessViewUint(GPU handle, CPU handle, resource, values, rectangle
     /// count, rectangles)`: the view the title made at the CPU handle, cleared to the values.
-    /// shortcut: the whole view, whatever the rectangles.
     pub(super) extern "system" fn clear_unordered_uint(
         this: This,
         _gpu: u64,
         cpu: u64,
         _resource: This,
         values: *const [u32; 4],
-        _count: u32,
-        _rects: *const u8,
+        count: u32,
+        rects: *const Rect,
     ) {
         // SAFETY: the title passes four values (null is tolerated).
         if let Some(&values) = unsafe { values.as_ref() } {
-            crate::native::glue::clear_unordered(this, cpu, values, false);
+            crate::native::glue::clear_unordered(this, cpu, values, false, items(rects, count));
         }
     }
 
@@ -1954,12 +1970,12 @@ mod state {
         cpu: u64,
         _resource: This,
         values: *const [u32; 4],
-        _count: u32,
-        _rects: *const u8,
+        count: u32,
+        rects: *const Rect,
     ) {
         // SAFETY: as above.
         if let Some(&values) = unsafe { values.as_ref() } {
-            crate::native::glue::clear_unordered(this, cpu, values, true);
+            crate::native::glue::clear_unordered(this, cpu, values, true, items(rects, count));
         }
     }
 
@@ -2544,18 +2560,22 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 59 { slot + 2 } else { slot }
 }
 
+extern "system" fn sample_mask_x(_this: This, _mask: u64) {
+    #[cfg(target_os = "macos")]
+    crate::native::glue::sample_mask(_this, _mask);
+}
+
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
 /// called from the title's state flush with its result unused: the GDK reference's
 /// OMSetSampleMaskX, a quad sample mask.
-/// shortcut: the sample mask is ignored.
 /// Guess: in the 2026.10 reference Barrier is 0x488 and AllocateFromCommandAllocatorX 0x498, one
 /// slot before where the title calls them (0x490, 0x4a0). So the title's layout has one method
 /// more between OMSetSampleMaskX (0x470) and Barrier, and its OMSetFrontAndBackStencilRef would
 /// be 0x498 (not bound: a call to it logs as a missing method).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2726,7 +2746,7 @@ mod tests {
                 for (view, count, rectangles, expected) in [
                     (Some([20, view_dimension, 0, 0, 0, 0]), 1, &rect as *const Rect, false),
                     (Some([20, view_dimension, 0, 0, 0, 0]), 1, null.cast(), false),
-                    (Some([20, view_dimension, 0, 1, 0, 0]), 0, null.cast(), false),
+                    (Some([20, view_dimension, 0, 1, 0, 0]), 0, null.cast(), supported),
                     (Some([20, view_dimension + 1, 0, 0, 1, 1]), 0, null.cast(), false),
                     (Some([20, 0, 0, 0, 0, 0]), 0, null.cast(), false),
                     (Some([20, view_dimension, 0, 0, 0, 0]), 0, &rect as *const Rect, supported),
@@ -2938,6 +2958,23 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn optional_legacy_barrier_elision_keeps_hazards_and_split_ends() {
+        let read = Barrier { kind: 0, flags: 0, first: std::ptr::null(), second: 0x82u64 << 32, last: 0x200 };
+        assert!(native_barrier_orders(&read, false));
+        assert!(!native_barrier_orders(&read, true));
+        for flags in [1, 2, 4] {
+            assert_eq!(native_barrier_orders(&Barrier { flags, ..read }, true), flags != 1);
+        }
+        for state in [0, 4, 8, 0x10, 0x100, 0x400, 0x1000, 0x400000, 0x80000000] {
+            assert!(native_barrier_orders(&Barrier { last: state, ..read }, true));
+            assert!(native_barrier_orders(&Barrier { second: state << 32, ..read }, true));
+        }
+        assert!(native_barrier_orders(&Barrier { kind: 1, ..read }, true));
+        assert!(native_barrier_orders(&UAV_BARRIER, true));
     }
 
     #[cfg(target_os = "macos")]

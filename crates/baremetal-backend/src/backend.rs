@@ -13,8 +13,24 @@ pub struct RootArgs(pub Vec<u8>);
 
 impl RootArgs {
     pub fn constants(mut self, words: &[u32]) -> Self {
-        words.iter().for_each(|w| self.0.extend(w.to_le_bytes()));
+        self.0.reserve(words.len() * 4);
+        words.iter().for_each(|w| self.0.extend_from_slice(&w.to_le_bytes()));
         self
+    }
+
+    /// Appends `dwords` zeroed root-constant dwords and returns their byte offset, for a caller
+    /// that writes them in place with [`Self::set_dword`] (no scratch vector, no second copy).
+    pub fn zeroed_dwords(&mut self, dwords: usize) -> usize {
+        let at = self.0.len();
+        self.0.resize(at + dwords * 4, 0);
+        at
+    }
+
+    /// Writes dword `index` of the block [`Self::zeroed_dwords`] put at byte offset `at`.
+    /// Panics if `index` lies past the end of the arguments.
+    pub fn set_dword(&mut self, at: usize, index: usize, value: u32) {
+        let from = at + index * 4;
+        self.0[from..from + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     /// A root view (SRV, UAV or CBV): a GPU address, 8-byte aligned.
