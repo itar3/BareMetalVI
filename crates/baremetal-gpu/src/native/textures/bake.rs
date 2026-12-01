@@ -686,7 +686,19 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
         let mut missed_segs = 0u64;
         let (mut scanned, mut skipped, mut missed) = (0u64, 0u64, 0u64);
-        for list in &held {
+        let (mut races, mut twice_segs, mut twice_missed) = (0u64, 0u64, 0u64);
+        for (n, list) in held.iter().enumerate() {
+            // Verify only: two scans back to back, independent of the cache, tell a title writing
+            // under us (they differ) from a stale cache.
+            if verify && n % 16 == 0 {
+                let set = |f: HeapFound<B>| -> std::collections::BTreeSet<(u64, usize)> {
+                    f.iter().flat_map(|(h, ix, ..)| ix.iter().map(|&i| (h.start, i))).collect()
+                };
+                let (a, b) = (set(self.fresh_found(list).0), set(self.fresh_found(list).0));
+                let d = a.symmetric_difference(&b).count() as u64;
+                twice_segs += u64::from(d != 0);
+                twice_missed += d;
+            }
             let key = Rc::as_ptr(list) as usize;
             // Kept only while its table records and buffer bytes still hash as they did.
             let hit = match cache.get(&key).filter(|e| serial.saturating_sub(e.1) <= age) {
@@ -719,7 +731,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         missed_segs += 1;
                         let entry = cache.get_mut(&key).expect("hit came from the cache");
                         entry.5 += 1;
-                        self.warn_held_miss(list, seg_missed, serial - entry.1, entry.5, &entry.4, &fresh_bufs);
+                        let (race, settled) = self.held_race(&entry.4, &fresh_bufs, &hashed, &mut scratch);
+                        races += u64::from(race);
+                        self.warn_held_miss(list, seg_missed, serial - entry.1, entry.5, &entry.4, &fresh_bufs, race, settled);
                     }
                 }
                 continue;
@@ -738,6 +752,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             ft::count(Metric::BakeHeldChanged, changed);
             ft::count(Metric::BakeSkipMissed, missed);
             ft::count(Metric::BakeHeldMissedSegs, missed_segs);
+            ft::count(Metric::BakeHeldRace, races);
+            ft::count(Metric::BakeHeldTwiceDiffers, twice_segs);
+            ft::count(Metric::BakeHeldTwiceMissed, twice_missed);
         }
         if missed != 0 {
             tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE or BAREMETAL_BAKE_HELD_ONCE: a skipped held segment would have missed textures");
@@ -789,10 +806,24 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         })
     }
 
+    /// `verify` only: whether a buffer that differs from the cache had read equal to it in
+    /// `held_unchanged` (`hashed`, one read per submission) yet differs in the fresh scan, so it
+    /// changed between the two reads; and whether a third read, taken now, matches the fresh one.
+    fn held_race(&self, cached: &[BufRec], fresh: &[BufRec], hashed: &HashMap<(u64, usize, bool), u64, FxBuild>, scratch: &mut Vec<u8>) -> (bool, bool) {
+        let memory = self.host.memory();
+        let (mut race, mut settled) = (false, true);
+        for f in fresh {
+            let Some(old) = cached.iter().find(|c| c.addr == f.addr && c.len == f.len).filter(|c| c.hash != f.hash) else { continue };
+            race |= hashed.get(&(f.addr, f.len, f.fallback)) == Some(&old.hash);
+            settled &= read_buffer(&memory, scratch, f.addr, f.len, f.fallback, true).1 == f.hash;
+        }
+        (race, settled)
+    }
+
     /// `verify` only: why a cached segment scan lacked `missed` indices, rate limited.
     /// A held segment is built once per submission and run once, so it has no execute count: it
     /// waits on fences or memory values, and `age` is how many submissions it has waited.
-    fn warn_held_miss(&self, list: &NativeList<B>, missed: u64, age: u64, misses: u32, cached: &[BufRec], fresh: &[BufRec]) {
+    fn warn_held_miss(&self, list: &NativeList<B>, missed: u64, age: u64, misses: u32, cached: &[BufRec], fresh: &[BufRec], race: bool, settled: bool) {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Relaxed);
         if n >= 64 && !n.is_power_of_two() {
@@ -825,6 +856,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             indirect_draws = indirect,
             buffers = fresh.len(),
             changed_buffers = diff.len(),
+            race,
+            rehash_matches_fresh = settled,
             changed = ?diff.iter().take(6).collect::<Vec<_>>(),
             n = n + 1,
             "BAREMETAL_BAKE_HELD_ONCE=verify: a held segment's cached scan lacked textures; its buffers changed"
