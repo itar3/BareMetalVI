@@ -1754,3 +1754,108 @@ mod tests {
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
     }
 }
+
+/// [`GpuAddressing::words`] slots: what [`Layout::offset`] reads for one subresource, for a GPU
+/// kernel that computes the same addresses (the GPU texture sync, `BAREMETAL_GPU_TEXTURE_SYNC`).
+pub mod gpu_words {
+    pub const KIND: usize = 0;
+    pub const BLOCK_W: usize = 1;
+    pub const BLOCK_H: usize = 2;
+    pub const BLOCK_D: usize = 3;
+    pub const ALIGN_LOG2: usize = 4;
+    pub const THICK: usize = 5;
+    pub const PITCH: usize = 6;
+    pub const WIDTH: usize = 7;
+    pub const HEIGHT: usize = 8;
+    pub const DEPTH: usize = 9;
+    pub const TAIL_X: usize = 10;
+    pub const TAIL_Y: usize = 11;
+    pub const ELEMENT_BYTES: usize = 12;
+    pub const PIPE_BANK: usize = 13;
+    pub const SLICE_SIZE_LO: usize = 14;
+    pub const SLICE_SIZE_HI: usize = 15;
+    pub const MIP_OFFSET_LO: usize = 16;
+    pub const MIP_OFFSET_HI: usize = 17;
+    pub const TABLE_X: usize = 18;
+    pub const TABLE_Y: usize = 19;
+    pub const TABLE_Z: usize = 20;
+    pub const FIRST_Z: usize = 21;
+    /// Filled by the caller: the linear rows' and depth slices' pitch in bytes.
+    pub const ROW_PITCH: usize = 22;
+    pub const DEPTH_PITCH: usize = 23;
+    pub const COUNT: usize = 24;
+    /// [`KIND`] values.
+    pub const LINEAR: u32 = 0;
+    pub const XOR: u32 = 1;
+    pub const PATTERN: u32 = 2;
+}
+
+/// One subresource's addressing as plain data ([`Layout::gpu_addressing`]): [`gpu_words`] slots and the
+/// tables they index (an XOR mode's x, y and z tables, or a standard mode's three patterns).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuAddressing {
+    pub words: [u32; gpu_words::COUNT],
+    pub tables: Vec<u32>,
+}
+
+impl Layout {
+    /// What [`Layout::offset`] reads for mip `mip` of array slice `slice` (3D: every depth slice of
+    /// the mip, `slice` 0), so a GPU kernel can compute the same addresses from the same tables;
+    /// `None` where `offset` fails (not addressable, no such mip or slice). The kernel computes,
+    /// for element (x, y, z) with z = FIRST_Z + its depth index: the slice base
+    /// `slice_size * (thick ? z / bd : z) + mip offset`, then for an XOR mode
+    /// `(blocks << ALIGN_LOG2) + (x[x' & 4095] ^ y[y' & 4095] ^ z[z & 511] ^ PIPE_BANK)`, for LINEAR
+    /// `(y * PITCH + x) * ELEMENT_BYTES`, else the row and column patterns, x' and y' being shifted by
+    /// the tail position: [`Layout::offset`]'s steps.
+    pub fn gpu_addressing(&self, mip: u32, slice: u32) -> Option<GpuAddressing> {
+        use gpu_words as w;
+        let m = self.mips.get(mip as usize)?;
+        if !self.addressable() {
+            return None;
+        }
+        let tex3d = self.desc.dimension == Dimension::Tex3d;
+        if !tex3d && slice >= self.slices {
+            return None;
+        }
+        let mut words = [0u32; w::COUNT];
+        let mut tables = Vec::new();
+        let mut put = |t: &[u32], at: usize, words: &mut [u32; w::COUNT]| {
+            words[at] = tables.len() as u32;
+            tables.extend_from_slice(t);
+        };
+        if let Some(xor) = &self.xor {
+            words[w::KIND] = w::XOR;
+            put(&xor.x, w::TABLE_X, &mut words);
+            put(&xor.y, w::TABLE_Y, &mut words);
+            put(&xor.z, w::TABLE_Z, &mut words);
+            words[w::PIPE_BANK] = xor.pipe_bank;
+        } else if self.desc.swizzle == Swizzle::LINEAR {
+            words[w::KIND] = w::LINEAR;
+        } else {
+            words[w::KIND] = w::PATTERN;
+            put(&self.pattern[0], w::TABLE_X, &mut words);
+            put(&self.pattern[1], w::TABLE_Y, &mut words);
+            put(&self.pattern[2], w::TABLE_Z, &mut words);
+        }
+        let [bw, bh, bd] = self.block;
+        let (tx, ty) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        words[w::BLOCK_W] = bw;
+        words[w::BLOCK_H] = bh;
+        words[w::BLOCK_D] = bd;
+        words[w::ALIGN_LOG2] = self.alignment.trailing_zeros();
+        words[w::THICK] = u32::from(self.thick);
+        words[w::PITCH] = m.pitch;
+        words[w::WIDTH] = m.width;
+        words[w::HEIGHT] = m.height;
+        words[w::DEPTH] = if tex3d { m.depth } else { 1 };
+        words[w::TAIL_X] = tx;
+        words[w::TAIL_Y] = ty;
+        words[w::ELEMENT_BYTES] = self.desc.element_bytes;
+        words[w::SLICE_SIZE_LO] = self.slice_size as u32;
+        words[w::SLICE_SIZE_HI] = (self.slice_size >> 32) as u32;
+        words[w::MIP_OFFSET_LO] = m.offset as u32;
+        words[w::MIP_OFFSET_HI] = (m.offset >> 32) as u32;
+        words[w::FIRST_Z] = if tex3d { 0 } else { slice };
+        Some(GpuAddressing { words, tables })
+    }
+}

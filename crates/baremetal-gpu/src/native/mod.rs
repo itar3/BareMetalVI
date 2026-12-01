@@ -166,6 +166,8 @@ pub fn readable(at: u64, len: u64) -> bool {
 mod tests;
 
 #[cfg(test)]
+mod detile_gpu_tests;
+#[cfg(test)]
 mod vertex_tests;
 
 #[cfg(all(test, target_os = "macos"))]
