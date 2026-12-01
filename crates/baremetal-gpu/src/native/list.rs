@@ -540,16 +540,43 @@ pub struct Binding {
     pub rect_strip: bool,
 }
 
-/// One raw buffer dword that a translated stage uses as a sampled texture index.
+/// One raw buffer dword that a translated stage uses as a sampled texture index: entry `entry`
+/// past root table `table` names the buffer, and the dword is at
+/// `(base & mask) + byte_offset + slot * stride` for each slot below `slots` (one slot when
+/// `stride` is 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StageTextureIndex {
     pub table: u8,
     pub entry: u32,
-    pub constants: u8,
-    pub dword: u32,
+    pub base: IndexBase,
     pub mask: u32,
     pub byte_offset: u32,
+    pub stride: u32,
+    pub slots: u32,
 }
+
+/// Where the variable part of a [`StageTextureIndex`]'s byte offset comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IndexBase {
+    /// None: the offset is a constant.
+    None,
+    /// Dword `dword` of root constants `slot`.
+    Constants { slot: u8, dword: u32 },
+    /// The dword at byte `byte` of the buffer that entry `entry` past root table `table` names
+    /// (a per-object block offset the title's CPU writes, #230).
+    TableWord { table: u8, entry: u32, byte: u32 },
+}
+
+impl IndexBase {
+    /// The shape `TABLE_TEXTURE_INDICES` followed before `BAREMETAL_TEXTURE_INDEX_SHAPES`.
+    pub fn is_root_constant(&self) -> bool {
+        matches!(self, IndexBase::Constants { .. })
+    }
+}
+
+/// Slots prepared for a per-slot stride whose slot the analysis cannot bound. A guess (#230): the
+/// character programs index 16-byte material slots, seen up to slot 8 past their base.
+pub const INDEX_STRIDE_SLOTS: u32 = 16;
 
 /// One statically bounded resource-heap access of a translated shader stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -735,6 +762,11 @@ fn dedup_stage_elems(elems: &mut Vec<StageHeapElem>) {
     });
 }
 
+thread_local! {
+    /// Local diagnostic (`BAREMETAL_DIAG_TEXINDEX`): sampled heap indices the matcher refused.
+    pub(crate) static DIAG_TEXINDEX: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn scan_dxil_info(
     bc: &[u8],
     user_data: &[baremetal_shader::emit::UserData],
@@ -751,7 +783,7 @@ fn scan_dxil_info(
         Bind,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum Node {
         Other,
         UserCbv,
@@ -768,6 +800,9 @@ fn scan_dxil_info(
         PairIndex,
         Add(u32, u32),
         Sub(u32, u32),
+        Mul(u32, u32),
+        Or(u32, u32),
+        Bin(u64),
         LShr(u32, u32),
         Shl(u32, u32),
         And(u32, u32),
@@ -1073,10 +1108,12 @@ fn scan_dxil_info(
                                             let node = match ops[2] {
                                                 0 => Node::Add(a, b),
                                                 1 => Node::Sub(a, b),
+                                                2 => Node::Mul(a, b),
                                                 7 => Node::Shl(a, b),
                                                 8 => Node::LShr(a, b),
                                                 10 => Node::And(a, b),
-                                                _ => Node::Other,
+                                                11 => Node::Or(a, b),
+                                                op => Node::Bin(op),
                                             };
                                             nodes.push(node);
                                             inst_id += 1;
@@ -1455,14 +1492,8 @@ fn scan_dxil_info(
                         }
                         // Recognize the translated raw dword load and 32-byte resource-heap
                         // index. Reject offsets that depend on lane values or additional data.
-                        let loaded_texture = |index| -> Option<StageTextureIndex> {
-                            let Node::LShr(address, shift) = node_of(index)? else { return None };
-                            let (shifted, add) = strip_adds(address, node_of, constant)?;
-                            let Node::Shl(word, up) = node_of(shifted)? else { return None };
-                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
-                                return None;
-                            }
-                            let Node::RawBits { index, offset } = node_of(word)? else { return None };
+                        // A raw load's 32-byte resource-heap index as (root table, entry past it).
+                        let table_entry = |index: u32| -> Option<(u8, u32)> {
                             let Node::LShr(table_byte, table_shift) = node_of(skip_null_guard(index))? else {
                                 return None;
                             };
@@ -1475,23 +1506,134 @@ fn scan_dxil_info(
                             if !table_offset.is_multiple_of(32) || (table_offset as i32) < 0 {
                                 return None;
                             }
-                            let (base, byte_offset) = strip_adds(offset, node_of, constant)?;
-                            let (base, mask) = match node_of(base)? {
-                                Node::And(a, b) if constant(b) == Some(!3) => (a, !3),
-                                Node::And(a, b) if constant(a) == Some(!3) => (b, !3),
-                                Node::UserDword(_) => (base, u32::MAX),
-                                _ => return None,
+                            Some((table, table_offset >> 5))
+                        };
+                        // The terms of a sum: its constants added up, the rest listed.
+                        fn add_terms(
+                            v: u32,
+                            node: &dyn Fn(u32) -> Option<Node>,
+                            constant: &dyn Fn(u32) -> Option<u32>,
+                            terms: &mut Vec<u32>,
+                            sum: &mut u32,
+                            depth: u32,
+                        ) -> bool {
+                            if let Some(k) = constant(v) {
+                                *sum = sum.wrapping_add(k);
+                                return true;
+                            }
+                            if depth > 16 || terms.len() > 4 {
+                                return false;
+                            }
+                            match node(v) {
+                                Some(Node::Add(a, b)) => {
+                                    add_terms(a, node, constant, terms, sum, depth + 1)
+                                        && add_terms(b, node, constant, terms, sum, depth + 1)
+                                }
+                                _ => {
+                                    terms.push(v);
+                                    true
+                                }
+                            }
+                        }
+                        // `x << k` (or a phi of such terms with one k): a per-slot stride of 2^k.
+                        let stride_of = |v: u32| -> Option<u32> {
+                            let shift = |v: u32| match node_of(v)? {
+                                Node::Shl(_, k) => constant(k).filter(|k| (2..=8).contains(k)),
+                                _ => None,
                             };
-                            let Node::UserDword(ud_idx) = node_of(base)? else { return None };
-                            let data = user_data.iter().find(|u| u.index == ud_idx && u.root == RootType::Constants)?;
-                            Some(StageTextureIndex {
-                                table,
-                                entry: table_offset >> 5,
-                                constants: data.slot,
-                                dword: data.dword,
-                                mask,
-                                byte_offset,
-                            })
+                            match node_of(v)? {
+                                Node::Phi(start, n) if n > 0 => {
+                                    let args = &phi_args[start as usize..start as usize + usize::from(n)];
+                                    let first = shift(args[0])?;
+                                    args.iter().all(|&a| shift(a) == Some(first)).then_some(1 << first)
+                                }
+                                _ => shift(v).map(|k| 1 << k),
+                            }
+                        };
+                        // The offset's variable base: a draw constant or a word of a table buffer.
+                        let base_of = |v: u32| -> Option<(IndexBase, u32)> {
+                            let (v, mask) = match node_of(v)? {
+                                Node::And(a, b) => match (constant(a), constant(b)) {
+                                    (_, Some(m)) => (a, m),
+                                    (Some(m), None) => (b, m),
+                                    (None, None) => return None,
+                                },
+                                _ => (v, u32::MAX),
+                            };
+                            match node_of(v)? {
+                                Node::UserDword(ud_idx) => {
+                                    let data = user_data.iter().find(|u| u.index == ud_idx && u.root == RootType::Constants)?;
+                                    Some((IndexBase::Constants { slot: data.slot, dword: data.dword }, mask))
+                                }
+                                Node::RawBits { index, offset } | Node::RawWord { index, offset } => {
+                                    let byte = constant(offset)?;
+                                    let (table, entry) = table_entry(index)?;
+                                    byte.is_multiple_of(4).then_some((IndexBase::TableWord { table, entry, byte }, mask))
+                                }
+                                _ => None,
+                            }
+                        };
+                        // Recognize the translated raw dword load and 32-byte resource-heap
+                        // index. Reject offsets that depend on lane values or additional data,
+                        // except one base and one per-slot stride (`IndexBase`).
+                        // One raw dword load of a texture index: its buffer and its byte offset.
+                        let one_load = |word: u32| -> Option<StageTextureIndex> {
+                            let Node::RawBits { index, offset } = node_of(word)? else { return None };
+                            let (table, entry) = table_entry(index)?;
+                            let (mut terms, mut byte_offset) = (Vec::new(), 0u32);
+                            if !add_terms(offset, &node_of, &constant, &mut terms, &mut byte_offset, 0) {
+                                return None;
+                            }
+                            let (mut base, mut mask, mut stride) = (IndexBase::None, u32::MAX, 0);
+                            for t in terms {
+                                // `c | x << k` with c below 2^k adds c: a dword inside a slot.
+                                let (t, inside) = match node_of(t) {
+                                    Some(Node::Or(a, b)) => match (constant(a), constant(b)) {
+                                        (Some(c), None) => (b, c),
+                                        (None, Some(c)) => (a, c),
+                                        _ => return None,
+                                    },
+                                    _ => (t, 0),
+                                };
+                                if stride == 0 && let Some(s) = stride_of(t).filter(|&s| inside < s) {
+                                    stride = s;
+                                    byte_offset = byte_offset.wrapping_add(inside);
+                                } else if inside == 0 && base == IndexBase::None && let Some((b, m)) = base_of(t) {
+                                    (base, mask) = (b, m);
+                                } else {
+                                    return None;
+                                }
+                            }
+                            let slots = if stride == 0 { 1 } else { INDEX_STRIDE_SLOTS };
+                            Some(StageTextureIndex { table, entry, base, mask, byte_offset, stride, slots })
+                        };
+                        // The loaded words a select tree chooses from (each slot's word, or a
+                        // loaded handle and another value): every one that is a load.
+                        fn select_leaves(v: u32, node: &dyn Fn(u32) -> Option<Node>, out: &mut Vec<u32>, depth: u32) {
+                            match node(v) {
+                                Some(Node::Select(t, f)) if depth < 24 && out.len() < 32 => {
+                                    select_leaves(t, node, out, depth + 1);
+                                    select_leaves(f, node, out, depth + 1);
+                                }
+                                _ => out.push(v),
+                            }
+                        }
+                        let loaded_texture = |index| -> Vec<StageTextureIndex> {
+                            let mut found = Vec::new();
+                            let Some(Node::LShr(address, shift)) = node_of(index) else { return found };
+                            let Some((shifted, add)) = strip_adds(address, node_of, constant) else { return found };
+                            if add != 0 || constant(shift) != Some(5) {
+                                return found;
+                            }
+                            let (mut outer, mut words) = (Vec::new(), Vec::new());
+                            select_leaves(shifted, &node_of, &mut outer, 0);
+                            for v in outer {
+                                if let Some(Node::Shl(word, up)) = node_of(v) && constant(up) == Some(5) {
+                                    select_leaves(word, &node_of, &mut words, 0);
+                                }
+                            }
+                            found.extend(words.into_iter().filter_map(one_load));
+                            found
                         };
                         let mut visiting = Vec::new();
                         let mut seen = Vec::new();
@@ -1499,8 +1641,50 @@ fn scan_dxil_info(
                         for handle in heap_handles {
                             let writes = !handle.annotated || handle.writes;
                             let idx_id = skip_null_guard(handle.index);
-                            if handle.sampled && !writes && let Some(source) = loaded_texture(idx_id) {
-                                texture_indices.push(source);
+                            if handle.sampled && !writes {
+                                let sources = loaded_texture(idx_id);
+                                if !sources.is_empty() {
+                                    texture_indices.extend(sources);
+                                } else if std::env::var_os("BAREMETAL_DIAG_TEXINDEX").is_some() {
+                                    // Local diagnostic: the shape of a sampled index the matcher refused.
+                                    fn describe(
+                                        v: u32,
+                                        depth: u32,
+                                        node: &dyn Fn(u32) -> Option<Node>,
+                                        constant: &dyn Fn(u32) -> Option<u32>,
+                                        phis: &[u32],
+                                    ) -> String {
+                                        if let Some(k) = constant(v) {
+                                            return format!("{k:#x}");
+                                        }
+                                        if depth > 14 {
+                                            return "..".into();
+                                        }
+                                        let d = |x| describe(x, depth + 1, node, constant, phis);
+                                        if let Some(Node::Phi(start, n)) = node(v) && depth < 12 {
+                                            let args = &phis[start as usize..start as usize + usize::from(n)];
+                                            return format!("phi({})", args.iter().map(|&a| if a == v { "self".into() } else { describe(a, depth + 3, node, constant, phis) }).collect::<Vec<_>>().join(" | "));
+                                        }
+                                        match node(v) {
+                                            Some(Node::Add(a, b)) => format!("({} + {})", d(a), d(b)),
+                                            Some(Node::Sub(a, b)) => format!("({} - {})", d(a), d(b)),
+                                            Some(Node::Mul(a, b)) => format!("({} * {})", d(a), d(b)),
+                                            Some(Node::Or(a, b)) => format!("({} | {})", d(a), d(b)),
+                                            Some(Node::LShr(a, b)) => format!("({} >> {})", d(a), d(b)),
+                                            Some(Node::Shl(a, b)) => format!("({} << {})", d(a), d(b)),
+                                            Some(Node::And(a, b)) => format!("({} & {})", d(a), d(b)),
+                                            Some(Node::Select(a, b)) => format!("sel({}, {})", d(a), d(b)),
+                                            Some(Node::Phi(_, n)) => format!("phi{n}"),
+                                            Some(Node::RawBits { index, offset }) => format!("bits[{}]({})", d(index), d(offset)),
+                                            Some(Node::RawWord { index, offset }) => format!("word[{}]({})", d(index), d(offset)),
+                                            Some(Node::RawLoad { index, offset }) => format!("load[{}]({})", d(index), d(offset)),
+                                            Some(n) => format!("{n:?}"),
+                                            None => "?".into(),
+                                        }
+                                    }
+                                    let line = describe(idx_id, 0, &node_of, &constant, &phi_args);
+                                    DIAG_TEXINDEX.with(|d| d.borrow_mut().push(line));
+                                }
                             }
                             visiting.clear();
                             seen.clear();

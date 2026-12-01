@@ -23,7 +23,7 @@
 
 use crate::descriptor::View;
 use crate::native::host::DescriptorBackend;
-use crate::native::list::{Binding, Cmd, NativeHeap, NativeList, Root, StageHeapElem, StageTextureIndex};
+use crate::native::list::{Binding, Cmd, IndexBase, NativeHeap, NativeList, Root, StageHeapElem, StageTextureIndex};
 use crate::native::memory::PoolTable;
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
@@ -179,17 +179,29 @@ fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
 
 fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
     host: &crate::native::host::NativeHost<B>,
+    memory: &PoolTable,
     source: StageTextureIndex,
     roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+    mut deps: Option<&mut HeldDeps<B>>,
+) -> Vec<u64> {
+    texture_index_addresses(host, memory, source, roots, deps.as_deref_mut()).unwrap_or_default()
+}
+
+/// The buffer (address, size) that entry `entry` past root table `slot` names.
+fn table_buffer<'a, B: PresentBackend + DescriptorBackend + 'a>(
+    host: &crate::native::host::NativeHost<B>,
+    roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+    slot: u8,
+    entry: u32,
     deps: Option<&mut HeldDeps<B>>,
-) -> Option<u64> {
-    let root = |slot| roots.clone().find_map(|(i, r)| (i == usize::from(slot)).then_some(r));
-    let Root::Constants(words) = root(source.constants)? else { return None };
-    let Root::Table(table, start) = root(source.table)? else { return None };
+) -> Option<(u64, u32)> {
+    let Root::Table(table, start) = roots.clone().find_map(|(i, r)| (i == usize::from(slot)).then_some(r))? else {
+        return None;
+    };
     if table.kind != HeapKind::Resource {
         return None;
     }
-    let entry = start.checked_add(source.entry as usize)?;
+    let entry = start.checked_add(entry as usize)?;
     let record = host.entry_record(table, entry);
     if let Some(d) = deps {
         d.records.push((table.clone(), entry, entry + 1, hash_records(std::iter::once(&record))));
@@ -198,13 +210,59 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
     if !matches!(view, View::Shader(..) | View::Placed(false, ..)) {
         return None;
     }
-    let (address, size) = host.view_buffer(&view)?;
-    let base = *words.get(source.dword as usize)? & source.mask;
-    let offset = base.wrapping_add(source.byte_offset);
-    if offset.checked_add(4)? > size {
-        return None;
+    host.view_buffer(&view)
+}
+
+fn texture_index_addresses<'a, B: PresentBackend + DescriptorBackend + 'a>(
+    host: &crate::native::host::NativeHost<B>,
+    memory: &PoolTable,
+    source: StageTextureIndex,
+    roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+    mut deps: Option<&mut HeldDeps<B>>,
+) -> Option<Vec<u64>> {
+    let base = match source.base {
+        IndexBase::None => 0,
+        IndexBase::Constants { slot, dword } => {
+            let Root::Constants(words) = roots.clone().find_map(|(i, r)| (i == usize::from(slot)).then_some(r))? else {
+                return None;
+            };
+            *words.get(dword as usize)?
+        }
+        IndexBase::TableWord { table, entry, byte } => {
+            let (address, size) = table_buffer(host, roots.clone(), table, entry, deps.as_deref_mut())?;
+            if byte.checked_add(4)? > size {
+                return None;
+            }
+            let address = address.checked_add(u64::from(byte))?;
+            let mut word = [0; 4];
+            let read = read_title_bytes(memory, address, &mut word);
+            if let Some(d) = deps.as_deref_mut() {
+                d.words.push((address, read.then_some(word)));
+            }
+            if !read {
+                return None;
+            }
+            u32::from_le_bytes(word)
+        }
+    };
+    let (address, size) = table_buffer(host, roots, source.table, source.entry, deps)?;
+    let first = (base & source.mask).wrapping_add(source.byte_offset);
+    let mut out = Vec::new();
+    for slot in 0..source.slots.max(1) {
+        let offset = first.checked_add(slot.checked_mul(source.stride)?)?;
+        if offset.checked_add(4)? > size {
+            break;
+        }
+        out.push(address.checked_add(u64::from(offset))?);
     }
-    address.checked_add(u64::from(offset))
+    Some(out)
+}
+
+/// `BAREMETAL_TEXTURE_INDEX_SHAPES=1` (local, off by default): also follow texture indices whose
+/// offset is a constant, a word of a table buffer, or has a per-slot stride (#230).
+fn index_shapes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TEXTURE_INDEX_SHAPES"))
 }
 
 fn texture_index(word: [u8; 4]) -> usize {
@@ -215,7 +273,8 @@ fn texture_index(word: [u8; 4]) -> usize {
 fn texture_index_sources(b: &Binding) -> impl Iterator<Item = (&'static str, StageTextureIndex)> + '_ {
     let first = b.texture_indices.iter().map(|&index| ("first", index));
     let pixel = b.ps.iter().flat_map(|p| &p.texture_indices).map(|&index| ("pixel", index));
-    first.chain(pixel)
+    let wide = index_shapes_on();
+    first.chain(pixel).filter(move |(_, s)| wide || (s.base.is_root_constant() && s.stride == 0))
 }
 
 fn table_span_end<B: GraphicsBackend>(b: &Binding, slot: usize, at: usize, th: &NativeHeap<B>) -> usize {
@@ -450,9 +509,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let prepare = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
         if prepare || trace {
             for source in texture_index_sources(b) {
-                let Some(address) = texture_index_address(&title.host, source.1, roots.clone(), deps.as_mut()) else {
-                    continue;
-                };
+                for address in texture_index_address(&title.host, memory, source.1, roots.clone(), deps.as_mut()) {
                 if !seen_texture_words.insert((heap_start, address)) {
                     continue;
                 }
@@ -469,6 +526,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     if prepare && index < count && seen_indices.insert((heap_start, index)) {
                         entry.1.push(index);
                     }
+                }
                 }
             }
         }
@@ -1156,7 +1214,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     if named && frame.is_multiple_of(17) {
                         let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?)));
                         for source in texture_index_sources(b) {
-                            if let Some(address) = texture_index_address(&self.host, source.1, roots.clone(), None) {
+                            for address in texture_index_address(&self.host, &memory, source.1, roots.clone(), None) {
                                 let mut word = [0; 4];
                                 if read_title_bytes(&memory, address, &mut word) {
                                     self.trace_table_texture_index(
