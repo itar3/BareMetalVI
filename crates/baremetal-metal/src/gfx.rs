@@ -6910,7 +6910,7 @@ fn set_draw_bytes(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, sent: &mut Se
 
 /// The converter's index type word (0 = not indexed, else Metal's index type + 1).
 fn set_index_type(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, sent: &mut SentRender, index_type: u16) {
-    if !sent.held.on || !set_if_changed(&mut sent.index_type, index_type) {
+    if sent.held.on && !set_if_changed(&mut sent.index_type, index_type) {
         return;
     }
     // SAFETY: setVertexBytes copies the bytes before returning.
