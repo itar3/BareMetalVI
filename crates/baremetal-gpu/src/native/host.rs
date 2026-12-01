@@ -2221,6 +2221,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (rec, status)
     }
 
+    /// Whether the mirror of entry `index` of `heap` was made from `record` and texture `key` at `version`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mirror_carries(&self, heap: &NativeHeap<B>, index: usize, record: &[u8; 12], key: usize, version: u64) -> bool {
+        heap.mirrored.borrow().get(&index).is_some_and(|st| st.record == *record && st.resources == Some((key, version)))
+    }
+
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
     /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
     #[cfg(target_os = "macos")]
@@ -2430,7 +2436,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    fn resource_version(&self, key: usize) -> u64 {
+    pub(crate) fn resource_version(&self, key: usize) -> u64 {
         self.resource_versions.borrow().get(&key).copied().unwrap_or(0)
     }
 

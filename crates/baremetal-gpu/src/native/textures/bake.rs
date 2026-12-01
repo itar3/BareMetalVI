@@ -77,6 +77,41 @@ fn rescan_age() -> Option<(u64, bool)> {
     })
 }
 
+/// `BAREMETAL_BAKE_HELD_ONCE`: `1` or `verify` (cached segments are scanned anyway and misses counted); unset or `off` is off.
+fn held_once() -> Option<bool> {
+    static ONCE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| match std::env::var("BAREMETAL_BAKE_HELD_ONCE").as_deref() {
+        Ok("1") => Some(false),
+        Ok("verify") => Some(true),
+        _ => None,
+    })
+}
+
+/// `BAREMETAL_ENSURE_MEMO`: `1` or `verify` (the full pass runs anyway and the misses are counted); unset or `off` is off.
+fn ensure_memo_mode() -> Option<bool> {
+    static MEMO: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MEMO.get_or_init(|| match std::env::var("BAREMETAL_ENSURE_MEMO").as_deref() {
+        Ok("1") => Some(false),
+        Ok("verify") => Some(true),
+        _ => None,
+    })
+}
+
+/// Submissions a held segment's cached scan is trusted for with `BAREMETAL_BAKE_HELD_ONCE`.
+const HELD_ONCE_KEEP: u64 = 64;
+/// Submissions an entry's memo is trusted for: well inside [`super::HEAP_READ_KEEP`], which the
+/// full pass's stamp lasts for, so the entry's texture is not given up meanwhile.
+const MEMO_KEEP: u64 = 16;
+
+/// What the last full pass over one heap entry left, for `BAREMETAL_ENSURE_MEMO`: the title's
+/// record, the texture it showed with the version it was mirrored at (`None`: it names no
+/// texture), and the submission.
+pub(crate) struct EnsureMemo {
+    record: [u8; 12],
+    shown: Option<(usize, u64)>,
+    serial: u64,
+}
+
 /// What [`Title::heap_draw_sources`] found for one batch of candidate indices.
 #[derive(Default, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -86,6 +121,8 @@ pub(crate) struct Sources {
     pub not_uploaded: usize,
     pub made: usize,
     pub still_null: usize,
+    /// Entries a memo answered without the full pass.
+    pub memo_hits: usize,
 }
 
 /// Whether `b` belongs to a draw whose vertex/mesh or fragment stage indexes the resource heap
@@ -556,12 +593,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// they name do change between submissions. `=verify` also rescans and counts
     /// (`bake_skip_missed`) the indices the cached ones lack.
     pub(crate) fn scan_held(&mut self, scan: &mut HeapDrawScan<B>) {
+        self.scan_held_in(scan, held_once(), rescan_age());
+    }
+
+    /// [`Self::scan_held`] in the given modes. `BAREMETAL_BAKE_HELD_ONCE` keeps a segment's
+    /// result for [`HELD_ONCE_KEEP`] submissions without probing it (a held list's buffers are
+    /// the title's own, written before it was recorded); it wins over the age.
+    pub(crate) fn scan_held_in(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>) {
         #[cfg(target_os = "macos")]
         use baremetal_metal::frame_time::{self as ft, Metric};
         #[cfg(target_os = "macos")]
         let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
         let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
-        let Some((age, verify)) = rescan_age() else {
+        let probe = once.is_none();
+        let Some((age, verify)) = once.map(|verify| (HELD_ONCE_KEEP - 1, verify)).or(age) else {
             for list in &held {
                 scan.visit_native_list(self, list);
             }
@@ -577,7 +622,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let hit = cache
                 .get(&key)
                 .filter(|&&(_, at, ..)| serial.saturating_sub(at) <= age)
-                .filter(|&&(.., fp)| self.probe_fp(list) == fp)
+                .filter(|&&(.., fp)| !probe || self.probe_fp(list) == fp)
                 .map(|(_, _, found, _)| found);
             if let Some(found) = hit {
                 skipped += 1;
@@ -605,7 +650,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             ft::count(Metric::BakeSkipMissed, missed);
         }
         if missed != 0 {
-            tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE: a skipped held segment would have missed textures");
+            tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE or BAREMETAL_BAKE_HELD_ONCE: a skipped held segment would have missed textures");
         }
         self.finish_heap_draw_scan(scan);
     }
@@ -638,7 +683,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         indices: &[usize],
         pipeline: &str,
     ) -> Sources {
-        self.ensure_heap_draw_sources(heap, indices, pipeline, 1)
+        self.ensure_sources_in(heap, indices, pipeline, 1, None)
     }
 
     fn ensure_heap_draw_sources(
@@ -648,17 +693,62 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         pipeline: &str,
         draws: u64,
     ) -> Sources {
+        self.ensure_sources_in(heap, indices, pipeline, draws, ensure_memo_mode())
+    }
+
+    /// [`Self::ensure_heap_draw_sources`] with the memo mode (`BAREMETAL_ENSURE_MEMO`).
+    pub(crate) fn ensure_sources_in(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        indices: &[usize],
+        pipeline: &str,
+        draws: u64,
+        memo: Option<bool>,
+    ) -> Sources {
         let mut found = Sources::default();
         let before = BAKE[0].fetch_add(draws.max(1), Relaxed);
         let after = before + draws.max(1);
+        let mut memo_missed = 0u64;
+        if self.ensure_memo.len() > 1 << 16 {
+            self.ensure_memo.clear();
+        }
         for &index in indices {
-            let Some((key, placed)) = self.host.entry_texture(heap, index) else { continue };
+            // The full pass below ends with the texture shown and nothing queued, and stamps it
+            // heap-read: while the stamp is [`MEMO_KEEP`] old and nothing it read changed, a
+            // repeat of the pass changes nothing.
+            let mut memoed = false;
+            if memo.is_some() {
+                let record = self.host.entry_record(heap, index);
+                memoed = self.ensure_memo.get(&(heap.start, index)).is_some_and(|m| {
+                    m.record == record
+                        && self.sync_serial.saturating_sub(m.serial) < MEMO_KEEP
+                        && m.shown.is_none_or(|(key, version)| {
+                            heap.shows_at(index) == Some(key)
+                                && self.host.resource_version(key) == version
+                                && self.host.mirror_carries(heap, index, &record, key, version)
+                        })
+                });
+                if memoed && memo == Some(false) {
+                    found.memo_hits += 1;
+                    found.textures += usize::from(self.ensure_memo[&(heap.start, index)].shown.is_some());
+                    continue;
+                }
+            }
+            let Some((key, placed)) = self.host.entry_texture(heap, index) else {
+                if memo.is_some() {
+                    let record = self.host.entry_record(heap, index);
+                    self.ensure_memo.insert((heap.start, index), EnsureMemo { record, shown: None, serial: self.sync_serial });
+                }
+                continue;
+            };
             found.textures += 1;
-            let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
+            let (record, mir) = self.host.entry_mirror_status(heap, index, Some(key));
+            let mut would_change = false;
             let shown = heap.shows_at(index) == Some(key)
                 && self.host.texture_at(key).is_some()
                 && mir == "mir=ok";
             if !shown {
+                would_change = true;
                 found.null += 1;
                 let covered = self.host.is_covered(key);
                 let evicted = self.host.is_evicted(key);
@@ -708,8 +798,35 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
             }
             if queue_upload {
+                would_change = true;
                 self.unloaded.insert(owner);
             }
+            if memo.is_some() {
+                let version = self.host.resource_version(key);
+                let stored = !queue_upload
+                    && heap.shows_at(index) == Some(key)
+                    && self.host.texture_at(key).is_some()
+                    && self.host.mirror_carries(heap, index, &record, key, version);
+                if stored {
+                    let serial = self.sync_serial;
+                    self.ensure_memo.insert((heap.start, index), EnsureMemo { record, shown: Some((key, version)), serial });
+                } else {
+                    self.ensure_memo.remove(&(heap.start, index));
+                }
+            }
+            if memoed {
+                found.memo_hits += 1;
+                memo_missed += u64::from(would_change);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use baremetal_metal::frame_time::{self as ft, Metric};
+            ft::count(Metric::BakeMemoHits, found.memo_hits as u64);
+            ft::count(Metric::BakeMemoMissed, memo_missed);
+        }
+        if memo_missed != 0 {
+            tracing::warn!(memo_missed, pipeline, "BAREMETAL_ENSURE_MEMO: a memoed entry would have been changed");
         }
         BAKE[1].fetch_add(found.textures as u64, Relaxed);
         BAKE[4].fetch_add(found.made as u64, Relaxed);

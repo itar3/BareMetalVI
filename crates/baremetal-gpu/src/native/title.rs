@@ -428,6 +428,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) census: super::census::Census,
     /// Held segments by address: a weak handle (so the address cannot be reused while listed) and
     /// the `sync_serial` they were last scanned for heap-drawn textures at and what that found (`BAREMETAL_BAKE_RESCAN_AGE`).
+    /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
+    pub(super) ensure_memo: std::collections::HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
     pub(super) held_scanned: std::collections::HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64)>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
@@ -611,6 +613,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_mapped: std::collections::HashSet::new(),
             sync_serial: 0,
             census: Default::default(),
+            ensure_memo: std::collections::HashMap::new(),
             held_scanned: std::collections::HashMap::new(),
             hot_keys: Vec::new(),
             hot_cursor: 0,

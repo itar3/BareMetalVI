@@ -4498,6 +4498,111 @@ fn a_heap_indexed_draw_gets_back_a_covered_texture_its_constants_name() {
     drop(views);
 }
 
+/// `BAREMETAL_ENSURE_MEMO=1`: an entry the full pass left shown and uploaded is answered from
+/// its memo; a rewritten record, a texture registered again at its key, or 16 submissions send it
+/// through the full pass again, which ends with it shown.
+#[test]
+fn the_ensure_memo_answers_an_unchanged_entry_and_gives_way_to_each_change() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let views = vec![0u32; 16];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at), key);
+    assert!(t.host.mirror(at).unwrap());
+    t.sync_textures();
+    assert_eq!(t.uploads_of(key), 1);
+    let hits = |t: &mut Title<baremetal_metal::metal::Metal>| t.ensure_sources_in(&heap, &[0], "test", 1, Some(false)).memo_hits;
+    assert_eq!(hits(&mut t), 0, "the first pass is a full one");
+    assert_eq!(hits(&mut t), 1, "the second is answered by the memo");
+    let entry = t.host.entry_record(&heap, 0);
+    // The same view of the first mip only: another record, the same texture.
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[5], view[7]) = (words[8], 4, 1, 1);
+    (view[10], view[11]) = (pool.va(0) as u32, (pool.va(0) >> 32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, at);
+    assert_ne!(t.host.entry_record(&heap, 0), entry, "a new record at the entry");
+    assert_eq!(hits(&mut t), 0, "a rewritten record");
+    assert_eq!(heap.shows_at(0), Some(key));
+    assert_eq!(hits(&mut t), 1);
+    let replacement = t.host.texture(&t.info_of(key).unwrap().desc().unwrap()).unwrap();
+    t.host.register_texture(key, &replacement);
+    assert_eq!(hits(&mut t), 0, "the texture registered again");
+    assert_eq!(heap.shows_at(0), Some(key));
+    assert_eq!(t.host.entry_mirror_status(&heap, 0, Some(key)).1, "mir=ok");
+    assert_eq!(hits(&mut t), 1);
+    t.sync_serial += 16;
+    assert_eq!(hits(&mut t), 0, "16 submissions on");
+    assert!(t.heap_read_lately(key));
+    assert_eq!(hits(&mut t), 1);
+    drop(views);
+}
+
+/// `BAREMETAL_BAKE_HELD_ONCE=1`: a held segment already scanned is not read again, and its
+/// indices are still found.
+#[test]
+fn a_held_segment_is_scanned_once_and_its_indices_found_again() {
+    use super::super::textures::bake::HeapDrawScan;
+    use crate::native::list::{Binding, NativeList, View as ListView};
+    use crate::hold::Item;
+    use baremetal_backend::resources::{Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream};
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 16];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 8).unwrap();
+    let mut cb = [0u8; 16];
+    cb[..4].copy_from_slice(&3u32.to_le_bytes());
+    pool.write(0xc000, &cb);
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_pipeline(&pso, Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(Binding {
+        name: "held_once".into(),
+        heap: true,
+        views: vec![(0, ListView::Cbv)],
+        ..Default::default()
+    })));
+    list.set_graphics_root_view(0, pool.va(0xc000));
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+    t.held.push(1, Item::Segment(Rc::new(list), Vec::new()));
+    let scan_once = |t: &mut Title<baremetal_metal::metal::Metal>| {
+        let mut scan = HeapDrawScan::new(t.host.memory());
+        t.scan_held_in(&mut scan, Some(false), None);
+        scan.found().0
+    };
+    let scanned_at = |t: &Title<baremetal_metal::metal::Metal>| t.held_scanned.values().map(|e| e.1).collect::<Vec<_>>();
+    assert_eq!(scan_once(&mut t), [3]);
+    let at_first = scanned_at(&t);
+    t.sync_serial += 1;
+    assert_eq!(scan_once(&mut t), [3], "the same indices");
+    assert_eq!(scanned_at(&t), at_first, "not scanned again");
+    t.sync_serial += 63;
+    assert_eq!(scan_once(&mut t), [3]);
+    assert_ne!(scanned_at(&t), at_first, "scanned again once 64 submissions old");
+    drop(views);
+}
+
 /// `BAREMETAL_PLACED_SHARE=1`: a placed BC7 sRGB view over the memory of a BC7 object the GPU wrote
 /// (an encoder's result copied in) shows the object's host texture, whichever came first; title
 /// memory there never holds the GPU's result.

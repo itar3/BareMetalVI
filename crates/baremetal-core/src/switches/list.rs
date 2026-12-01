@@ -193,6 +193,10 @@ super::switches! {
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
     BAKE_RESCAN_AGE: String = "off", Gpu, Experimental, Value,
         "N (1-63): the bake scan skips held segments scanned in the last N submissions; verify: scans all, counts misses";
+    BAKE_HELD_ONCE: String = "off", Gpu, Experimental, Value,
+        "1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses";
+    ENSURE_MEMO: String = "off", Gpu, Experimental, Value,
+        "1: the bake skips a heap entry its last full pass left shown and unchanged, for 16 submissions; verify: runs it, counts misses";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
     BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,
