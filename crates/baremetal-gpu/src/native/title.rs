@@ -427,8 +427,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// `BAREMETAL_NATIVE_CENSUS_ONCE`: the frame's one descriptor census (`census.rs`).
     pub(super) census: super::census::Census,
     /// Held segments by address: a weak handle (so the address cannot be reused while listed) and
-    /// the `sync_serial` they were last scanned for heap-drawn textures at (`BAREMETAL_BAKE_RESCAN_AGE`).
-    pub(super) held_scanned: std::collections::HashMap<usize, (std::rc::Weak<NativeList<B>>, u64)>,
+    /// the `sync_serial` they were last scanned for heap-drawn textures at and what that found (`BAREMETAL_BAKE_RESCAN_AGE`).
+    pub(super) held_scanned: std::collections::HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>)>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.

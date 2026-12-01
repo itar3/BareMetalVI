@@ -265,6 +265,9 @@ enum TableSource {
     Parameters(View),
 }
 
+/// What a scan found for each heap: the heap, its candidate indices, the pipeline name, the draws.
+pub(crate) type HeapFound<B> = Vec<(Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64)>;
+
 pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     memory: std::sync::Arc<PoolTable>,
     buf: Vec<u8>,
@@ -458,6 +461,29 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         (indices, buffers)
     }
 
+    /// Adds what an earlier scan found.
+    pub(crate) fn absorb(&mut self, title: &Title<B>, found: &HeapFound<B>) {
+        if found.is_empty() {
+            return;
+        }
+        if self.since.is_none() {
+            self.since = Some(std::time::Instant::now());
+            title.host.begin_mirror_scope();
+        }
+        for (heap, indices, name, draws) in found {
+            let entry = self
+                .by_heap
+                .entry(heap.start)
+                .or_insert_with(|| (heap.clone(), Vec::new(), name.clone(), 0));
+            entry.3 += draws;
+            for &i in indices {
+                if self.seen_indices.insert((heap.start, i)) {
+                    entry.1.push(i);
+                }
+            }
+        }
+    }
+
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         for cmd in &list.cmds {
             if let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } = cmd {
@@ -503,10 +529,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Scans the held segments into `scan`. With `BAREMETAL_BAKE_RESCAN_AGE=N` a segment scanned
-    /// within the last `N` submissions is skipped: it was scanned at its own submission, its
-    /// textures stay protected for [`super::HEAP_READ_KEEP`] (64) submissions after that, and its
-    /// constants are not rewritten while it is held (the title would be racing the GPU).
-    /// `=verify` scans everything anyway and counts (`bake_skip_missed`) what a skip would miss.
+    /// within the last `N` submissions is not read again (its constant buffers are what the scan
+    /// reads, and the title does not rewrite those while the GPU still has the list); the heap
+    /// indices found then are fed to the ensure step again, since the heap records and textures
+    /// they name do change between submissions. `=verify` also rescans and counts
+    /// (`bake_skip_missed`) the indices the cached ones lack.
     pub(crate) fn scan_held(&mut self, scan: &mut HeapDrawScan<B>) {
         #[cfg(target_os = "macos")]
         use baremetal_metal::frame_time::{self as ft, Metric};
@@ -520,55 +547,51 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return;
         };
         let serial = self.sync_serial;
-        self.held_scanned.retain(|_, (w, _)| w.strong_count() > 0);
-        let mut skipped = Vec::new();
+        let mut cache = std::mem::take(&mut self.held_scanned);
+        cache.retain(|_, (w, ..)| w.strong_count() > 0);
+        let (mut scanned, mut skipped, mut missed) = (0u64, 0u64, 0u64);
         for list in &held {
             let key = Rc::as_ptr(list) as usize;
-            if self.held_scanned.get(&key).is_some_and(|&(_, at)| serial.saturating_sub(at) <= age) {
-                skipped.push(list.clone());
+            let cached = cache.get(&key).filter(|&&(_, at, _)| serial.saturating_sub(at) <= age);
+            if let Some((_, _, found)) = cached {
+                skipped += 1;
+                scan.absorb(self, found);
+                if verify {
+                    let fresh = self.fresh_found(list);
+                    for (heap, indices, ..) in &fresh {
+                        for &i in indices {
+                            let known = found.iter().any(|f| f.0.start == heap.start && f.1.contains(&i));
+                            missed += u64::from(!known && !scan.seen_indices.contains(&(heap.start, i)));
+                        }
+                    }
+                }
                 continue;
             }
-            scan.visit_native_list(self, list);
-            self.held_scanned.insert(key, (Rc::downgrade(list), serial));
+            scanned += 1;
+            let found = self.fresh_found(list);
+            scan.absorb(self, &found);
+            cache.insert(key, (Rc::downgrade(list), serial, found));
         }
+        self.held_scanned = cache;
         #[cfg(target_os = "macos")]
         {
-            ft::count(Metric::BakeHeldScanned, (held.len() - skipped.len()) as u64);
-            ft::count(Metric::BakeHeldSkipped, skipped.len() as u64);
+            ft::count(Metric::BakeHeldScanned, scanned);
+            ft::count(Metric::BakeHeldSkipped, skipped);
+            ft::count(Metric::BakeSkipMissed, missed);
         }
-        if !verify {
-            return;
-        }
-        let mut shadow = HeapDrawScan::new(self.host.memory());
-        for list in &skipped {
-            shadow.visit_native_list(self, list);
-        }
-        let (mut missed, mut unshown, mut unstamped) = (0u64, 0u64, 0u64);
-        for (heap_start, (heap, indices, _, _)) in &shadow.by_heap {
-            for &index in indices {
-                if scan.seen_indices.contains(&(*heap_start, index)) {
-                    continue;
-                }
-                let Some((key, _)) = self.host.entry_texture(heap, index) else { continue };
-                let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
-                let shown = heap.shows_at(index) == Some(key)
-                    && self.host.texture_at(key).is_some()
-                    && mir == "mir=ok";
-                let lately = self.heap_read_lately(key);
-                unshown += u64::from(!shown);
-                unstamped += u64::from(!lately);
-                missed += u64::from(!shown || !lately);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        ft::count(Metric::BakeSkipMissed, missed);
         if missed != 0 {
-            tracing::warn!(missed, unshown, unstamped, "BAREMETAL_BAKE_RESCAN_AGE: a skipped held segment would have missed textures");
-        }
-        for list in &skipped {
-            scan.visit_native_list(self, list);
+            tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE: a skipped held segment would have missed textures");
         }
         self.finish_heap_draw_scan(scan);
+    }
+
+    /// What one segment's draws name, scanned on its own.
+    fn fresh_found(&self, list: &NativeList<B>) -> HeapFound<B> {
+        let mut sub = HeapDrawScan::new(self.host.memory());
+        // The caller's scan opens the mirror scope when it absorbs this.
+        sub.since = Some(std::time::Instant::now());
+        sub.visit_native_list(self, list);
+        sub.by_heap.into_values().collect()
     }
 
     /// Ensures each texture named by `indices` in `heap` is on the host, mirrored at its current
