@@ -691,7 +691,10 @@ fn written_views_are_the_same_with_plain_loads_and_kernel_reads() {
         let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
         heap.records.set(records);
         assert_eq!(h.records_readable(&heap), loads && records == Records::Owned);
+        let locks = crate::descriptor::VIEW_LOCKS.with(|n| n.get());
         h.note_written(&[Some(Root::Table(heap.clone(), 0))], None);
+        // Decoded in place: one lock of the view table for the table, no copy of its views.
+        assert_eq!(crate::descriptor::VIEW_LOCKS.with(|n| n.get()) - locks, 1, "loads {loads}, {records:?}");
         let got: std::collections::HashSet<usize> = h.take_gpu_written().into_iter().collect();
         assert_eq!(got, want, "loads {loads}, {records:?}");
     }

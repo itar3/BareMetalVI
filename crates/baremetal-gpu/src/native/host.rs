@@ -3394,6 +3394,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
     /// not seen; add them when a title texture needs it.
     fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        use crate::descriptor::View;
         let mut written = Vec::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
@@ -3409,29 +3410,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(n) => *at..(*at + n).min(h.count),
                 None => Self::table_span(h, slot, *at, binding),
             };
-            let words = |r: [u8; 12]| -> [u32; 3] {
-                std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes")))
-            };
             // Plain loads where the heap's memory is known readable, as `remirror_tables` does:
             // no system call a table and dispatch.
-            let records: Vec<[u32; 3]> = if self.records_readable(h) {
-                let step = Self::step(h.kind);
-                // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
-                span.map(|index| words(unsafe { record_loaded(h.start + index as u64 * step) })).collect()
+            let loaded = self.records_readable(h);
+            let records = if loaded {
+                Vec::new()
             } else {
                 #[cfg(target_os = "macos")]
                 let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                Self::table_records(h, span).into_iter().map(words).collect()
+                Self::table_records(h, span.clone())
             };
-            for view in crate::descriptor::views_of(&records).into_iter().flatten() {
-                match view {
-                    crate::descriptor::View::Unordered(r, ..) => written.push(r),
-                    crate::descriptor::View::Placed(true, res, d) if res[0] > 1 => {
-                        let address = u64::from(d[10]) | u64::from(d[11]) << 32;
-                        written.push(super::textures::placed_key(address, &res));
-                    }
-                    _ => {}
+            let step = Self::step(h.kind);
+            // Decoded in place under one lock of the view table: only the written keys are kept.
+            let views = crate::descriptor::view_records();
+            let mut note = |record: [u8; 12]| match views.get(record) {
+                Ok(View::Unordered(r, ..)) => written.push(*r),
+                Ok(View::Placed(true, res, d)) if res[0] > 1 => {
+                    let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                    written.push(super::textures::placed_key(address, res));
                 }
+                _ => {}
+            };
+            if loaded {
+                // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
+                span.for_each(|index| note(unsafe { record_loaded(h.start + index as u64 * step) }));
+            } else {
+                records.into_iter().for_each(note);
             }
         }
         if let Some(back) = self.written.borrow_mut().as_mut() {
@@ -4063,6 +4067,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             return Ok(t.clone());
         }
+        #[cfg(target_os = "macos")]
+        let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
         let (generation, maps) = self.mapping_list();
         let mut c = self.contract.borrow_mut();
         let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
@@ -5041,7 +5047,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
                 check.sync_tables(self, root, pso.binding.as_ref());
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
-                self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
+                {
+                    #[cfg(target_os = "macos")]
+                    let _typed = Timer::new(Metric::Typed);
+                    self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
+                }
+                #[cfg(target_os = "macos")]
+                let args_timer = Timer::new(Metric::Args);
                 match &pso.binding {
                 Some(b) => {
                     self.translated_args(root, b, heaps.0.as_ref(), *threads, None, &mut p)?;
@@ -5073,7 +5085,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.heap_all_stages = STAGE_FIRST;
                     p.heap_all_writes = true;
                 }
-            }},
+            }
+                #[cfg(target_os = "macos")]
+                drop(args_timer);
+            },
             Cmd::Draw {
                 root,
                 binding,
@@ -5099,9 +5114,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 check.sync_tables(self, root, binding.as_deref());
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
-                self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
+                {
+                    #[cfg(target_os = "macos")]
+                    let _typed = Timer::new(Metric::Typed);
+                    self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
+                }
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);
+                #[cfg(target_os = "macos")]
+                let args_timer = Timer::new(Metric::Args);
                 match binding {
                     Some(b) => {
                         self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, &mut p)?;
@@ -5183,6 +5204,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         p.heap_all_writes = true;
                     }
                 }
+                #[cfg(target_os = "macos")]
+                drop(args_timer);
             }
             Cmd::Copy { dst, src, len } => {
                 p.blit.push(self.resolve_or_alias(*src, *len as u64)?);
@@ -5360,13 +5383,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Ok(p) => {
                     // Only a dispatch that will run writes its views.
                     if let Cmd::Dispatch { root, pso, .. } = c {
+                        #[cfg(target_os = "macos")]
+                        let _note = Timer::new(Metric::NoteWritten);
                         self.note_written(root, pso.binding.as_ref());
                     }
                     cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     cmd_barriers.push(std::mem::take(&mut pending_barrier));
                     // The other records of an `ExecuteIndirect`: the same preparation, each with
                     // its own record (and count index), as if recorded one by one.
+                    #[cfg(target_os = "macos")]
+                    let more_timer = Timer::new(Metric::MoreRecords);
                     let more = self.more_records(c, &p);
+                    #[cfg(target_os = "macos")]
+                    drop(more_timer);
                     cmds.push(c);
                     preps.push(p);
                     for q in more {
