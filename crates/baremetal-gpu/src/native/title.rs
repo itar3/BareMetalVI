@@ -68,6 +68,17 @@ pub(super) fn gpu_value_waits_on() -> bool {
     })
 }
 
+/// At most this many GPU value waits open at once (`BAREMETAL_GPU_VALUE_WAITS_OPEN`, default 24): past
+/// it a wait holds on the CPU as before, which also stops its queue from committing more. Each
+/// waiting command buffer keeps its resources until it runs; without a cap 76 were in flight
+/// at once in s32 (12 with the CPU holds), and the footprint grew by ~1.5 GB on a 24 GB Mac.
+fn gpu_value_waits_open_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("BAREMETAL_GPU_VALUE_WAITS_OPEN").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(24)
+    })
+}
+
 /// D3D12 `GREATER_EQUAL`, the only comparison a fence wait can make.
 const VALUE_WAIT_GREATER_EQUAL: u32 = 7;
 /// At most this many words become fences.
@@ -1405,8 +1416,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             actions.remove(&n);
             true
         };
+        let open_before = gpu_value_waits.len();
+        let open_max = gpu_value_waits_open_max();
         let mut gpu_serve = |w: &ValueWait| -> bool {
             fence_like(w)
+                && open_before + opened.borrow().len() < open_max
                 && slots.borrow().get(&w.address).is_some_and(|s| s.rising && s.signalled && s.bytes == w.bytes)
         };
         let done = held.pump(&mut World {
