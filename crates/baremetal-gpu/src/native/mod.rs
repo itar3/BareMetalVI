@@ -34,6 +34,7 @@ pub(crate) fn pass_on() -> bool {
 #[cfg(target_os = "macos")]
 mod ab;
 pub mod addr;
+pub(crate) mod windows;
 mod census;
 pub mod console_state;
 pub(crate) mod content_hash;

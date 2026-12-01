@@ -253,6 +253,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     memory: Arc<PoolTable>,
     /// A buffer over each pool, made the first time the GPU needs it.
     buffers: RefCell<HashMap<usize, Rc<B::Buffer>>>,
+    /// `BAREMETAL_POOL_WINDOWS`: the windows of each pool that GPU work named or the title wrote,
+    /// and a buffer over each live window and the next ([`super::windows`]), kept until its pool goes.
+    windows: RefCell<super::windows::Live>,
+    window_bufs: RefCell<HashMap<(usize, u64), Rc<B::Buffer>>>,
+    /// The submission count when the host last looked for windows the title wrote.
+    windows_looked: Cell<u64>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -736,6 +742,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             trace_mirrors: frame_time::enabled(),
             memory,
             buffers: RefCell::default(),
+            windows: RefCell::default(),
+            window_bufs: RefCell::default(),
+            windows_looked: Cell::new(0),
             aliases: RefCell::default(),
             new_aliases: Cell::default(),
             released: RefCell::default(),
@@ -1136,7 +1145,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         crate::native::freed::check(addr, len, "resolve");
         self.forget_released();
         match self.memory.resolve(addr, len) {
-            Some((pool, ptr)) => Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr)),
+            Some((pool, ptr)) => match self.pool_range_buffer(pool.id, pool.base, pool.len, ptr, len)? {
+                Some(buf) => Ok((buf, ptr)),
+                // BAREMETAL_POOL_WINDOWS: longer than a window's buffer reaches.
+                None => self.span(addr, len).map(|(buf, ptr, _)| (buf, ptr)),
+            },
             None => self.own_buffer(addr, len)
                 .map_or_else(|| self.span(addr, len).map(|(buf, ptr, _)| (buf, ptr)), Ok),
         }
@@ -1151,12 +1164,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(ResolvedView { buf, ptr, span: None, own: None });
         }
         match self.memory.resolve(addr, len) {
-            Some((pool, ptr)) => Ok(ResolvedView {
-                buf: self.pool_buffer(pool.id, pool.base, pool.len)?,
-                ptr,
-                span: None,
-                own: None,
-            }),
+            Some((pool, ptr)) => match self.pool_range_buffer(pool.id, pool.base, pool.len, ptr, len)? {
+                Some(buf) => Ok(ResolvedView { buf, ptr, span: None, own: None }),
+                // BAREMETAL_POOL_WINDOWS: longer than a window's buffer reaches: a span of its own.
+                None => self.span(addr, len).map(|(buf, ptr, at)| ResolvedView { buf, ptr, span: Some(at), own: None }),
+            },
             None => match self.own_buffer_key(addr, len) {
                 Some((buf, ptr, key)) => Ok(ResolvedView { buf, ptr, span: None, own: Some(key) }),
                 None => self.span(addr, len).map(|(buf, ptr, at)| ResolvedView {
@@ -1200,7 +1212,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if let Some((m, buf, sig)) = &last.hits[i]
                         && fits(m)
                     {
-                        let found = (buf.clone(), (m.base as u64 + m.offset + addr - m.at) as *const u8, signature(m, *sig));
+                        let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
+                        // BAREMETAL_POOL_WINDOWS: the buffer of the window the view is in, not
+                        // the one the hit was cached with (another window of the mapping).
+                        let buf = if super::windows::on() {
+                            match self.pool_range_buffer(m.pool, m.base, m.pool_len as usize, ptr, len)? {
+                                Some(b) => b,
+                                None => return Ok(None),
+                            }
+                        } else {
+                            buf.clone()
+                        };
+                        let found = (buf, ptr, signature(m, *sig));
                         if i != 0 { last.hits.swap(0, i); }
                         #[cfg(target_os = "macos")]
                         if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
@@ -1215,8 +1238,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // lookup, so a change after it only makes the hit below stale, never wrong.
         let Some(m) = self.memory.mapping_at(addr) else { return Ok(None) };
         if !fits(&m) { return Ok(None); } // multi-mapping runs/spans use the established resolver
-        let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize)?;
         let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
+        // A view longer than its window's buffer reaches takes the established resolver (a span).
+        let Some(buf) = self.pool_range_buffer(m.pool, m.base, m.pool_len as usize, ptr, len)? else {
+            return Ok(None);
+        };
         let of_mapping = if self.follow_pool_views { self.memory.signature(m.at, m.len) } else { None };
         let mut last = self.last_pool.borrow_mut();
         if last.generation != generation {
@@ -1243,6 +1269,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn refresh_spans(&self) {
         #[cfg(target_os = "macos")]
         let _refresh = Timer::new(Metric::RefreshSpans);
+        if super::windows::on() {
+            self.look_for_written_windows();
+        }
         let now = self.submissions.get();
         {
             let mut retired = self.retired_spans.borrow_mut();
@@ -1509,7 +1538,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.forget_released();
         match self.memory.resolve_prefix(addr, len) {
             Some(super::memory::ResolvedPrefix::Linear(pool, ptr)) => {
-                Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr))
+                match self.pool_range_buffer(pool.id, pool.base, pool.len, ptr, len)? {
+                    Some(buf) => Ok((buf, ptr)),
+                    // BAREMETAL_POOL_WINDOWS: longer than a window's buffer reaches: an alias of
+                    // the range's own pages.
+                    None => match self.title_alias(addr, len) {
+                        Some((buf, ptr, _)) => Ok((buf, ptr)),
+                        None => self.resolve(addr, len),
+                    },
+                }
             }
             Some(super::memory::ResolvedPrefix::Scattered(covered)) => {
                 if let Some((buf, ptr, _)) = self.title_alias(addr, covered) {
@@ -1609,6 +1646,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for &id in &gone {
                 kept.extend(buffers.remove(&id));
                 freed_pairs.extend(c.pairs.release(id));
+            }
+            // BAREMETAL_POOL_WINDOWS: the pool's window buffers go as its buffer does.
+            let mut windows = self.window_bufs.borrow_mut();
+            let mut live = self.windows.borrow_mut();
+            for &id in &gone {
+                let keys: Vec<(usize, u64)> = windows.keys().filter(|k| k.0 == id).copied().collect();
+                for k in keys {
+                    kept.extend(windows.remove(&k));
+                }
+                live.release(id);
             }
             c.heap.clone()
         };
@@ -1984,6 +2031,58 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return format!("title {addr:#x}+{len} span {start:#x}+{size:#x} v{} off {:#x}", s.version, a - start);
         }
         format!("title {addr:#x}+{len} own or unknown memory")
+    }
+
+    /// `BAREMETAL_POOL_WINDOWS`: the buffer over window `w` of pool `id` (its own mapping at `base`,
+    /// `len` bytes) and the next window, made the first time; the window is live from now on.
+    fn window_buffer(&self, id: usize, base: usize, len: usize, w: u64) -> Result<Rc<B::Buffer>, String> {
+        self.windows.borrow_mut().mark(id, len as u64, w);
+        if let Some(b) = self.window_bufs.borrow().get(&(id, w)) {
+            return Ok(b.clone());
+        }
+        let (from, size) = super::windows::buffer_span(len as u64, w);
+        let buf = Rc::new(self.backend.wrap_title_memory((base + from as usize) as *mut u8, size as usize)?);
+        self.window_bufs.borrow_mut().insert((id, w), buf.clone());
+        Ok(buf)
+    }
+
+    /// The buffer that shows `[ptr, ptr + size)` of pool `id` (its own mapping at `base`, `len`
+    /// bytes): the pool's, or with `BAREMETAL_POOL_WINDOWS` the buffer of the window `ptr` is in.
+    /// `None` when the range reaches past that buffer: the caller shows it through a buffer of its
+    /// own range instead (a span or an alias), never through the whole pool.
+    fn pool_range_buffer(&self, id: usize, base: usize, len: usize, ptr: *const u8, size: u64) -> Result<Option<Rc<B::Buffer>>, String> {
+        if !super::windows::on() {
+            return self.pool_buffer(id, base, len).map(Some);
+        }
+        let at = (ptr as usize).wrapping_sub(base) as u64;
+        if !super::windows::fits(len as u64, at, size) {
+            return Ok(None);
+        }
+        self.window_buffer(id, base, len, super::windows::of(at)).map(Some)
+    }
+
+    /// What the pool-offset contract cuts pools by: 2 GiB chunks, or windows.
+    fn contract_unit(&self) -> u64 {
+        if super::windows::on() { super::windows::window() } else { addr::CHUNK }
+    }
+
+    /// `BAREMETAL_POOL_WINDOWS`: every 32 submissions, the windows the title wrote since become live
+    /// (a shader may read them by address through the page table).
+    fn look_for_written_windows(&self) {
+        let now = self.submissions.get();
+        let last = self.windows_looked.get();
+        if last != 0 && now < last + 32 {
+            return;
+        }
+        self.windows_looked.set(now.max(1));
+        let (_, maps) = self.mapping_list();
+        let mut seen = std::collections::HashSet::new();
+        let mut live = self.windows.borrow_mut();
+        for m in maps.iter() {
+            if seen.insert(m.pool) {
+                super::windows::look(&mut live, m.pool, m.base, m.pool_len);
+            }
+        }
     }
 
     /// The buffer over pool `id`, made the first time the GPU needs it.
@@ -4071,16 +4170,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.count
             ));
         }
+        // BAREMETAL_POOL_WINDOWS: a window that became live is in the table from its next build.
+        let stamp = |generation: u64| generation.wrapping_add(self.windows.borrow().version << 32);
         if let Some((g, t)) = &*heap.table.borrow()
-            && *g == self.memory.generation()
+            && *g == stamp(self.memory.generation())
         {
             return Ok(t.clone());
         }
         #[cfg(target_os = "macos")]
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
         let (generation, maps) = self.mapping_list();
+        let generation = stamp(generation);
         let mut c = self.contract.borrow_mut();
-        let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
+        let words = if super::windows::on() {
+            let live = self.windows.borrow();
+            addr::build_in(&maps, &mut c.pairs, heap.count as u32, super::windows::window(), &|pool, w| live.is_live(pool, w))
+        } else {
+            addr::build(&maps, &mut c.pairs, heap.count as u32)
+        };
         let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
         table.write(&words);
         // The table it replaces stays with the submissions that read it ([`Pages`]).
@@ -4133,7 +4240,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (buffer, ptr, size) = match n.checked_sub(1).and_then(|k| c.pairs.keys[k]) {
                 None => (null.buf.clone(), null.ptr().cast_const(), 0),
                 Some(key) => {
-                    let buffer = self.pool_buffer(key.pool, key.base, key.len as usize)?;
+                    let buffer = if key.unit == addr::CHUNK {
+                        self.pool_buffer(key.pool, key.base, key.len as usize)?
+                    } else {
+                        // BAREMETAL_POOL_WINDOWS: the pair shows its window's buffer.
+                        self.window_buffer(key.pool, key.base, key.len as usize, key.chunk)?
+                    };
                     let (from, size) = Pairs::span(&key);
                     (buffer, (key.base + from as usize) as *const u8, size)
                 }
@@ -4152,7 +4264,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(test)]
         ROOT_VIEWS.with(|n| n.set(n.get() + 1));
         let mapping = self.memory.mapping_at(a);
-        addr::mapped_root_view(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
+        // BAREMETAL_POOL_WINDOWS: GPU work names the window `a` is in: it is live from now on.
+        if super::windows::on() && let Some(m) = &mapping {
+            let at = m.offset + (a - m.at);
+            self.windows.borrow_mut().mark(m.pool, m.pool_len, super::windows::of(at));
+        }
+        addr::mapped_root_view_in(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a, self.contract_unit())
     }
 
     /// The pool table in title-address order, and its generation: made again only
