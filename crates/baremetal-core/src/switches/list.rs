@@ -197,6 +197,8 @@ super::switches! {
         "N (1-63): the bake scan skips held segments scanned in the last N submissions; verify: scans all, counts misses";
     BAKE_HELD_ONCE: String = "off", Gpu, Experimental, Value,
         "1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses";
+    ENCODE_DEDUP: Bool = "off", Gpu, Experimental, SetNotZero,
+        "Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds";
     ENSURE_MEMO: String = "off", Gpu, Experimental, Value,
         "1: the bake skips a heap entry its last full pass left shown and unchanged, for 16 submissions; verify: runs it, counts misses";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
