@@ -10,10 +10,13 @@
 //! move on as they do with the CPU probes). A blank texture is written when the hash of its windows
 //! is not the hash of as many zero bytes.
 //!
-//! On the CPU still: the glyph caches' whole probes (up to 4 MiB a texture; one GPU thread per
-//! probe would take milliseconds), hot textures an earlier whole read found partly unreadable,
-//! and textures with no byte in a pool (memory the pool table does not show). Those are read off
-//! the lock in the submission that hands the round over and kept with it.
+//! A window over a gap in the pool table is title memory the title has not mapped (a streamed
+//! texture's fine mips, a blank texture not streamed in yet): `safe_read` reads it as zeros, so the
+//! GPU hashes zeros there without reading. Checked once per texture with the VM region query: if
+//! any of it is readable after all, it is memory outside every pool (foreign), and that texture
+//! stays on the CPU. On the CPU too: the glyph caches' whole probes (up to 4 MiB a texture; one
+//! GPU thread per probe would take milliseconds). Those are read off the lock in the submission
+//! that hands the round over and kept with it.
 //!
 //! The resolved windows (GPU addresses in the pools' buffers) of each texture are kept until the
 //! pool table changes under the texture (`PoolTable::changed_since`): resolving them anew each time
@@ -96,13 +99,39 @@ const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(2);
 /// Textures whose windows are kept at most; past it the cache starts again.
 const CACHE_MAX: usize = 1 << 15;
 
-/// One texture's resolved windows: GPU ranges, or `None` when it is probed on the CPU.
+/// One texture's resolved windows: GPU ranges, or `None` when it is probed on the CPU (`foreign`:
+/// readable memory outside every pool; else a pool's buffer could not be made).
 struct Cached {
     serial: u64,
     at: usize,
     size: usize,
     blank: bool,
     gpu: Option<(Vec<ProbeRange>, Vec<(usize, usize, usize)>)>,
+    foreign: bool,
+}
+
+/// Whether any byte of `[at, at + len)` is mapped readable in this process: over a pool-table gap,
+/// memory outside every pool, which the CPU reads and the GPU cannot.
+fn any_readable(at: usize, len: usize) -> bool {
+    use baremetal_platform::mem::{Protect, next_region};
+    let end = at.saturating_add(len);
+    let mut cur = at;
+    while cur < end {
+        let Some(r) = next_region(cur) else { return false };
+        let start = cur.max(r.base);
+        if start >= end {
+            return false;
+        }
+        if r.protect.0 & Protect::READ.0 != 0 {
+            return true;
+        }
+        let next = r.base.saturating_add(r.len);
+        if next <= cur {
+            return false;
+        }
+        cur = next;
+    }
+    false
 }
 
 /// Counts for the log line (`BAREMETAL_TRACE_TEXTURE_SYNC`) and the verify mode.
@@ -114,6 +143,14 @@ static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static VERIFIED: AtomicU64 = AtomicU64::new(0);
 static MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
+/// Probes of hot textures an earlier whole read found partly unreadable, on the GPU.
+static PARTIAL: AtomicU64 = AtomicU64::new(0);
+/// Windows (or parts) over pool-table gaps, unreadable, hashed as zeros (at cache misses).
+static GAP_ZEROS: AtomicU64 = AtomicU64::new(0);
+/// Probes on the CPU because their texture has readable memory outside every pool, or because a
+/// pool's buffer could not be made.
+static CPU_FOREIGN: AtomicU64 = AtomicU64::new(0);
+static CPU_WRAP: AtomicU64 = AtomicU64::new(0);
 
 /// What a title keeps of the GPU probes.
 #[derive(Default)]
@@ -343,7 +380,7 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
         CPU_PROBES.fetch_add(cpu_n, Ordering::Relaxed);
         frame_time::count(Metric::ProbeReads, gpu + cpu_n);
         let n = ROUNDS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_multiple_of(256) && (verify || env_set!("BAREMETAL_TRACE_TEXTURE_SYNC")) {
+        if n.is_multiple_of(256) {
             let (g, c) = (GPU_PROBES.load(Ordering::Relaxed), CPU_PROBES.load(Ordering::Relaxed));
             tracing::info!(
                 rounds = n,
@@ -355,6 +392,10 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
                 verified = VERIFIED.load(Ordering::Relaxed),
                 mismatches = MISMATCHES.load(Ordering::Relaxed),
                 given_up = GIVEN_UP.load(Ordering::Relaxed),
+                partial = PARTIAL.load(Ordering::Relaxed),
+                gap_zeros = GAP_ZEROS.load(Ordering::Relaxed),
+                cpu_foreign = CPU_FOREIGN.load(Ordering::Relaxed),
+                cpu_wrap = CPU_WRAP.load(Ordering::Relaxed),
                 "GPU texture probes"
             );
         }
@@ -394,7 +435,7 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
                 let fresh = probes.cache.get(&job.key).is_some_and(|c| {
                     c.serial == job.serial && c.at == job.at && c.size == job.size && c.blank == (r == 1)
                 });
-                if fresh || (r == 0 && job.partial) {
+                if fresh {
                     continue;
                 }
                 let first = wanted.len();
@@ -416,14 +457,17 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
                 let job = &snapshot.rounds[r][i];
                 let mut ranges = Vec::new();
                 let mut pools: Vec<(usize, usize, usize)> = Vec::new();
-                let mut mapped = false;
-                let mut ok = true;
-                for &count in &counts[next_window..next_window + windows] {
+                let (mut foreign, mut ok) = (false, true);
+                for (w, &count) in counts[next_window..next_window + windows].iter().enumerate() {
+                    let mut title = wanted[next_window + w].0;
                     for &(len, piece) in &pieces[next_piece..next_piece + count as usize] {
                         match piece {
-                            None => ranges.push(ProbeRange { gpu: 0, len: len as u32, zero: 1 }),
+                            None if any_readable(title, len) => foreign = true,
+                            None => {
+                                GAP_ZEROS.fetch_add(1, Ordering::Relaxed);
+                                ranges.push(ProbeRange { gpu: 0, len: len as u32, zero: 1 });
+                            }
                             Some((id, base, pool_len, at)) => {
-                                mapped = true;
                                 match self.host.pool_buffer(id, base, pool_len) {
                                     Ok(buf) => {
                                         let gpu = self.host.backend.gpu_address(&buf, at as *const u8);
@@ -436,14 +480,13 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
                                 }
                             }
                         }
+                        title += len;
                     }
                     next_piece += count as usize;
                 }
                 next_window += windows;
-                // No byte in a pool: memory the pool table does not show, which only the CPU
-                // reads as it is.
-                let gpu = (ok && mapped).then_some((ranges, pools));
-                probes.cache.insert(job.key, Cached { serial: job.serial, at: job.at, size: job.size, blank: r == 1, gpu });
+                let gpu = (ok && !foreign).then_some((ranges, pools));
+                probes.cache.insert(job.key, Cached { serial: job.serial, at: job.at, size: job.size, blank: r == 1, gpu, foreign });
             }
         }
         // The round: GPU entries from the cache, the rest for the CPU.
@@ -454,7 +497,14 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
         let verify = verifying();
         for (r, entries) in snapshot.rounds.iter().enumerate() {
             for (i, job) in entries.iter().enumerate() {
-                let gpu = if r == 0 && job.partial { None } else { probes.cache.get(&job.key).and_then(|c| c.gpu.as_ref()) };
+                let cached = probes.cache.get(&job.key);
+                let gpu = cached.and_then(|c| c.gpu.as_ref());
+                match cached {
+                    Some(c) if c.gpu.is_none() && c.foreign => CPU_FOREIGN.fetch_add(1, Ordering::Relaxed),
+                    Some(c) if c.gpu.is_none() => CPU_WRAP.fetch_add(1, Ordering::Relaxed),
+                    _ if r == 0 && job.partial => PARTIAL.fetch_add(1, Ordering::Relaxed),
+                    _ => 0,
+                };
                 let slot = gpu.map(|(windows, used)| {
                     let index = jobs.len() as u32;
                     jobs.push([ranges.len() as u32, windows.len() as u32]);
@@ -631,6 +681,7 @@ mod metal_tests {
             (Some(0), desc(128, 128, 1, Swizzle::SW_4KB_S), true, false),
             (Some(0), desc(128, 128, 1, Swizzle::SW_4KB_S), false, true),
             (None, desc(128, 128, 1, Swizzle::SW_4KB_S), false, false),
+            (Some(0), desc(128, 128, 1, Swizzle::SW_4KB_S), true, false),
         ];
         let image = a.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).expect("a texture");
         let image_b = b.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).expect("a texture");
@@ -660,12 +711,27 @@ mod metal_tests {
             keys.1.push(key);
         }
 
-        // 1. Nothing written: the same (empty) answers; 5 probes on the GPU, the partial texture
-        // and the one outside the pool on the CPU.
+        // Pages the title has not mapped: one 16 KiB page inside the partial texture 5 (its
+        // samples at 16 and 24 KiB) and all of the blank texture 7, gone from the pool table and
+        // unreadable in the title view, as unmapped title memory is.
+        unsafe extern "C" {
+            fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        }
+        for (key, off, len) in [(5usize, 16usize << 10, 16usize << 10), (7, 0, at_of[7].1)] {
+            let (at, _, _) = at_of[key];
+            let start = at as usize + off;
+            pools.unmapped(start, len);
+            // SAFETY: whole pages of the test's own alias mapping; nothing reads them meanwhile.
+            assert_eq!(unsafe { mprotect(start as *mut _, len, 0) }, 0);
+        }
+
+        // 1. The same answers (texture 5 changed: its unmapped samples read as zeros now); 7
+        // probes on the GPU, the texture outside every pool on the CPU.
         let cpu = cpu_round(&mut a);
         let (gpu, on_gpu) = gpu_round(&mut b);
-        assert_eq!(on_gpu, 5, "pool-backed, not partial");
+        assert_eq!(on_gpu, 7, "every pool-backed texture, partial or unmapped too");
         assert_eq!(cpu, gpu);
+        assert_eq!(cpu, vec![5], "the samples now unmapped");
         assert_eq!(state(&a), state(&b));
 
         // 2. Writes in a sampled window of each hot texture and in a blank one's middle window.
@@ -682,7 +748,7 @@ mod metal_tests {
         write(6, 0);
         let cpu = cpu_round(&mut a);
         let (gpu, on_gpu) = gpu_round(&mut b);
-        assert_eq!(on_gpu, 5);
+        assert_eq!(on_gpu, 7);
         assert_eq!(cpu, vec![0, 1, 2, 3, 5, 6], "every written texture is dirty");
         assert_eq!(cpu, gpu);
         assert_eq!(state(&a), state(&b));
