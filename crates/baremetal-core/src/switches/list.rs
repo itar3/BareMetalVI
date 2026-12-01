@@ -515,6 +515,8 @@ super::switches! {
         "Path to dxil.dll for the DXIL validator; default is the newest Windows Kits copy (Windows host only)";
     EXPORT_INTERLEAVED: Bool = "off", Shader, Diagnostic, Set,
         "Emits each pixel export store right after its value (the old order) to compare pictures";
+    F16_DENORMAL_ADD: Bool = "off", Shader, Experimental, OnlyOne,
+        "Rounds f32 to f16 denormals to nearest even with one f32 add instead of on the bits (#607); part of the shader cache key";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
     NO_LOCKSTEP: Bool = "off", Shader, KillSwitch, Set,
