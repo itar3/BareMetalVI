@@ -430,7 +430,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// the `sync_serial` they were last scanned for heap-drawn textures at and what that found (`BAREMETAL_BAKE_RESCAN_AGE`).
     /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
     pub(super) ensure_memo: std::collections::HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
-    pub(super) held_scanned: std::collections::HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64)>,
+    pub(super) held_scanned: std::collections::HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32)>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
