@@ -279,6 +279,10 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
     seen_indices: HashSet<(u64, usize), FxBuild>,
     by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64), FxBuild>,
+    /// Hash of every table record and buffer byte the scan read; with `probe_only` the buffers'
+    /// words are hashed instead of searched for indices (`BAREMETAL_BAKE_RESCAN_AGE`).
+    fp: std::cell::Cell<u64>,
+    probe_only: bool,
     since: Option<std::time::Instant>,
 }
 
@@ -294,6 +298,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             seen_tables: HashSet::default(),
             seen_indices: HashSet::default(),
             by_heap: HashMap::default(),
+            fp: std::cell::Cell::new(0),
+            probe_only: false,
             since: None,
         }
     }
@@ -325,8 +331,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             seen_tables,
             seen_indices,
             by_heap,
+            fp,
+            probe_only,
             ..
         } = self;
+        let probe_only = *probe_only;
         let entry = by_heap
             .entry(heap.start)
             .or_insert_with(|| (heap.clone(), Vec::new(), b.name.clone(), 0));
@@ -378,6 +387,13 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             } else {
                 0
             };
+            if probe_only {
+                for c in buf[..n].as_chunks::<4>().0 {
+                    fp.set((fp.get().rotate_left(5) ^ u64::from(u32::from_le_bytes(*c))).wrapping_mul(0x517c_c1b7_2722_0a95));
+                }
+                fp.set((fp.get().rotate_left(5) ^ (addr ^ n as u64)).wrapping_mul(0x517c_c1b7_2722_0a95));
+                return;
+            }
             for c in buf[..n].as_chunks::<4>().0 {
                 let idx = u32::from_le_bytes(*c) as usize;
                 // Skip zero padding words in constant/parameter buffers.
@@ -414,6 +430,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     // after the lock is dropped.
                     records.clear();
                     records.extend((*at..end).map(|e| host.entry_record(th, e)));
+                    for r in records.iter() {
+                        for c in r.as_chunks::<4>().0 {
+                            fp.set((fp.get().rotate_left(5) ^ u64::from(u32::from_le_bytes(*c))).wrapping_mul(0x517c_c1b7_2722_0a95));
+                        }
+                    }
                     found.clear();
                     {
                         let views = crate::descriptor::view_records();
@@ -552,13 +573,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let (mut scanned, mut skipped, mut missed) = (0u64, 0u64, 0u64);
         for list in &held {
             let key = Rc::as_ptr(list) as usize;
-            let cached = cache.get(&key).filter(|&&(_, at, _)| serial.saturating_sub(at) <= age);
-            if let Some((_, _, found)) = cached {
+            // Kept only while its table records and buffer bytes still hash as they did.
+            let hit = cache
+                .get(&key)
+                .filter(|&&(_, at, ..)| serial.saturating_sub(at) <= age)
+                .filter(|&&(.., fp)| self.probe_fp(list) == fp)
+                .map(|(_, _, found, _)| found);
+            if let Some(found) = hit {
                 skipped += 1;
                 scan.absorb(self, found);
                 if verify {
-                    let fresh = self.fresh_found(list);
-                    for (heap, indices, ..) in &fresh {
+                    for (heap, indices, ..) in &self.fresh_found(list).0 {
                         for &i in indices {
                             let known = found.iter().any(|f| f.0.start == heap.start && f.1.contains(&i));
                             missed += u64::from(!known && !scan.seen_indices.contains(&(heap.start, i)));
@@ -568,9 +593,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 continue;
             }
             scanned += 1;
-            let found = self.fresh_found(list);
+            let (found, fp) = self.fresh_found(list);
             scan.absorb(self, &found);
-            cache.insert(key, (Rc::downgrade(list), serial, found));
+            cache.insert(key, (Rc::downgrade(list), serial, found, fp));
         }
         self.held_scanned = cache;
         #[cfg(target_os = "macos")]
@@ -586,12 +611,22 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// What one segment's draws name, scanned on its own.
-    fn fresh_found(&self, list: &NativeList<B>) -> HeapFound<B> {
+    fn fresh_found(&self, list: &NativeList<B>) -> (HeapFound<B>, u64) {
         let mut sub = HeapDrawScan::new(self.host.memory());
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
         sub.visit_native_list(self, list);
-        sub.by_heap.into_values().collect()
+        let fp = sub.fp.get();
+        (sub.by_heap.into_values().collect(), fp)
+    }
+
+    /// The hash of what [`Self::fresh_found`] would read, without searching it for indices.
+    fn probe_fp(&self, list: &NativeList<B>) -> u64 {
+        let mut sub = HeapDrawScan::new(self.host.memory());
+        sub.since = Some(std::time::Instant::now());
+        sub.probe_only = true;
+        sub.visit_native_list(self, list);
+        sub.fp.get()
     }
 
     /// Ensures each texture named by `indices` in `heap` is on the host, mirrored at its current
