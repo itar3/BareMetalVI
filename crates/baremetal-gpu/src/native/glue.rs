@@ -1097,15 +1097,30 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
     let initial = crate::fence::initial(fence);
     let start = std::time::Instant::now();
     loop {
-        match with_title_kind(Metric::HoldFence, |t| t.try_wait(fence as usize, initial, value)) {
-            Some(true) => return true,
+        // Nothing held to pump: block on the GPU's event, a few ms at a time so work another
+        // thread holds meanwhile still gets pumped. Held work to release: poll as before.
+        enum Step {
+            Reached,
+            Poll,
+            Block(Box<dyn FnOnce(u64) -> bool>),
+        }
+        let step = with_title_kind(Metric::HoldFence, |t| {
+            if t.try_wait(fence as usize, initial, value) {
+                Step::Reached
+            } else {
+                t.blocker(fence as usize, initial, value).map_or(Step::Poll, Step::Block)
+            }
+        });
+        let left = timeout.saturating_sub(start.elapsed());
+        match step {
             None => return false,
-            Some(false) => {}
+            Some(Step::Reached) => return true,
+            _ if left.is_zero() => return false,
+            Some(Step::Block(block)) => {
+                block((left.as_millis() as u64).clamp(1, 4));
+            }
+            Some(Step::Poll) => std::thread::sleep(std::time::Duration::from_micros(200)),
         }
-        if start.elapsed() >= timeout {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_micros(200));
     }
 }
 

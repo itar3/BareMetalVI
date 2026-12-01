@@ -1246,10 +1246,45 @@ impl ComputeBackend for Metal {
         };
         event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
     }
+
+    fn blocker(&self, fence: &Fence, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        let Some((event, raw)) = fence.encode_wait(value) else {
+            return Some(Box::new(|_| true));
+        };
+        Some(Box::new(move |ms| event.waitUntilSignaledValue_timeoutMS(raw, ms)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    /// `blocker` sleeps in the kernel until another thread signals the fence's event, times
+    /// out when nothing does, and is satisfied at once for a value already reached.
+    #[test]
+    fn blocker_waits_for_the_event_without_polling() {
+        let Ok(metal) = Metal::new() else { return };
+        let fence = metal.create_fence(0).unwrap();
+        let t = std::time::Instant::now();
+        assert!(!metal.blocker(&fence, 5).unwrap()(30), "nothing signals it");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(25));
+
+        struct SendEvent(Retained<ProtocolObject<dyn MTLSharedEvent>>);
+        // SAFETY: `MTLSharedEvent` may be signalled from any thread.
+        unsafe impl Send for SendEvent {}
+        let event = SendEvent(fence.0.clone());
+        let block = metal.blocker(&fence, 5).unwrap();
+        let t = std::time::Instant::now();
+        let signaller = std::thread::spawn(move || {
+            let event = event;
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            event.0.setSignaledValue(5);
+        });
+        assert!(block(5000), "woken by the signal");
+        let waited = t.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(50) && waited < std::time::Duration::from_secs(2), "{waited:?}");
+        signaller.join().unwrap();
+        assert!(metal.blocker(&fence, 5).unwrap()(0), "already reached");
+    }
+
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
     fn command_queues_are_counted() {
