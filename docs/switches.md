@@ -212,6 +212,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PREWARM_WORKERS` | int | auto | value | experimental | Number of shader prewarm threads; 0 or non-number uses performance cores minus 2, at least 2 |
 | `BAREMETAL_PROBES_ASYNC` | bool | off | only 1 | experimental | Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait (needs `BAREMETAL_SYNC_PROBES_OFFLOCK`) |
 | `BAREMETAL_PROBE_ONCE_A_FRAME` | bool | on | number | kill switch | Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork) |
+| `BAREMETAL_HANDLES_RWLOCK` | bool | off | only 1 | experimental | The HLE handle table (events, semaphores, threads) is looked up under a shared lock instead of an exclusive one, so the title threads' SetEvent and wait calls do not queue on it |
 | `BAREMETAL_PROBE_PER_FRAME` | bool | off | number | experimental | Hot and blank texture probes share one time budget per presented frame instead of per submission |
 | `BAREMETAL_RECORD_LOADS` | bool | on | unless 0 | kill switch | 0: reads descriptor table records through kernel calls again instead of plain loads |
 | `BAREMETAL_RECT_STAGE_IN` | bool | on | unless 0 | kill switch | 0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before |
