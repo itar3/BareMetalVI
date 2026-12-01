@@ -4117,6 +4117,30 @@ pub(crate) fn work_done(mark: u64) -> bool {
     flights().iter().all(|f| f.serial >= mark)
 }
 
+/// Commits `cb`, host work of its own on `queue` that owes nothing if it fails (the GPU texture
+/// probes, `probe_gpu.rs`), listed in flight as a submission's command buffers are: [`work_done`],
+/// and so the release of a pool it reads (`let_go_of_pools`), waits for it. `done(failed)` runs
+/// when Metal reports on it.
+pub(crate) fn commit_tracked(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    done: impl Fn(bool) + 'static,
+) {
+    let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let queue_id = queue as *const ProtocolObject<dyn MTLCommandQueue> as *const u8 as usize;
+    flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed });
+    let handler = block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        // SAFETY: Metal passes the command buffer that completed.
+        let failed = unsafe { cb.as_ref() }.error().is_some();
+        landed(serial, queue_id, failed);
+        done(failed);
+    });
+    // SAFETY: Metal retains the completion handler until it runs.
+    unsafe { cb.addCompletedHandler(&*handler as *const _ as *mut _) };
+    cb.commit();
+}
+
 /// `BAREMETAL_NATIVE_UNMAP_DRAIN`: waits, at most `limit`, until every command buffer committed
 /// before this call has been reported on (completed, failed, or paid as lost). Returns how many
 /// were open when it started and how many still are (nonzero: the limit ran out).

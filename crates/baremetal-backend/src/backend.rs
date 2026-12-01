@@ -129,6 +129,24 @@ impl<B: ComputeBackend + ?Sized> Default for Heaps<'_, B> {
     }
 }
 
+/// One range a GPU probe hashes ([`ComputeBackend::probe_hashes`]): `len` bytes at GPU address
+/// `gpu` ([`ComputeBackend::gpu_address`] of a buffer the call names), or `len` zero bytes, not
+/// read, when `zero` is not 0 (memory the CPU would find unreadable).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ProbeRange {
+    pub gpu: u64,
+    pub len: u32,
+    pub zero: u32,
+}
+
+/// A round of GPU probe hashes in flight ([`ComputeBackend::probe_hashes`]).
+pub trait ProbeRound {
+    /// `None` while the GPU works on it; then each probe's hash (the two words of
+    /// `baremetal_gpu::native::content_hash::Hash`), or why the round failed.
+    fn finished(&self) -> Option<Result<Vec<[u64; 2]>, String>>;
+}
+
 /// Work for one queue: wait for fence values, run dispatches in order, signal fence values.
 pub struct Submission<'a, B: ComputeBackend + ?Sized> {
     pub waits: &'a [(&'a B::Fence, u64)],
@@ -202,6 +220,20 @@ pub trait ComputeBackend {
     /// Lets go of backend objects retained for command buffers that have since finished, so their
     /// deallocators can run even when no new submission is made.
     fn reclaim_completed(&self) {}
+    /// Hashes probes on the GPU (`BAREMETAL_GPU_TEXTURE_SYNC`): probe `j` is the ranges
+    /// `jobs[j][0]..jobs[j][0] + jobs[j][1]` of `ranges`, streamed in order through the content
+    /// hash, so the result equals the CPU's hash of the same bytes bit for bit. `buffers` are every
+    /// buffer the ranges' GPU addresses lie in. Committed at once, never waited for; the round is
+    /// work in flight as a submission is ([`Self::work_done`] waits for it), so the memory it reads
+    /// stays mapped until it ends. `None` where the backend cannot (the caller hashes on the CPU).
+    fn probe_hashes(
+        &self,
+        _buffers: &[&Self::Buffer],
+        _ranges: &[ProbeRange],
+        _jobs: &[[u32; 2]],
+    ) -> Option<Box<dyn ProbeRound>> {
+        None
+    }
     /// Whether [`Self::note_fill`] keeps what it is told (`BAREMETAL_TRACE_GATE=1` on Metal).
     fn traces_fills(&self) -> bool {
         false

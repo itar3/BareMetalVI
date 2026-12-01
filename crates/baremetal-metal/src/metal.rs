@@ -100,6 +100,8 @@ pub struct Metal {
     /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
     /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
     pub(crate) default_depth: crate::gfx::DepthState,
+    /// The GPU texture probes' queue and pipeline (`probe_gpu.rs`), made at the first round.
+    pub(crate) probe: std::cell::OnceCell<Result<crate::probe_gpu::ProbeGpu, String>>,
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -595,6 +597,7 @@ impl Metal {
             kept_until_done: Default::default(),
             samplers: Default::default(),
             default_depth,
+            probe: Default::default(),
         })
     }
 
@@ -1175,6 +1178,23 @@ impl ComputeBackend for Metal {
             self.count(|c| c.queues += 1);
         }
         Ok(())
+    }
+
+    fn probe_hashes(
+        &self,
+        buffers: &[&Buffer],
+        ranges: &[crate::backend::ProbeRange],
+        jobs: &[[u32; 2]],
+    ) -> Option<Box<dyn crate::backend::ProbeRound>> {
+        let bufs: Vec<_> = buffers.iter().map(|b| &b.buf).collect();
+        match self.encode_probe_hashes(&bufs, ranges, jobs) {
+            Ok(round) => Some(round),
+            Err(e) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("GPU texture probes: {e}; probing on the CPU"));
+                None
+            }
+        }
     }
 
     fn gpu_address(&self, b: &Buffer, title: *const u8) -> u64 {
