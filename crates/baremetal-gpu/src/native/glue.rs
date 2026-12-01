@@ -5865,6 +5865,9 @@ enum ColdWork {
 
 thread_local! {
     static COLD_WORK: std::cell::RefCell<Option<ColdWork>> = const { std::cell::RefCell::new(None) };
+    /// Set for the last round of [`with_list_cold`]: the lookup waits under the lock, as it did
+    /// before the off-lock path, so the draw is not dropped.
+    static COLD_INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn cold_pending() -> bool {
@@ -5873,7 +5876,7 @@ fn cold_pending() -> bool {
 
 /// `BAREMETAL_RENDER_COMPILE_OFFLOCK` (on unless `0`): see [`ColdWork`].
 fn render_offlock() -> bool {
-    baremetal_metal::metal::render_offlock()
+    baremetal_metal::metal::render_offlock() && !COLD_INLINE.get()
 }
 
 /// Runs the off-lock step [`graphics_inner`] left, if any: `true` means record the command again.
@@ -5904,8 +5907,11 @@ fn with_list_cold<R>(this: This, record: impl Fn(&mut MetalTitle, &mut MetalList
             return out;
         }
     }
+    COLD_INLINE.set(true);
+    let out = with_list(this, &record);
+    COLD_INLINE.set(false);
     COLD_WORK.with_borrow_mut(|w| *w = None);
-    with_list(this, &record)
+    out
 }
 
 const COLD_ROUNDS: usize = 4;

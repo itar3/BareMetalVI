@@ -111,7 +111,7 @@ const PASSES_PER_BUFFER: usize = 0;
 type ComputeState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 /// Pipelines a `pipeline-compile` thread is making or has made, by what they are made of.
 pub(crate) type Compiling<T> =
-    std::cell::RefCell<std::collections::HashMap<[u8; 32], std::sync::mpsc::Receiver<crate::archive::Sendable<T>>>>;
+    std::cell::RefCell<std::collections::HashMap<[u8; 32], (std::sync::mpsc::Receiver<crate::archive::Sendable<T>>, std::sync::Arc<CompileDone>)>>;
 
 /// Seconds since the first `Metal::new` (about process start), for the failure trace.
 pub(crate) fn since_start() -> f64 {
@@ -729,16 +729,46 @@ fn compile_later(job: Job) {
     JOBS.1.notify_one();
 }
 
+/// Set when a compile job ends, however it ends. Any number of lookups of the same pipeline can
+/// wait on it, which a receiver (taken by one lookup) cannot do.
+#[derive(Default)]
+pub(crate) struct CompileDone {
+    done: std::sync::Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl CompileDone {
+    fn is_done(&self) -> bool {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.ready.notify_all();
+    }
+}
+
+/// Marks its compile done when the job drops it, by panic too.
+struct Finish(std::sync::Arc<CompileDone>);
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 /// Completion notification for a new render compile. Its result stays in the Metal cache.
 pub struct RenderCompileWait {
-    ready: std::sync::mpsc::Receiver<()>,
+    done: std::sync::Arc<CompileDone>,
     started: std::time::Instant,
     budget: std::time::Duration,
 }
 
 impl RenderCompileWait {
     pub fn wait(self) {
-        let _ = self.ready.recv_timeout(self.budget.saturating_sub(self.started.elapsed()));
+        let left = self.budget.saturating_sub(self.started.elapsed());
+        let done = self.done.done.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.done.ready.wait_timeout_while(done, left, |done| !*done);
     }
 }
 
@@ -783,17 +813,17 @@ pub fn render_compile_wait_pending() -> bool {
     RENDER_WAIT.with_borrow(|state| matches!(state, RenderWaitScope::Waiting(_)))
 }
 
-fn capture_render_wait(budget: std::time::Duration) -> Option<std::sync::mpsc::Sender<()>> {
+/// Hands the recording caller a wait for `done`, if it asked to capture one.
+fn capture_render_wait(budget: std::time::Duration, done: &std::sync::Arc<CompileDone>) -> bool {
     if budget.is_zero() {
-        return None;
+        return false;
     }
     RENDER_WAIT.with_borrow_mut(|state| {
         if !matches!(state, RenderWaitScope::Capture) {
-            return None;
+            return false;
         }
-        let (signal, ready) = std::sync::mpsc::channel();
-        *state = RenderWaitScope::Waiting(RenderCompileWait { ready, started: std::time::Instant::now(), budget });
-        Some(signal)
+        *state = RenderWaitScope::Waiting(RenderCompileWait { done: done.clone(), started: std::time::Instant::now(), budget });
+        true
     })
 }
 
@@ -809,28 +839,36 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
 ) -> Result<Option<T>, String> {
     use std::sync::mpsc::RecvTimeoutError;
     let started = compiling.borrow_mut().remove(&key);
-    let (rx, wait) = match started {
-        Some(rx) => (rx, std::time::Duration::ZERO),
+    let (rx, done, wait) = match started {
+        Some((rx, done)) => {
+            // Another lookup's compile is still running: a caller that records again defers on
+            // it too, so its draw is not put off for want of a wait.
+            if mesh && !done.is_done() && capture_render_wait(wait, &done) {
+                compiling.borrow_mut().insert(key, (rx, done));
+                return Ok(None);
+            }
+            (rx, done, std::time::Duration::ZERO)
+        }
         None => {
             let job = start()?;
             let (tx, rx) = std::sync::mpsc::channel();
-            let signal = if mesh { capture_render_wait(wait) } else { None };
-            let deferred = signal.is_some();
+            let done = std::sync::Arc::new(CompileDone::default());
+            let finish = Finish(done.clone());
             compile_later(Box::new(move || {
+                let _finish = finish;
                 let _ = tx.send(crate::archive::Sendable(job()));
-                drop(signal);
             }));
-            if deferred {
-                compiling.borrow_mut().insert(key, rx);
+            if mesh && capture_render_wait(wait, &done) {
+                compiling.borrow_mut().insert(key, (rx, done));
                 return Ok(None);
             }
-            (rx, wait)
+            (rx, done, wait)
         }
     };
     match rx.recv_timeout(wait) {
         Ok(made) => Ok(Some(made.0)),
         Err(RecvTimeoutError::Timeout) => {
-            compiling.borrow_mut().insert(key, rx);
+            compiling.borrow_mut().insert(key, (rx, done));
             Ok(None)
         }
         Err(RecvTimeoutError::Disconnected) => Err("the pipeline's compile thread ended without a result".into()),
@@ -861,10 +899,11 @@ fn a_new_mesh_compile_can_be_waited_on_outside_the_lookup() {
         within(&compiling, key, budget, true, never_start)
     });
     assert_eq!(running.unwrap(), None);
-    assert!(another_wait.is_none(), "polling a previous compile does not wait again");
+    let another_wait = another_wait.expect("a second lookup of a running compile defers on it too");
 
     release_worker.send(()).unwrap();
     wait.wait();
+    another_wait.wait();
     assert_eq!(within(&compiling, key, Duration::ZERO, true, never_start).unwrap(), Some(7));
 }
 
@@ -1556,7 +1595,7 @@ mod tests {
         let Some(m) = backend() else { return };
         let none = std::time::Duration::ZERO;
         let (tx, rx) = std::sync::mpsc::channel();
-        m.compiling.borrow_mut().insert(compile_key(AFFINE, None), rx);
+        m.compiling.borrow_mut().insert(compile_key(AFFINE, None), (rx, Default::default()));
         assert!(m.create_compute_pipeline_within(AFFINE, None, none).unwrap().is_none());
         // Not waited for again, whatever the frame has left.
         let asked = std::time::Instant::now();
