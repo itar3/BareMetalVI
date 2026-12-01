@@ -321,7 +321,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_REQUIRE_GPU` | bool | off | set, not empty, not 0 | diagnostic | Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead |
 | `BAREMETAL_TRACE_ARCHIVE` | bool | off | number | diagnostic | Logs one line per pipeline archive writer round with what was added and what is left |
 | `BAREMETAL_TRACE_COMMITS` | bool | off | number | diagnostic | Logs each command buffer when committed (encoders, pipelines, counts) and when it completes |
-| `BAREMETAL_TRACE_FRAME_TIME` | bool | off | number | diagnostic | Accounts native host wall time per scope and logs a frame time breakdown |
+| [`BAREMETAL_TRACE_FRAME_TIME`](#baremetal_trace_frame_time) | bool | off | number | diagnostic | Accounts native host wall time per scope and logs a frame time breakdown; 2 also splits GPU idle time by cause |
 | `BAREMETAL_TRACE_GATE` | bool | off | number | diagnostic | Records the largest dispatch record each gate let run or stopped and logs it once a second |
 | `BAREMETAL_TRACE_GPU_FAILS` | enum | unset | value | diagnostic | Any value labels command buffers and reports GPU failures; names keeps labels without encoder execution status |
 | `BAREMETAL_TRACE_INDIRECT_GPU` | list | unset | value | diagnostic | Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all |
@@ -797,3 +797,44 @@ Done for #496 when a few world loads show no `overflow` line.
 ## Origin
 
 #496, from the #227 world-load crash. Another port traced a similar crash to compaction: the title read a compacted size one or two frames late, and the copy ran past its destination. The technique is described in our own words.
+
+### BAREMETAL_TRACE_FRAME_TIME
+
+Log a `frame time:` line at every present with where the host's wall time went.
+
+## Default
+
+Off.
+
+## Values
+
+- `1`: the frame line. Its fields are described in `docs/native-host-diagnostics.md` (search
+  `BAREMETAL_TRACE_FRAME_TIME=1`).
+- `2`: the frame line plus the GPU idle split below.
+
+## GPU idle split (`=2`)
+
+Appended to each `frame time:` line: where the GPU's idle time goes. Over the command buffers
+completed in the interval (not the presentation buffer), sorted by GPU start:
+
+- `gpu_busy`: the union of their GPU intervals (unlike `gpu`, overlaps count once).
+- `idle_starved`: the part of each gap in that union before the next buffer was committed. The GPU
+  waited for the host CPU.
+- `idle_sched`: the rest of the gap. The buffer was committed but started later: event waits such
+  as the queue order event, scheduling.
+- `sched_lat`: commit to GPU start, summed. `in_flight_max`: the most buffers committed and not yet
+  completed at once.
+- `held_value`, `held_fence`, `held_action`: how long queue heads stayed held on the CPU before
+  going on: on a memory value, on a fence Wait, and on a Signal or present not queued yet (a present
+  waiting for its drawable).
+- `event_wait`: for the title's fence events set in the interval, the time from
+  `SetEventOnCompletion` to the set, whether or not the title blocked on them.
+- `origin_wait`: the frame thread's sleeps to the next origin tick (`frame::wait`).
+
+Commit times are `CACurrentMediaTime`, the clock of `GPUStartTime`. Off (`1` or unset): one
+atomic load per command buffer and per pump. Test:
+`frame_time::tests::idle_gaps_are_split_into_waiting_for_the_cpu_and_the_gpus_own`.
+
+## Origin
+
+Frame time breakdown: #23. Idle split: roadmap item B1.2 (#745).

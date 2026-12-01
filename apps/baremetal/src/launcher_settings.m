@@ -469,9 +469,17 @@ static NSString *logField(NSString *text, NSString *pattern) {
 
 #ifdef BAREMETAL_EMBEDDED_SETTINGS
 static LauncherSettings *embeddedSettings;
+static __weak NSMenuItem *hudMenuItem;
+static __weak NSMenuItem *frameTimeMenuItem;
+static __weak NSMenuItem *silentModeMenuItem;
 static int runningHUDState = -1;
 static int pendingHUDChange = -1;
 static int pendingHUDMinimalChange = -1;
+static BOOL runningFrameTimeHUD;
+static int pendingFrameTimeHUD = -1;
+static BOOL runningSilentMode;
+static BOOL canChangeSilentMode = YES;
+static int pendingSilentMode = -1;
 #endif
 
 @implementation LauncherSettings
@@ -638,9 +646,9 @@ static int pendingHUDMinimalChange = -1;
     [self.hudCornerMenu selectItemAtIndex:MAX(corner, 0)];
 }
 
-- (void)changeHUDPreference:(NSSwitch *)sender {
-    BOOL enabled = sender.state == NSControlStateValueOn;
-    if (![self savePreference:@"StatsHUD" value:enabled ? @"1" : @"0"]) {
+- (void)setHUDPreference:(BOOL)enabled {
+    if ([self preferencePath:@"StatsHUD"].length &&
+        ![self savePreference:@"StatsHUD" value:enabled ? @"1" : @"0"]) {
         [self refreshHUDPreference];
         return;
     }
@@ -648,6 +656,39 @@ static int pendingHUDMinimalChange = -1;
     pendingHUDChange = enabled ? 1 : 0;
 #endif
 }
+
+- (void)changeHUDPreference:(NSSwitch *)sender {
+    [self setHUDPreference:sender.state == NSControlStateValueOn];
+}
+
+#ifdef BAREMETAL_EMBEDDED_SETTINGS
+- (void)toggleStatsHUD:(NSMenuItem *)sender {
+    (void)sender;
+    int current = pendingHUDChange >= 0 ? pendingHUDChange : runningHUDState;
+    [self setHUDPreference:current != 1];
+}
+
+- (void)toggleFrameTimeHUD:(NSMenuItem *)sender {
+    (void)sender;
+    BOOL current = pendingFrameTimeHUD >= 0 ? pendingFrameTimeHUD != 0 : runningFrameTimeHUD;
+    if ([self preferencePath:@"FrameTimeHUD"].length &&
+        ![self savePreference:@"FrameTimeHUD" value:current ? @"0" : @"1"]) return;
+    pendingFrameTimeHUD = !current;
+}
+
+- (void)toggleSilentMode:(NSMenuItem *)sender {
+    (void)sender;
+    if (!canChangeSilentMode) return;
+    BOOL current = pendingSilentMode >= 0 ? pendingSilentMode != 0 : runningSilentMode;
+    if ([self preferencePath:@"SilentMode"].length &&
+        ![self savePreference:@"SilentMode" value:current ? @"0" : @"1"]) return;
+    pendingSilentMode = !current;
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    return item.action != @selector(toggleSilentMode:) || canChangeSilentMode;
+}
+#endif
 
 - (void)changeHUDMinimalPreference:(NSButton *)sender {
     BOOL minimal = sender.state == NSControlStateValueOn;
@@ -766,12 +807,21 @@ static int pendingHUDMinimalChange = -1;
 }
 
 - (NSString *)preferencePath:(NSString *)name {
+#ifdef BAREMETAL_EMBEDDED_SETTINGS
+    NSString *hudPath = NSProcessInfo.processInfo.environment[@"BAREMETAL_SETTINGS_HUD_PATH"];
+    if (hudPath.length) {
+        if ([name isEqualToString:@"StatsHUD"]) return hudPath;
+        if ([name isEqualToString:@"FrameTimeHUD"] || [name isEqualToString:@"SilentMode"]) {
+            return [hudPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
+        }
+    }
+#endif
     return [self.savedIcon.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
 }
 
 - (NSString *)readPreference:(NSString *)name {
-    return [NSString stringWithContentsOfFile:[self preferencePath:name]
-                                    encoding:NSUTF8StringEncoding error:nil];
+    NSString *path = [self preferencePath:name];
+    return path.length ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] : nil;
 }
 
 - (BOOL)savePreference:(NSString *)name value:(NSString *)value {
@@ -1224,8 +1274,8 @@ static int pendingHUDMinimalChange = -1;
     self.window = nil;
 }
 
-static void addSettingsItem(NSMenu *menu, LauncherSettings *settings) {
-    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"Settings…"
+static void addSettingsItem(NSMenu *menu, LauncherSettings *settings, NSString *title) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
                                                  action:@selector(showSettings:) keyEquivalent:@","];
     item.target = settings;
     [menu addItem:item];
@@ -1239,7 +1289,7 @@ static void addSettingsItem(NSMenu *menu, LauncherSettings *settings) {
     NSMenu *appMenu = [NSMenu new];
     [menuBar addItem:appItem];
     appItem.submenu = appMenu;
-    addSettingsItem(appMenu, self);
+    addSettingsItem(appMenu, self, @"Settings…");
     [appMenu addItemWithTitle:@"Quit BareMetalVI Settings" action:@selector(terminate:)
                 keyEquivalent:@"q"];
     NSApp.mainMenu = menuBar;
@@ -1300,16 +1350,46 @@ int bm_settings_take_hud_minimal_change(void) {
 
 void bm_settings_set_hud_state(int enabled) {
     runningHUDState = enabled;
+    hudMenuItem.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
     [embeddedSettings refreshHUDPreference];
 }
 
-void bm_settings_add_menu_item(NSMenu *menu, const char *version, const char *revision) {
+int bm_settings_take_frame_time_change(void) {
+    int change = pendingFrameTimeHUD;
+    pendingFrameTimeHUD = -1;
+    return change;
+}
+
+void bm_settings_set_frame_time_state(int enabled) {
+    runningFrameTimeHUD = enabled != 0;
+    frameTimeMenuItem.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+int bm_settings_take_silent_mode_change(void) {
+    int change = pendingSilentMode;
+    pendingSilentMode = -1;
+    return change;
+}
+
+void bm_settings_set_silent_mode_state(int enabled, int canChange) {
+    runningSilentMode = enabled != 0;
+    canChangeSilentMode = canChange != 0;
+    silentModeMenuItem.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    silentModeMenuItem.enabled = canChangeSilentMode;
+}
+
+static NSMenu *addSubmenu(NSMenu *menu, NSString *title) {
+    NSMenu *submenu = [[NSMenu alloc] initWithTitle:title];
+    [menu addItemWithTitle:title action:NULL keyEquivalent:@""].submenu = submenu;
+    return submenu;
+}
+
+void bm_settings_install_menus(NSMenu *menuBar, NSMenu *appMenu, const char *version, const char *revision) {
     NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
     NSString *script = environment[@"BAREMETAL_SETTINGS_SCRIPT"];
     NSString *binary = environment[@"BAREMETAL_SETTINGS_BINARY"];
     NSString *savedIcon = environment[@"BAREMETAL_SETTINGS_ICON_PATH"];
-    if (!script.length || !binary.length || !savedIcon.length) return;
-    // NSMenuItem does not retain its target. One controller serves the application menu.
+    // NSMenuItem does not retain its target. Keep the controller for both menus.
     embeddedSettings = [LauncherSettings new];
     LauncherSettings *settings = embeddedSettings;
     settings.savedIcon = savedIcon;
@@ -1318,7 +1398,25 @@ void bm_settings_add_menu_item(NSMenu *menu, const char *version, const char *re
     settings.version = @(version);
     settings.revision = @(revision);
     settings.revisionLabel = @"Build commit";
-    addSettingsItem(menu, settings);
+    if (script.length && binary.length && savedIcon.length) {
+        addSettingsItem(appMenu, settings, @"Settings");
+    }
+    NSMenuItem *silentItem = [appMenu addItemWithTitle:@"Silent Mode" action:@selector(toggleSilentMode:)
+                                         keyEquivalent:@""];
+    silentItem.target = settings;
+    silentModeMenuItem = silentItem;
+    [appMenu addItem:NSMenuItem.separatorItem];
+
+    NSMenu *viewMenu = addSubmenu(menuBar, @"View");
+    NSMenuItem *hudItem = [viewMenu addItemWithTitle:@"Show Stats HUD" action:@selector(toggleStatsHUD:)
+                                       keyEquivalent:@""];
+    hudItem.target = settings;
+    hudMenuItem = hudItem;
+
+    NSMenuItem *frameTimeItem = [viewMenu addItemWithTitle:@"Show Frame-Time Overlay"
+                                                    action:@selector(toggleFrameTimeHUD:) keyEquivalent:@""];
+    frameTimeItem.target = settings;
+    frameTimeMenuItem = frameTimeItem;
 }
 #else
 int main(int argc, const char *argv[]) {

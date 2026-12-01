@@ -26,6 +26,7 @@ use baremetal_platform::sync::{Event, Semaphore};
 use baremetal_platform::thread;
 
 mod coreaudio;
+pub use coreaudio::set_windowed_mute;
 pub(crate) mod fake_dll;
 pub(crate) mod files;
 mod mf;

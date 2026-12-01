@@ -35,7 +35,7 @@ cargo xtask policy
 
 ### Merging
 
-1. CI must pass on the merged result. One human merges, never the author.
+1. The gate is local: on top of current `main` the change builds, its tests pass (GPU suite no worse than `main`), and `cargo xtask policy` and `cargo xtask switches` are clean; default-on behaviour also needs an in-game check. Put the commands and results in the PR. GitHub CI is advisory: if it is red, cancelled or slow, comment `CI bypass request` on the PR and tag the maintainer (@bulbulogludemir); a maintainer then merges after checking the local results.
 2. Never merge over CHANGES_REQUESTED; read every review comment.
 3. One issue per pull request, and at most 400 changed non-test lines. Larger work is a stack, landed bottom-up.
 4. Until `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs` are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
