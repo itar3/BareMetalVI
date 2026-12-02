@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// A builder program of the copy shape (`native::bvh_copy_trace`).
     #[cfg(target_os = "macos")]
     builder_copy: bool,
+    /// The ray passes it is (`native::ray_skip`), from its container's program names.
+    #[cfg(target_os = "macos")]
+    ray_part: u8,
     #[cfg(target_os = "macos")]
     ambient: Option<crate::native::ambient::Role>,
     /// Shared source container. Native graphics retains it for rectangle-list translation
@@ -277,6 +280,21 @@ fn builder_container(bytes: &[u8]) -> (bool, bool) {
     (builder, programs.iter().any(|p| p.is_spilled() && copy(p)))
 }
 
+/// The ray passes a compute container holds, by the program names its bytes carry
+/// (`crate::native::ray_skip`): a [`crate::native::ray_skip`] part bit, 0 for none.
+#[cfg(target_os = "macos")]
+fn ray_part_of(bytes: &[u8]) -> u8 {
+    let mut part = 0;
+    for (i, _) in bytes.windows(3).enumerate().filter(|(_, w)| *w == b"CS_") {
+        for (bit, name) in crate::native::ray_skip::NAMES {
+            if bytes[i..].starts_with(name) {
+                part |= bit;
+            }
+        }
+    }
+    part
+}
+
 /// The list of first binds ([`crate::prewarm::FirstBinds`]), read from the cache folder on first use.
 #[cfg(target_os = "macos")]
 fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> R {
@@ -297,6 +315,8 @@ impl Shader {
         #[cfg(target_os = "macos")]
         let builder = if stage == "compute" { builder_container(bytes) } else { (false, false) };
         #[cfg(target_os = "macos")]
+        let ray_part = if stage == "compute" { ray_part_of(bytes) } else { 0 };
+        #[cfg(target_os = "macos")]
         held_add(stage, bytes.len());
         Shader {
             stage,
@@ -308,6 +328,8 @@ impl Shader {
             builder: stage == "compute" && builder.0,
             #[cfg(target_os = "macos")]
             builder_copy: stage == "compute" && builder.1,
+            #[cfg(target_os = "macos")]
+            ray_part,
             #[cfg(target_os = "macos")]
             ambient,
             #[cfg(any(windows, test, target_os = "macos"))]
@@ -797,6 +819,8 @@ struct Pipeline {
     builder: bool,
     #[cfg(target_os = "macos")]
     builder_copy: bool,
+    #[cfg(target_os = "macos")]
+    ray_part: u8,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
@@ -813,6 +837,12 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 #[cfg(target_os = "macos")]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+/// The ray passes this compute pipeline is (`native::ray_skip`), 0 for none.
+#[cfg(target_os = "macos")]
+pub(crate) fn ray_part(this: This) -> u8 {
+    if this.is_null() { 0 } else { pipeline(this).ray_part }
 }
 
 /// Whether this pipeline is a builder program of the copy shape (`native::bvh_copy_trace`).
@@ -1102,6 +1132,8 @@ fn hand_out(
         builder: matches!(shaders.as_slice(), [shader] if shader.builder),
         #[cfg(target_os = "macos")]
         builder_copy: matches!(shaders.as_slice(), [shader] if shader.builder_copy),
+        #[cfg(target_os = "macos")]
+        ray_part: match shaders.as_slice() { [shader] => shader.ray_part, _ => 0 },
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2591,5 +2623,21 @@ mod pieces_tests {
         record[16..24].copy_from_slice(&0u64.to_le_bytes());
         // SAFETY: as above.
         assert!(unsafe { compute_container(Some(&root), record.as_ptr()) }.is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod ray_part_tests {
+    /// The ray passes are found by the program names a container carries, wherever they sit.
+    #[test]
+    fn ray_passes_are_known_by_their_program_names() {
+        use crate::native::ray_skip::{ACTIVATE, RESOLVE, SHADOW};
+        let with = |name: &[u8]| [b"\0\0junk CS_Other\0".as_slice(), name, b"_Wrapped\0tail".as_slice()].concat();
+        assert_eq!(super::ray_part_of(&with(b"CS_RaytraceShadows_Mixed")), SHADOW);
+        assert_eq!(super::ray_part_of(&with(b"CS_TraceShadowRays_Local")), SHADOW);
+        assert_eq!(super::ray_part_of(&with(b"CS_ScreenProbes_ActivateRays")), ACTIVATE);
+        assert_eq!(super::ray_part_of(&with(b"CS_RaytracingResolve_Glass")), RESOLVE);
+        assert_eq!(super::ray_part_of(&with(b"CS_ScreenProbes_TemporalResolve")), 0);
+        assert_eq!(super::ray_part_of(b"CS_"), 0);
     }
 }

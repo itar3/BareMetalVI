@@ -65,6 +65,7 @@ pub(crate) mod list_local;
 pub mod memory;
 #[cfg(target_os = "macos")]
 mod packet_prep;
+pub(crate) mod ray_skip;
 mod recorded_root;
 pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
