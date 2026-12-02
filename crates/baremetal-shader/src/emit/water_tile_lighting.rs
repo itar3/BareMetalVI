@@ -106,6 +106,7 @@ mod tests {
         let unit = unit_move(&mv.to_le_bytes(), 0).unwrap();
         let code = [NOP, mv, 0xabcd, 0xef01, NOP, NOP];
         let mut bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+        #[allow(clippy::single_range_in_vec_init)] // one patched range, as a list
         append(&mut bytes, 4..20, unit, &[8..16]);
         assert_eq!(
             bytes,
