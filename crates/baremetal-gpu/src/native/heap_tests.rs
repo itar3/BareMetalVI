@@ -4113,3 +4113,21 @@ fn own_pixel_64_bit_maxima_are_exact_without_locks() {
     }
 }
 
+
+/// Local check (`BAREMETAL_CORPUS_FILES=<file>[,<file>...]`, ignored): the texture index sources
+/// the analysis finds in dumped shader containers.
+#[test]
+#[ignore]
+fn local_texture_index_sources_of_corpus_files() {
+    use crate::native::list::Binding;
+    let Ok(files) = std::env::var("BAREMETAL_CORPUS_FILES") else { return };
+    for f in files.split(',') {
+        let data = std::fs::read(f).unwrap();
+        let shader = baremetal_shader::emit::translate_with(&data, shaders::options()).unwrap();
+        let b = Binding::of(&shader);
+        eprintln!("{f}: {} sources", b.texture_indices.len());
+        for s in &b.texture_indices {
+            eprintln!("  {s:?}");
+        }
+    }
+}

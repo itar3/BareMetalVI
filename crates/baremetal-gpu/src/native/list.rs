@@ -1496,10 +1496,22 @@ fn scan_dxil_info(
                             // or-ed with a constant below `1 << k` (#230).
                             let mut terms = vec![offset];
                             let (mut base, mut byte_offset, mut stride) = (None, 0u32, 0u32);
-                            let lane = |v: u32| -> Option<u32> {
+                            let shl = |v: u32| -> Option<u32> {
                                 let Node::Shl(x, k) = node_of(v)? else { return None };
                                 let k = constant(k)?;
                                 (constant(x).is_none() && (2..=8).contains(&k)).then_some(1 << k)
+                            };
+                            // A slot worked out on two paths joins in a phi: every arm the same
+                            // `slot << k` (#230; the prison characters' metalness slots).
+                            let lane = |v: u32| -> Option<u32> {
+                                match node_of(v)? {
+                                    Node::Phi(start, len) if len > 0 => {
+                                        let args = phi_args.get(start as usize..start as usize + usize::from(len))?;
+                                        let first = shl(args[0])?;
+                                        args.iter().all(|&a| shl(a) == Some(first)).then_some(first)
+                                    }
+                                    _ => shl(v),
+                                }
                             };
                             for _ in 0..32 {
                                 let Some(t) = terms.pop() else { break };
@@ -1555,11 +1567,21 @@ fn scan_dxil_info(
                         let loaded_textures = |index, out: &mut Vec<StageTextureIndex>| {
                             let Some(Node::LShr(address, shift)) = node_of(index) else { return };
                             let Some((shifted, add)) = strip_adds(address, node_of, constant) else { return };
-                            let Some(Node::Shl(word, up)) = node_of(shifted) else { return };
-                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
+                            if add != 0 || constant(shift) != Some(5) {
                                 return;
                             }
-                            let mut words = vec![(word, false)];
+                            // The shifted handle, or each one a select picks between a loaded handle
+                            // and another value (#230): the loaded arms.
+                            let arms = match node_of(shifted) {
+                                Some(Node::Select(t, f)) => vec![(t, true), (f, true)],
+                                _ => vec![(shifted, false)],
+                            };
+                            let mut words = Vec::new();
+                            for (arm, picked) in arms {
+                                if let Some(Node::Shl(word, up)) = node_of(arm) && constant(up) == Some(5) {
+                                    words.push((word, picked));
+                                }
+                            }
                             for _ in 0..TEXTURE_INDEX_WORDS {
                                 let Some((w, picked)) = words.pop() else { return };
                                 match node_of(w) {
