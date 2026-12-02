@@ -4167,3 +4167,49 @@ fn a_layered_depth_texture_written_through_an_array_view_gets_a_twin_of_every_sl
     let view = super::twin::plane_view_of(format, Some((0, 1)), ViewDesc::IDENTITY, Some(ViewDim::D2Array), Some((1, 2)), 3);
     assert_eq!((view.dim, view.slices), (Some(ViewDim::D2Array), (1, 2)), "a view keeps its slice range");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retirement_holds_only_pool_blocks_with_unfinished_work() {
+    let h = NativeHost::new(Recording::default());
+    h.backend.work.set(Some((5, 4)));
+    let unmapped = crate::resource::RawMemory::zeroed_with_drop(65536, 65536, || {});
+    assert!(h.defer_or_return_memory_for(unmapped, true).is_some());
+
+    let raw = crate::resource::RawMemory::zeroed_with_drop(65536, 65536, || {});
+    let addr = raw.address() as usize;
+    let pool = PoolInfo { id: 1, base: addr, len: 65536, memory_entry: None };
+    h.memory.mapped(addr, pool.len, &pool, 0);
+    assert!(h.defer_or_return_memory_for(raw, true).is_none());
+    assert!(h.take_ready_memory().is_empty());
+    h.backend.work.set(Some((6, 5)));
+    let ready = h.take_ready_memory();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].address(), addr as u64);
+    h.memory.unmapped(addr, pool.len);
+    drop(ready);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retirement_keeps_an_unfinished_pool_block_mapped_at_teardown() {
+    static FREED: AtomicBool = AtomicBool::new(false);
+    FREED.store(false, Ordering::Relaxed);
+    let h = NativeHost::new(Recording::default());
+    let size = 65536;
+    let raw = crate::resource::RawMemory::zeroed_with_drop(size, size, || {
+        FREED.store(true, Ordering::Release);
+    });
+    let ptr = raw.as_ptr();
+    let addr = ptr as usize;
+    let pool = PoolInfo { id: 1, base: addr, len: size, memory_entry: None };
+    h.memory.mapped(addr, pool.len, &pool, 0);
+    h.backend.work.set(Some((5, 4)));
+    assert!(h.defer_or_return_memory_for(raw, true).is_none());
+    drop(h);
+    assert!(!FREED.load(Ordering::Acquire));
+
+    // SAFETY: the synthetic backend submits no real work. The allocation was retained
+    // with this layout when the host dropped, and no other code can access it now.
+    unsafe { std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align(size, size).unwrap()) };
+}
