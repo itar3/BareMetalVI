@@ -305,6 +305,37 @@ fn nanos(time: Duration) -> u64 {
     time.as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+}
+
+/// The host's tick count for [`Timer`]: `mach_absolute_time` is ~5 ns a read on this hardware,
+/// `Instant::now` (`clock_gettime`) ~13 ns, and a traced frame starts ~100,000 timers (one per
+/// mirrored descriptor and several per command), each reading the clock twice.
+#[inline]
+fn ticks() -> u64 {
+    // SAFETY: no arguments; reads the monotonic counter.
+    unsafe { mach_absolute_time() }
+}
+
+/// Nanoseconds in `ticks` of [`ticks`] (the timebase is 125/3 on Apple silicon, 1/1 on Intel).
+#[inline]
+fn tick_nanos(ticks: u64) -> u64 {
+    static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+    let (numer, denom) = *TIMEBASE.get_or_init(|| {
+        let mut info = [0u32; 2];
+        // SAFETY: writes the two words of `mach_timebase_info_data_t`.
+        let ok = unsafe { mach_timebase_info(&mut info) } == 0 && info[0] != 0 && info[1] != 0;
+        if ok { (u64::from(info[0]), u64::from(info[1])) } else { (1, 1) }
+    });
+    if numer == denom {
+        ticks
+    } else {
+        (u128::from(ticks) * u128::from(numer) / u128::from(denom)).min(u128::from(u64::MAX)) as u64
+    }
+}
+
 /// A timed host-work scope. Use after acquiring any explicit pacing waits.
 pub(crate) struct CpuScope(u64);
 
@@ -330,7 +361,8 @@ impl Drop for CpuScope {
 /// A disabled timer neither reads the clock nor updates counters. Counted scopes record
 /// their time and count together on exit, including early returns and errors.
 pub struct Timer {
-    started: Option<Instant>,
+    /// When the scope started, in [`ticks`].
+    started: Option<u64>,
     metric: Metric,
     count: Option<Metric>,
     _cpu: Option<CpuScope>,
@@ -349,14 +381,18 @@ impl Timer {
 
     #[inline]
     fn with_count(metric: Metric, count: Option<Metric>) -> Self {
-        let started = start();
+        let started = enabled().then(ticks);
         let cpu = started.filter(|_| metric.samples_cpu()).map(|_| CpuScope::start());
         Self { started, metric, count, _cpu: cpu }
     }
 
+    /// When the scope started, as an `Instant` (from its tick count; to the nanosecond).
     #[inline]
     pub fn started(&self) -> Option<Instant> {
-        self.started
+        self.started.map(|at| {
+            let (now, instant) = (ticks(), Instant::now());
+            instant.checked_sub(Duration::from_nanos(tick_nanos(now.saturating_sub(at)))).unwrap_or(instant)
+        })
     }
 }
 
@@ -364,7 +400,7 @@ impl Drop for Timer {
     #[inline]
     fn drop(&mut self) {
         if let Some(started) = self.started {
-            TOTAL.add(self.metric, nanos(started.elapsed()));
+            TOTAL.add(self.metric, tick_nanos(ticks().saturating_sub(started)));
             if let Some(count) = self.count {
                 TOTAL.add(count, 1);
             }
@@ -718,6 +754,18 @@ mod tests {
         assert!(near(sched, 2.0), "{sched}");
         assert!(near(lat, 5.0), "{lat}");
         assert_eq!(idle_split(&mut []), [0.0; 4]);
+    }
+
+    #[test]
+    fn timer_ticks_measure_what_the_instant_clock_measures() {
+        let (t0, i0) = (ticks(), Instant::now());
+        std::thread::sleep(Duration::from_millis(30));
+        let (t1, i1) = (ticks(), Instant::now());
+        let by_ticks = tick_nanos(t1 - t0) as i128;
+        let by_instant = nanos(i1 - i0) as i128;
+        // The two clocks are read a few nanoseconds apart at each end.
+        assert!((by_ticks - by_instant).abs() < 200_000, "ticks {by_ticks} ns, instant {by_instant} ns");
+        assert!(by_ticks >= 30_000_000);
     }
 
     #[test]
