@@ -102,6 +102,9 @@ pub fn options() -> Options {
         // data"). Off by default; keyed only when on (`settings`).
         descriptor_as_data: std::env::var_os("BAREMETAL_DESCRIPTOR_AS_DATA").is_some_and(|v| v == "1"),
         lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
+        lds_first_init: baremetal_core::switches::LDS_FIRST_INIT.on(),
+        wide_loop_exits: baremetal_core::switches::SHADER_WIDE_LOOP_EXITS.on(),
+        water_tile_lighting: baremetal_core::switches::SHADER_WATER_TILE_LIGHTING.on(),
         quad_sample_mask: sample_mask_on(),
         // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
         // options, so of the shader cache key.

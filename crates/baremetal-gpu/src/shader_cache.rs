@@ -372,6 +372,9 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         // An A/B of the native host's barrier forms (#323).
         barrier_fence: baremetal_shader::emit::BarrierFence::Translator,
         lds_bounds: false,
+        lds_first_init: false,
+        wide_loop_exits: false,
+        water_tile_lighting: false,
         quad_sample_mask: false,
         // Native 16-bit multiply-adds are measured on the Metal host only (#708).
         native_f16: false,

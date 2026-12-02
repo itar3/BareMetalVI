@@ -62,7 +62,7 @@ pub(super) fn writes_occlusion(p: &Program, st: &Structured) -> bool {
                 | Atom::Quad(v)
                 | Atom::Opaque(v)
                 | Atom::Split(v) => Some(v),
-                Atom::Constant(_) => None,
+                Atom::Constant(_) | Atom::HostBranch(_) => None,
             });
         depends_on_intersection(roots.collect(), &definitions)
     })

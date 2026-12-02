@@ -417,6 +417,8 @@ super::switches! {
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
+    TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
+        "Requires 64 KiB alignment for water height texture copy-back in render XOR layout (ported from foxhound, #22, expires 2026-12-16)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
@@ -625,6 +627,12 @@ super::switches! {
         "Extends a guessed vertex shader's trailing root constants through consecutive scalar inputs";
     LDS_BOUNDS: Bool = "off", Shader, Experimental, Number,
         "Bounds-checks shader LDS accesses (audit tracker #528; review by 2026-12-15)";
+    LDS_FIRST_INIT: Bool = "off", Shader, Experimental, Number,
+        "Lets thread zero initialize LDS even when EXEC masks it out (ported from foxhound, #22, expires 2026-12-16)";
+    SHADER_WIDE_LOOP_EXITS: Bool = "off", Shader, Experimental, Number,
+        "Retries split-wave compute loops with host-wave-uniform exits (ported from foxhound, #22, expires 2026-12-16)";
+    SHADER_WATER_TILE_LIGHTING: Bool = "off", Shader, Experimental, Number,
+        "Rewrites water tile allocation and lighting writers on wave32 hosts (ported from foxhound, #22, expires 2026-12-16)";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
     NO_ORDERED_ATOMICS: Bool = "off", Shader, KillSwitch, Number,

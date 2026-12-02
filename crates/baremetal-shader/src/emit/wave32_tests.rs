@@ -11,6 +11,48 @@ use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 use crate::{io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
+
+#[test]
+fn masked_thread_zero_still_initializes_lds_with_the_experiment() {
+    let words = [
+        0x7DAA_0080, // v_cmpx_ne_u32 exec, 0, v0 (thread zero leaves EXEC)
+        0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0 (no lane is selected)
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0287, // v_mov_b32 v2, 7
+        0xD834_0008, 0x0000_0201, // ds_write_b32 v1, v2 offset:8
+        S_ENDPGM,
+    ];
+    let before = lowered(&words, 8, true, true).unwrap();
+    let options = super::Options { lds_first_init: true, ..Default::default() };
+    let after = lowered_with(&words, 8, true, true, options).unwrap();
+    assert_ne!(before.dxil, after.dxil);
+    assert_eq!(after.values.unwrap().run(8, &[], false).lds_writes, [(0, 2)]);
+
+    let mut invalid = words;
+    invalid[4] = 0xD834_0200; // first byte beyond declared LDS
+    let out = lowered_with(&invalid, 8, true, true, options).unwrap();
+    assert!(out.values.unwrap().run(8, &[], false).lds_writes.is_empty());
+}
+
+#[test]
+fn split_wave_loop_exit_is_voted_on_only_with_the_experiment() {
+    let words = [
+        0x7E02_0300, // v_mov_b32 v1, v0
+        0x7DAA_0280, // loop: v_cmpx_ne_u32 exec, 0, v1
+        0x4A02_02C1, // v_add_nc_u32 v1, -1, v1
+        0xBF89_FFFD, // s_cbranch_execnz loop
+        0xD8D4_041F, 0x0300_0001, // ds_swizzle_b32 v3, v1 offset:0x41f
+        S_ENDPGM,
+    ];
+    let before = lowered(&words, 64, false, true).unwrap();
+    let options = super::Options { wide_loop_exits: true, ..Default::default() };
+    let after = lowered_with(&words, 64, false, true, options).unwrap();
+    assert_eq!(before.host_loop_votes, 0);
+    assert_eq!(after.host_loop_votes, 1);
+    assert_eq!(after.wave_size, Some(32));
+    assert_eq!(lowered_with(&words, 64, false, false, options).unwrap().host_loop_votes, 0);
+}
+
 /// `s_cbranch_execz` and `s_cbranch_scc1` over the next `words` words.
 const fn skip_execz(words: u32) -> u32 {
     0xBF88_0000 | words

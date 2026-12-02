@@ -1036,6 +1036,18 @@ impl BackMode {
             }
         }
     }
+
+    fn accepts_layout(info: &TextureInfo, require_water_alignment: bool) -> bool {
+        let desc = &info.layout.desc;
+        // The aligned-height restriction is ported from readmet3xt-lab/foxhound (GPL-3.0), commit 467a5b5.
+        // TextureInfo already carries the console-specific XOR equations.
+        !require_water_alignment
+            || info.dimension != Dimension::Tex2d
+            || (info.width, info.height, info.depth_or_layers, info.format) != (256, 256, 1, 41)
+            || desc.swizzle != baremetal_formats::texture::Swizzle::SW_64KB_R_X
+            || (desc.mips, desc.samples) != (1, 1)
+            || (info.memory as usize).is_multiple_of(65536)
+    }
 }
 
 /// The texture and the specific title mapping named when the work went to the GPU.
@@ -1116,10 +1128,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
         let written = host.take_written();
         let Some((fence, value)) = signal else { return };
         let pools = host.memory();
+        let require_water_alignment = baremetal_core::switches::TEXTURE_BACK_WATER_ALIGNED.on();
         let targets: Vec<_> = written.into_iter().filter_map(|key| {
             let t = textures.get(&key)?;
             let info = &t.info;
-            if !self.mode.includes(info) {
+            if !self.mode.includes(info) || !BackMode::accepts_layout(info, require_water_alignment) {
                 return None;
             }
             if info.size > BACK_LIMIT {
@@ -6190,6 +6203,40 @@ mod tests {
         assert_eq!(first_hash, Some(crate::native::content_hash::hash(&first_copy)));
         assert!(memory.iter().all(|&b| b == 0x5a));
         assert_eq!(last, first_hash);
+
+    #[test]
+    fn water_height_readback_alignment_applies_only_to_render_xor() {
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X,
+        };
+        let mut info = TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 41,
+            width: 256,
+            height: 256,
+            depth_or_layers: 1,
+            flags: UNORDERED_ACCESS,
+            layout: Layout::new(&desc).unwrap(),
+            memory: std::ptr::without_provenance(0x10000),
+            size: 256 * 256 * 4,
+        };
+        assert!(BackMode::Water.includes(&info));
+        assert!(BackMode::accepts_layout(&info, true));
+        info.memory = std::ptr::without_provenance(0x10100);
+        assert!(!BackMode::accepts_layout(&info, true));
+        assert!(BackMode::accepts_layout(&info, false));
+        info.layout = Layout::new(&Desc { swizzle: Swizzle::LINEAR, ..desc }).unwrap();
+        assert!(BackMode::accepts_layout(&info, true));
     }
 
     /// Every mip, array slice and depth slice goes up and comes back where it was: 1D, 2D and 3D,

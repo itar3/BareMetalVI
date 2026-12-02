@@ -289,6 +289,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod wave;
+mod water_tile_lighting;
 #[cfg(test)]
 mod wave32_tests;
 #[cfg(test)]
@@ -536,6 +537,12 @@ pub struct Options {
     pub volume_uav_range: bool,
     /// Guard console LDS reads, writes and atomics against the declared LDS allocation.
     pub lds_bounds: bool,
+    /// Let thread zero run recognized constant LDS initializers independently of EXEC.
+    pub lds_first_init: bool,
+    /// Retry split-wave compute loops with host-wave-uniform mask branches.
+    pub wide_loop_exits: bool,
+    /// Apply the scoped water tile allocation and writer workarounds.
+    pub water_tile_lighting: bool,
     /// Translated pixel shaders read and apply the draw's quad sample mask.
     pub quad_sample_mask: bool,
     /// Replace a static pixel CBV dword with the host frame interval.
@@ -804,7 +811,7 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             stage.map_or(matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms), |want| p.stage == want)
@@ -813,6 +820,9 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    if options.wave32_host && options.water_tile_lighting {
+        water_tile_lighting::rewrite(&c.digest, &mut native);
+    }
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (p, st) = crate::range::build_with_thread_counts(

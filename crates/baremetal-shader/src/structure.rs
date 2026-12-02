@@ -64,6 +64,8 @@ pub enum Atom {
     Split(Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// A branch taken together by the lanes of one host wave.
+    HostBranch(usize),
 }
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
@@ -830,6 +832,8 @@ pub struct Structured {
     /// Lockstep in the paired form (`emit/lockstep.rs`): each host thread runs two console
     /// lanes, so a console wave of 64 is one host wave of 32. Set by the lockstep retry.
     pub paired: bool,
+    /// Per host-wide branch, the original lane predicate and whether the vote is any or all.
+    pub(crate) host_branches: Map<usize, (Bool, bool)>,
 }
 
 impl Structured {
@@ -915,6 +919,17 @@ fn structure_as(
     if !helpers {
         l.kills.clear();
     }
+    settle(l)
+}
+
+pub(crate) fn structure_wide_host(program: &Program, branches: Map<usize, bool>) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, false)?;
+    l.kills.clear();
+    l.host_branches = branches;
+    settle(l)
+}
+
+fn settle(mut l: Lanes<'_>) -> Result<Structured, ShaderError> {
     loop {
         let (execs, kill_lanes) = l.masks_in_order();
         while let Some(key) = l.console_pending.pop() {
@@ -923,7 +938,7 @@ fn structure_as(
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
         // Once a loop's back edges are known: a swap's copy of such a join is a mask after all.
-        let loops = if swaps { l.new_loop_masks() } else { Vec::new() };
+        let loops = if l.swaps { l.new_loop_masks() } else { Vec::new() };
         if wrong.is_empty() && loops.is_empty() {
             return l.finish(&execs, kill_lanes, &cond);
         }
@@ -1068,6 +1083,8 @@ struct Lanes<'a> {
     first: Vec<Bool>,
     /// Per block ending in a branch: when a lane takes it.
     when: Vec<Option<Bool>>,
+    host_branches: Map<usize, bool>,
+    host_conditions: Map<usize, (Bool, bool)>,
     /// See [`Structured::active`].
     active: Set<Value>,
     /// See [`Structured::restored`].
@@ -1146,6 +1163,8 @@ impl<'a> Lanes<'a> {
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
+            host_branches: Map::default(),
+            host_conditions: Map::default(),
             active: Set::default(),
             restored: Map::default(),
             restored_const: Map::default(),
@@ -1299,6 +1318,7 @@ impl<'a> Lanes<'a> {
         self.joins.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
+        self.host_conditions.clear();
         self.active.clear();
     }
 
@@ -1417,6 +1437,10 @@ impl<'a> Lanes<'a> {
                     } else if self.kill_exit(not_taken) {
                         w = Bool::TRUE;
                     }
+                }
+                if let Some(&any) = self.host_branches.get(&b) {
+                    self.host_conditions.insert(b, (w, any));
+                    w = self.b.atom(Atom::HostBranch(b), self.index[b]);
                 }
                 self.when[b] = Some(w);
             }
@@ -1610,6 +1634,7 @@ impl<'a> Lanes<'a> {
             reach: cond.to_vec(),
             lockstep: self.lockstep,
             paired: false,
+            host_branches: self.host_conditions,
         })
     }
 
