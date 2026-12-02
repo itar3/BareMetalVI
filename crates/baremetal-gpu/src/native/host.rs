@@ -5152,16 +5152,69 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 });
             }
-            // A shader that indexes the heap itself reads twins the tables above do not show: copy
-            // into every twin whose depth side is newer (not the command's own depth target). Its
-            // writes stay unknown, so nothing is marked written.
+            // Views the shaders take from the heap themselves (#4: such uses moved nothing).
+            // Those the shader analysis bounds to an entry (past a bound table, or fixed) follow
+            // the rules of the tables above, writes included; before an unbounded one every twin
+            // is made current on both sides, as it may read either (a depth-format view reads the
+            // depth texture, a colour view of its plane the twin). In gameplay the shadow maps are
+            // rendered by compute (`CS_ShadowRenderTiled*`) and the shadow masks read them so.
             if twin::heap_reads()
                 && let Some(b) = binding
-                && (b.heap || b.ps.as_ref().is_some_and(|p| p.heap))
             {
-                for t in twins.values().flatten() {
-                    if t.newer.get() == twin::DEPTH && !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
-                        need(t, twin::TWIN, false);
+                let resource_heap = match c {
+                    Cmd::Dispatch { heaps, .. } | Cmd::Draw { heaps, .. } => heaps.0.as_ref(),
+                    _ => None,
+                };
+                let stages = [
+                    b.heap.then_some(&b.heap_access),
+                    b.ps.as_ref().filter(|p| p.heap).and(b.ps_heap_access.as_ref()),
+                ];
+                let mut unbounded = false;
+                for access in stages.into_iter().flatten() {
+                    unbounded |= access.unbounded;
+                    for el in &access.bounded {
+                        let (h, entry, writes) = match *el {
+                            StageHeapElem::Table { slot, offset, writes } => {
+                                match root.and_then(|r| r.get(usize::from(slot))).and_then(Option::as_ref) {
+                                    Some(Root::Table(h, at)) if h.kind == HeapKind::Resource => (h, at + offset as usize, writes),
+                                    _ => continue,
+                                }
+                            }
+                            StageHeapElem::Fixed { index, writes } => match resource_heap {
+                                Some(h) => (h, index as usize, writes),
+                                None => continue,
+                            },
+                            StageHeapElem::Pairs { .. } => continue,
+                        };
+                        if entry >= h.count {
+                            continue;
+                        }
+                        let of_key = |key: &usize| twins.get(key).and_then(Option::as_ref).filter(|t| !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)));
+                        let mut found: Vec<(Rc<Twin<B>>, u8, bool)> = Vec::new();
+                        h.depth_srvs.borrow().for_each_in(entry..entry + 1, |_, key| {
+                            if let Some(t) = of_key(key) { found.push((t.clone(), twin::DEPTH, false)); }
+                        });
+                        h.twin_srvs.borrow().for_each_in(entry..entry + 1, |_, key| {
+                            if let Some(t) = of_key(key) { found.push((t.clone(), twin::TWIN, false)); }
+                        });
+                        h.twin_uavs.borrow().for_each_in(entry..entry + 1, |_, key| {
+                            if let Some(t) = of_key(key) { found.push((t.clone(), twin::TWIN, writes)); }
+                        });
+                        for (t, side, writes) in found {
+                            need(&t, side, writes);
+                        }
+                    }
+                }
+                if unbounded {
+                    for t in twins.values().flatten() {
+                        if target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
+                            continue;
+                        }
+                        match t.newer.get() {
+                            twin::DEPTH => need(t, twin::TWIN, false),
+                            twin::TWIN => need(t, twin::DEPTH, false),
+                            _ => {}
+                        }
                     }
                 }
             }
