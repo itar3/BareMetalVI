@@ -33,8 +33,28 @@ use baremetal_backend::backend::ComputeBackend;
 pub const PAGE: u64 = 1 << 16;
 /// How much of a pool one view pair covers before the next one starts: `size` is 32 bits.
 pub const CHUNK: u64 = 1 << 31;
-/// Pairs of views the host writes into every resource heap (pair 0 is the null view).
-pub const PAIRS: usize = 256;
+/// Pairs of views the host writes into every resource heap (pair 0 is the null view). 256 ran
+/// out about 45 s into the world with `BAREMETAL_POOL_WINDOWS` (32 MiB windows: ~250 for the
+/// title's big pool alone, plus every other pool): from then on the pages of further pools read
+/// as zero and dropped their writes, so models drew nothing, textures and lights came out black
+/// and GPU results the title reads back (streaming feedback) were lost, differently each run. A
+/// pair costs two heap entries in every resource heap; the translator clamps heap indices at
+/// `NULL_BUFFER_VIEW` (2^21 - 2), far above the title's heaps plus 2 x 2048.
+pub const PAIRS: usize = 2048;
+
+/// Pairs a heap may use: [`PAIRS`], or fewer with `BAREMETAL_VIEW_PAIRS=<n>` (for A/B runs against the
+/// old 256; at least 2).
+fn pair_limit() -> usize {
+    #[cfg(test)]
+    return PAIRS;
+    #[cfg(not(test))]
+    {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("BAREMETAL_VIEW_PAIRS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(PAIRS, |n| n.clamp(2, PAIRS))
+        })
+    }
+}
 /// Entries the host adds to every resource heap, for the view pairs.
 pub const RESERVED: usize = 2 * PAIRS;
 
@@ -81,6 +101,11 @@ pub struct Mapping {
 pub struct Pairs {
     pub keys: Vec<Option<PairKey>>,
     pub epoch: u64,
+    /// Where each live key is in `keys` (a lookup per mapping of every table rebuild: up to
+    /// [`PAIRS`] keys, too many to search).
+    index: std::collections::HashMap<PairKey, usize>,
+    /// The released slots of `keys`, given again lowest first.
+    free: std::collections::BTreeSet<usize>,
 }
 
 #[cfg(test)]
@@ -93,22 +118,28 @@ impl Pairs {
     fn pair(&mut self, key: PairKey) -> Option<u32> {
         #[cfg(test)]
         SEARCHES.with(|n| n.set(n.get() + 1));
-        let n = match self.keys.iter().rposition(|k| *k == Some(key)) {
-            Some(n) => n,
-            None => match self.keys.iter().position(Option::is_none) {
+        let n = match self.index.get(&key) {
+            Some(&n) => n,
+            None => match self.free.pop_first() {
                 Some(n) => {
                     self.keys[n] = Some(key);
+                    self.index.insert(key, n);
                     self.epoch += 1;
                     n
                 }
-                None if self.keys.len() + 1 < PAIRS => {
+                None if self.keys.len() + 1 < pair_limit() => {
                     self.keys.push(Some(key));
-                    self.keys.len() - 1
+                    let n = self.keys.len();
+                    if n.is_power_of_two() && n >= 256 {
+                        tracing::info!(pairs = n, limit = pair_limit() - 1, "title memory view pairs in use");
+                    }
+                    self.index.insert(key, n - 1);
+                    n - 1
                 }
                 None => {
                     static FULL: std::sync::Once = std::sync::Once::new();
                     FULL.call_once(|| {
-                        tracing::warn!(pairs = PAIRS - 1, "every title memory view pair is taken: pages of further pools read as zero and drop their writes (first time)");
+                        tracing::warn!(pairs = pair_limit() - 1, "every title memory view pair is taken: pages of further pools read as zero and drop their writes (first time)");
                     });
                     return None;
                 }
@@ -122,8 +153,12 @@ impl Pairs {
     pub fn release(&mut self, pool: usize) -> Vec<u32> {
         let mut freed = Vec::new();
         for (idx, k) in self.keys.iter_mut().enumerate() {
-            if k.is_some_and(|k| k.pool == pool) {
+            if let Some(key) = *k
+                && key.pool == pool
+            {
                 *k = None;
+                self.index.remove(&key);
+                self.free.insert(idx);
                 self.epoch += 1;
                 freed.push(idx as u32 + 1);
             }
@@ -572,14 +607,15 @@ mod tests {
             .collect();
         build(&many, &mut pairs, FIRST);
         assert_eq!(pairs.keys.len(), PAIRS - 1);
-        let fresh = map(0x20_0000_0000, PAGE, 999, PAGE, 0);
+        // A pool number past those of the full set (`PAIRS` pools from 100).
+        let fresh = map(0x20_0000_0000, PAGE, 100_000, PAGE, 0);
         assert_eq!(resolve(&build(&[fresh], &mut pairs, FIRST), &pairs, 0x20_0000_0000), None);
         // Pool 105 goes: its pair (6) is the new pool's, and heaps must write their pairs again.
         let epoch = pairs.epoch;
         pairs.release(105);
         assert_ne!(pairs.epoch, epoch);
         let words = build(&[fresh], &mut pairs, FIRST);
-        assert_eq!(resolve(&words, &pairs, 0x20_0000_0010), Some((999, 0x10)));
+        assert_eq!(resolve(&words, &pairs, 0x20_0000_0010), Some((100_000, 0x10)));
         assert_eq!(lookup(&words, 0x20_0000_0000).unwrap().0, pair_index(FIRST, 6));
         assert_eq!(pairs.keys.len(), PAIRS - 1);
     }
