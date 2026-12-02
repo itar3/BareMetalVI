@@ -23,7 +23,10 @@
 //!   more than it reads) and from its depth target. As on the D3D12 host, shaders that index
 //!   the heap themselves move nothing.
 //!
-//! Models slice 0. Writable views select mip 0, while shader-resource views can read its mip chain.
+//! An array texture gets an array twin, one layer per slice, and the copies move every slice: a
+//! title can write a layered depth texture with compute through a 2D-array view (the console
+//! allows it), and with slice 0 alone modelled such writes had no twin to land in. Writable views
+//! select mip 0, while shader-resource views can read its mip chain.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -47,6 +50,8 @@ pub(super) struct Twin<B: GraphicsBackend> {
     pub planes: Vec<Plane<B>>,
     size: [usize; 2],
     mips: usize,
+    /// Array slices (1 for a plain 2D texture).
+    layers: usize,
     /// Which side is newer as of the commands planned so far.
     pub newer: Cell<u8>,
 }
@@ -62,6 +67,28 @@ pub(super) fn plane_view(format: Format, mips: Option<(u32, u32)>, swizzle: [u8;
         ((0, 1), ViewDesc::IDENTITY)
     };
     ViewDesc { format, dim: None, mips, slices: (0, 1), swizzle }
+}
+
+/// [`plane_view`] of a twin of `layers` slices, for a title view of dimension `dim` over
+/// `slices` (first, count): a plain twin's view as before; an array twin's keeps the view's own
+/// dimension and slice range (a 2D view of an array resource reads its first slice).
+pub(super) fn plane_view_of(
+    format: Format,
+    mips: Option<(u32, u32)>,
+    swizzle: [u8; 4],
+    dim: Option<ViewDim>,
+    slices: Option<(u32, u32)>,
+    layers: usize,
+) -> ViewDesc {
+    let plain = plane_view(format, mips, swizzle);
+    if layers <= 1 {
+        return plain;
+    }
+    let (dim, slices) = match dim {
+        Some(ViewDim::D2) => (ViewDim::D2, (slices.map_or(0, |s| s.0 as usize), 1)),
+        _ => (ViewDim::D2Array, slices.map_or((0, layers), |(first, count)| (first as usize, count as usize))),
+    };
+    ViewDesc { dim: Some(dim), slices, ..plain }
 }
 
 /// The twin's plane formats for a host depth format, with their texel sizes.
@@ -84,14 +111,15 @@ impl<B: GraphicsBackend> Twin<B> {
         }
         let (w, h) = (desc.width, desc.height);
         let mips = if preserve_view() { desc.mips } else { 1 };
+        let layers = desc.depth_or_layers.max(1);
         let mut planes = Vec::new();
         for &(format, bytes) in formats {
             let texture = backend.create_texture(&TextureDesc {
-                dim: TexDim::D2,
+                dim: if layers > 1 { TexDim::D2Array } else { TexDim::D2 },
                 format,
                 width: w,
                 height: h,
-                depth_or_layers: 1,
+                depth_or_layers: layers,
                 mips,
                 // Attachable: an unordered access clear is a render pass's load action.
                 render_target: true,
@@ -99,7 +127,12 @@ impl<B: GraphicsBackend> Twin<B> {
             })?;
             planes.push(Plane { texture: Rc::new(texture), bytes });
         }
-        Ok(Twin { depth: depth.clone(), planes, size: [w, h], mips, newer: Cell::new(DEPTH) })
+        Ok(Twin { depth: depth.clone(), planes, size: [w, h], mips, layers, newer: Cell::new(DEPTH) })
+    }
+
+    /// Array slices (1 for a plain 2D texture).
+    pub(super) fn layers(&self) -> usize {
+        self.layers
     }
 
     /// Width and height.
@@ -109,14 +142,15 @@ impl<B: GraphicsBackend> Twin<B> {
 
     /// The blits that bring one side up to date from the other.
     pub(super) fn copy(&self, to_depth: bool) -> Vec<BlitOp<'_, B>> {
-        let mut ops = Vec::with_capacity(self.mips * self.planes.len());
-        for mip in 0..self.mips {
+        let mut ops = Vec::with_capacity(self.layers * self.mips * self.planes.len());
+        for (slice, mip) in (0..self.layers).flat_map(|s| (0..self.mips).map(move |m| (s, m))) {
             let [w, h] = self.size.map(|n| (n >> mip).max(1));
             for (i, p) in self.planes.iter().enumerate() {
                 ops.push(BlitOp::CopyDepthPlane {
                     texture: self.depth.as_ref(),
                     color: p.texture.as_ref(),
                     mip,
+                    slice,
                     stencil: i == 1,
                     to_texture: to_depth,
                     size: [w, h],

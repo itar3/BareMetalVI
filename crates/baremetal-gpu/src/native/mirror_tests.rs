@@ -3645,3 +3645,50 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
     assert_eq!(prepared_again.root.0, (second.base as u64).to_le_bytes());
     assert!(!Rc::ptr_eq(&prepared.bufs[0], &prepared_again.bufs[0]));
 }
+
+/// A layered depth texture written with compute through a 2D-array view: the write lands in a twin
+/// with one layer per slice, a 2D-array read of the texture shows the same plane, the copies between
+/// the sides move every slice, and a view of the twin keeps its slice range. Before, twins modelled
+/// slice 0 and served 2D views only, so such a write had no twin and was lost.
+#[test]
+fn a_layered_depth_texture_written_through_an_array_view_gets_a_twin_of_every_slice() {
+    let h = NativeHost::new(Recording::default());
+    let desc = TextureDesc {
+        dim: TexDim::D2Array,
+        format: Format::D16Unorm,
+        width: 8,
+        height: 8,
+        depth_or_layers: 3,
+        mips: 1,
+        render_target: true,
+        unordered_access: false,
+    };
+    let depth = h.texture(&desc).unwrap();
+    let key = 0x223400;
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+    // D3D12's 2D-array views: UAV [format, 5, mip, first slice, count, plane], SRV [format, 5,
+    // mapping, -, first mip, mips, first slice, count, plane, min LOD]; 56 is R16_UNORM.
+    let uav = crate::descriptor::View::Unordered(key, 0, Some([56, 5, 0, 0, 3, 0, 0, 0, 0, 0]));
+    let srv = crate::descriptor::View::Shader(key, Some([56, 5, 0, 0, 0, 1, 0, 3, 0, 0]));
+    let (write, format) = h.twin_plane(key, &depth, &uav).expect("a twin for a 2D-array write");
+    assert_eq!(format, Format::R16Unorm);
+    let (read, _) = h.twin_plane(key, &depth, &srv).expect("an array read shows the twin");
+    assert!(Rc::ptr_eq(&read, &write));
+    let twins = h.twins.borrow();
+    let twin = twins[&key].as_ref().unwrap();
+    assert_eq!(twin.layers(), 3);
+    let slices: Vec<usize> = twin
+        .copy(false)
+        .iter()
+        .filter_map(|op| match op {
+            BlitOp::CopyDepthPlane { slice, .. } => Some(*slice),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(slices, [0, 1, 2], "every slice moves to the twin");
+    let view = super::twin::plane_view_of(format, Some((0, 1)), ViewDesc::IDENTITY, Some(ViewDim::D2Array), Some((1, 2)), 3);
+    assert_eq!((view.dim, view.slices), (Some(ViewDim::D2Array), (1, 2)), "a view keeps its slice range");
+    drop(twins);
+    crate::descriptor::forget(key);
+}

@@ -4476,7 +4476,7 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, color, mip, stencil, to_texture, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, color, mip, slice, stencil, to_texture, size: sz, row_pitch } => {
                     let format = texture.tex.pixelFormat();
                     let (color_format, texel, options) = match (format, *stencil) {
                         (MTLPixelFormat::Depth32Float_Stencil8, true) =>
@@ -4491,8 +4491,8 @@ impl Metal {
                     };
                     let region = [sz[0], sz[1], 1];
                     if color.tex.pixelFormat() != color_format
-                        || !fits_region(&texture.tex, *mip, 0, [0; 3], region)
-                        || !fits_region(&color.tex, *mip, 0, [0; 3], region)
+                        || !fits_region(&texture.tex, *mip, *slice, [0; 3], region)
+                        || !fits_region(&color.tex, *mip, *slice, [0; 3], region)
                         || *row_pitch < sz[0] * texel
                         || *row_pitch % texel != 0
                     {
@@ -4509,10 +4509,10 @@ impl Metal {
                     // SAFETY: both mip regions are in bounds, and scratch holds the packed plane.
                     unsafe {
                         e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                            src, 0, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
+                            src, *slice, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
                         );
                         e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                            scratch, 0, *row_pitch, bytes, whole, dst, 0, *mip, origin([0; 3]), dst_options,
+                            scratch, 0, *row_pitch, bytes, whole, dst, *slice, *mip, origin([0; 3]), dst_options,
                         );
                     };
                 }
