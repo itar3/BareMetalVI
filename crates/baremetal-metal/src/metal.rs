@@ -449,7 +449,7 @@ pub struct Buffer {
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
     /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
-    pub(crate) views: std::cell::RefCell<std::collections::HashMap<
+    pub(crate) views: std::cell::RefCell<baremetal_core::fast_hash::HashMap<
         (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
     >>,
 }
