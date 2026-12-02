@@ -2279,14 +2279,15 @@ pub(crate) fn resource_released(res: This) {
 /// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
 /// the title's `XMemFree` hook).
 pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
-    if !TITLE_READY.load(Ordering::Acquire) || !super::host::has_live_own_wraps() {
+    let hold_pool = baremetal_core::switch_on!(baremetal_core::switches::HOLD_UNTIL_FENCE);
+    if !TITLE_READY.load(Ordering::Acquire) || (!hold_pool && !super::host::has_live_own_wraps()) {
         drop(raw);
         return;
     }
     let returned = {
         let mut guard = lock(Metric::HoldResource);
         match guard.as_mut() {
-            Some(t) => t.0.host.defer_or_return_memory(raw),
+            Some(t) => t.0.host.defer_or_return_memory_for(raw, hold_pool),
             None => Some(raw),
         }
     };
