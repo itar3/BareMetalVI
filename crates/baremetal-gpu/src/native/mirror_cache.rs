@@ -78,15 +78,94 @@ pub(super) struct CachedMirror<E> {
     /// The image metadata word (`descriptors::image_word`).
     image_word: u32,
     address: [u32; 8],
+    /// Kept across a pool-table change ([`Self::restamp`]) with a followed range: the signature
+    /// of the mappings under it is taken again before the next replay, since a mapping cut
+    /// beside the view changes it though the view's own pages did not move.
+    resign: bool,
+}
+
+/// `BAREMETAL_MIRROR_CACHE_KEEP` (#537, an experiment): whether a change of the pool table keeps
+/// the snapshots it cannot have touched ([`NativeHost::drop_moved_snapshots`]).
+pub(super) fn keep_untouched() -> bool {
+    let on = baremetal_core::switches::MIRROR_CACHE_KEEP.on();
+    if on {
+        tracing::info!("the mirror cache keeps the snapshots a pool-table change cannot have touched (BAREMETAL_MIRROR_CACHE_KEEP)");
+    }
+    on
 }
 
 impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
         self.stamp.fixed_null || self.stamp.memory == memory
     }
+
+    /// Whether no change of the pool table over `changed` (title ranges, merged and sorted, as
+    /// [`super::super::memory::PoolTable::changed_since`] gives them) can have changed what the
+    /// record decodes to (#537). Only two kinds are judged, the rest count as touched:
+    /// - a buffer view over title memory in one pool run or a wrap (its followed range is kept
+    ///   with the snapshot): untouched when no changed range reaches the view's range, rounded
+    ///   out to the title's 64 KiB pages as [`NativeHost::refresh_spans`] rounds;
+    /// - a view of one registered texture: its decode reads the texture the host registered
+    ///   under the view's resource and never the pool table, and the stamp's resource version
+    ///   says when that registration changes.
+    ///
+    /// A view through a span, a null view left for a gap, and a view that names no single
+    /// resource are not judged.
+    fn untouched(&self, changed: &[(usize, usize)]) -> bool {
+        if self.span.is_some() {
+            return false;
+        }
+        match (self.title, self.image) {
+            (Some((addr, len, Some(_))), _) => {
+                const PAGE: u64 = 1 << 16;
+                let start = (addr & !(PAGE - 1)) as usize;
+                let end = (addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1)) as usize;
+                let i = changed.partition_point(|&(_, changed_end)| changed_end <= start);
+                changed.get(i).is_none_or(|&(changed_start, _)| changed_start >= end)
+            }
+            (None, Some(_)) => self.stamp.resources.is_some(),
+            _ => false,
+        }
+    }
+
+    /// The snapshot holds for pool-table generation `memory` too ([`Self::untouched`]).
+    fn restamp(&mut self, memory: u64) {
+        Rc::make_mut(&mut self.stamp).memory = memory;
+        self.resign = self.title.is_some();
+    }
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    /// The pool table moved from generation `since` to `generation`: drops the snapshots made
+    /// under an earlier generation, since a snapshot holds what its record decoded to under the
+    /// pool table of its own. The steady world changes the table about twice a frame with no
+    /// pool released, and dropping them all had the frame's working set (about 3,000 views)
+    /// decoded again each time (#537). With `BAREMETAL_MIRROR_CACHE_KEEP` the ones the change
+    /// cannot have touched stay, stamped with this generation ([`CachedMirror::untouched`]); the
+    /// ranges that changed come from the pool table's log. All go as before when the log does
+    /// not reach back to `since`, or while a released pool is still to be forgotten
+    /// ([`Self::forget_released`] then drops what names its buffers).
+    pub(super) fn drop_moved_snapshots(&self, since: u64, generation: u64) {
+        let changed = (self.cache_keep && since < generation && !self.memory.released_pending())
+            .then(|| self.memory.changed_since(since))
+            .flatten();
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let mut keep = c.current_memory(generation);
+            // One whose resource was registered again since can never replay: it goes too, so
+            // that it does not hold the old texture or buffer until its record comes round again.
+            if !keep
+                && let Some(changed) = &changed
+                && c.untouched(changed)
+                && c.stamp.resources.is_none_or(|(key, version)| self.resource_version(key) == version)
+            {
+                c.restamp(generation);
+                keep = true;
+            }
+            self.note_cache_removal(*record, keep);
+            keep
+        });
+    }
+
     /// Eviction/release must let cached allocations go too, even if the record is never read
     /// again. Multi-resource stamps use the global epoch and cannot outlive any release.
     pub(super) fn forget_cached_resource(&self, key: usize) {
@@ -109,6 +188,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_cache_removal(record, false);
             cache.remove(&record);
             return Err(Miss::Stale);
+        }
+        if c.resign {
+            // What a decode would note of the view now; no mapping under it: decode after all.
+            if let Some((addr, len, _)) = c.title {
+                let Some(signature) = self.alias_signature(addr, len) else {
+                    self.note_cache_removal(record, false);
+                    cache.remove(&record);
+                    return Err(Miss::Stale);
+                };
+                c.title = Some((addr, len, Some(signature)));
+            }
+            c.resign = false;
         }
         self.observe_cache_record(record);
         self.backend.write_descriptor(&heap.heap, index, &c.entry);
@@ -155,6 +246,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             stride: self.stride_word(Some(view)),
             image_word: self.image_word(view),
             address: self.address_words(Some(view)),
+            resign: false,
         };
         let mut cache = self.mirror_cache.borrow_mut();
         // A fixed bound on retained allocations as well as CPU metadata. Resetting on overflow

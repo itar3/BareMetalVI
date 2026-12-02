@@ -437,6 +437,11 @@ impl PoolTable {
         (g.generation, maps)
     }
 
+    /// Whether a pool was released that [`Self::take_released`] has not handed out yet.
+    pub fn released_pending(&self) -> bool {
+        !self.lock().released.is_empty()
+    }
+
     /// Pools released since the last call; the host drops their buffers.
     pub fn take_released(&self) -> Vec<usize> {
         std::mem::take(&mut self.lock().released)
