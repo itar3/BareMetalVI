@@ -149,6 +149,7 @@ fn lowered_with(
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_coherent: false,
         descriptor_as_data: false,
         view_marks: false,
     }, false, None, options)?;
@@ -197,6 +198,7 @@ fn lowered_ir(p: &ir::Program, st: &structure::Structured, lanes: u32) -> Result
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_coherent: false,
         descriptor_as_data: false,
         view_marks: false,
     })

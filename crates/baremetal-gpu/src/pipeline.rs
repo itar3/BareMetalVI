@@ -254,7 +254,7 @@ fn keeps_translation(wanted: bool, disk_cache: bool, dumping: bool) -> bool {
 /// Inspect both archive DXIL/XDAT and the native host's ACCC/FSPX pieces, through
 /// the same parser as translation. Malformed/unknown containers still get the usual refusal.
 #[cfg(target_os = "macos")]
-fn is_builder_container(bytes: &[u8]) -> bool {
+pub(crate) fn is_builder_container(bytes: &[u8]) -> bool {
     builder_container(bytes).0
 }
 

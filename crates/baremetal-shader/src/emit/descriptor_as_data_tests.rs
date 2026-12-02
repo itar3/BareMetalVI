@@ -80,6 +80,8 @@ fn lowered(native: &NativeProgram, descriptor_as_data: bool) -> Result<lower::Lo
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, native).expect("io::raise");
     lower::lower(&Parts {
+        builder_coherent: false,
+        volume_uav_range: false,
         native,
         p: &p,
         st: &st,

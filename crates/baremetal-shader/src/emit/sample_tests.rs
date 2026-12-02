@@ -149,6 +149,7 @@ fn lower(stage: HwStage, before: &[u32], image: [u32; 2]) -> Result<Lowered, Sha
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_coherent: false,
         descriptor_as_data: false,
         view_marks: false,
     })

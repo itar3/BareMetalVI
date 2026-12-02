@@ -69,6 +69,7 @@ fn lowered_waves(
         mesh_fit: Default::default(),
         atomic_locks: false,
         bvh_no_hit: false,
+        builder_coherent: false,
         descriptor_as_data: false,
         bias_as_gradients: false,
         narrow_waves: false,
@@ -235,6 +236,7 @@ fn a_vertex_id_rect_list_export_makes_every_value_before_its_first_store() {
             mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false,
         bvh_no_hit: false,
+        builder_coherent: false,
         descriptor_as_data: false,
             bias_as_gradients: false,
             narrow_waves: false,
@@ -526,6 +528,7 @@ fn lowered_ps(
             mesh_stride: 32, mesh_fit: Default::default(),
             atomic_locks: false,
             bvh_no_hit: false,
+            builder_coherent: false,
             descriptor_as_data: false,
             bias_as_gradients: false,
             narrow_waves: false,
@@ -945,6 +948,8 @@ fn pixel_discard_cselect_exec_translates_without_reading_live_mask_as_data() {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
     let l = lower::lower(&Parts {
+        builder_coherent: false,
+        descriptor_as_data: false,
         native: &native,
         p: &p,
         st: &st,
