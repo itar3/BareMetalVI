@@ -933,7 +933,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let Res::Texture(texture) = resources.get(&resource)? else { return None };
         if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
-            let desc = twin::plane_view(format, mips, swizzle);
+            let desc = twin::plane_view_of(format, mips, swizzle, dim, slices, self.twin_layers_of(&plane));
             return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
         }
         let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
@@ -1004,8 +1004,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             View::Placed(unordered, _, d) => (*unordered, d),
             _ => return None,
         };
-        let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
-        if d[1] != 4 || (mip != 0 && (unordered || !twin::preserve_view())) {
+        // D3D12's 2D views (4) and 2D-array views (5, which put the first slice and count before
+        // the plane): the console's layered shadow maps are written through the latter.
+        let (mip, plane) = match (unordered, d[1]) {
+            (true, 4) => (d[2], d[3]),
+            (true, 5) => (d[2], d[5]),
+            (false, 4) => (d[4], d[6]),
+            (false, 5) => (d[4], d[8]),
+            _ => return None,
+        };
+        if mip != 0 && (unordered || !twin::preserve_view()) {
             return None;
         }
         // Only these view formats can show a plane (the match below), and a view in a depth
@@ -1067,6 +1075,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let texture = twin.planes.get(plane as usize)?.texture.clone();
         self.twins.borrow_mut().insert(resource, Some(twin));
         Some((texture, format))
+    }
+
+    /// The array slices of the twin whose plane is `plane` (1 when none is).
+    fn twin_layers_of(&self, plane: &Rc<B::Texture>) -> usize {
+        self.twins
+            .borrow()
+            .values()
+            .flatten()
+            .find(|t| t.planes.iter().any(|p| Rc::ptr_eq(&p.texture, plane)))
+            .map_or(1, |t| t.layers())
     }
 
     fn flush_twin_remirror(&self) {
@@ -3458,7 +3476,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, mips, swizzle))?;
+                        let desc = twin::plane_view_of(*format, mips, swizzle, dim, slices, self.twin_layers_of(texture));
+                        let v = self.backend.create_texture_view(texture, &desc)?;
                         self.backend.write_texture(&heap.heap, index, &v, if twin::preserve_view() { min_lod } else { 0.0 });
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {

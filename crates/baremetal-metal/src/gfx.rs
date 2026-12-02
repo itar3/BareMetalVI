@@ -3337,6 +3337,11 @@ impl Metal {
     /// for. The bytes a texel takes, or `None` if it was not read. A depth texture gives no bytes
     /// to `read_texture`.
     pub fn debug_read_depth(&self, t: &Texture, out: &mut [u8]) -> Option<usize> {
+        self.debug_read_depth_slice(t, 0, out)
+    }
+
+    /// [`Self::debug_read_depth`] of array slice `slice`.
+    pub fn debug_read_depth_slice(&self, t: &Texture, slice: usize, out: &mut [u8]) -> Option<usize> {
         let (texel, options) = match t.tex.pixelFormat() {
             MTLPixelFormat::Depth32Float_Stencil8 => (4, MTLBlitOption::DepthFromDepthStencil),
             MTLPixelFormat::Depth32Float => (4, MTLBlitOption::None),
@@ -3345,7 +3350,7 @@ impl Metal {
         };
         let (w, h) = (t.tex.width(), t.tex.height());
         let len = w * h * texel;
-        if len == 0 || out.len() < len {
+        if len == 0 || out.len() < len || slice >= t.tex.arrayLength().max(1) {
             return None;
         }
         let buf = self.dev.newBufferWithLength_options(len.next_multiple_of(4096), MTLResourceOptions::StorageModeShared)?;
@@ -3357,7 +3362,7 @@ impl Metal {
         unsafe {
             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                 &t.tex,
-                0,
+                slice,
                 0,
                 origin([0, 0, 0]),
                 size([w, h, 1]),
@@ -4930,7 +4935,7 @@ impl Metal {
                         )
                     };
                 }
-                BlitOp::CopyDepthPlane { texture, mip, stencil, to_texture, buffer, size: sz, row_pitch } => {
+                BlitOp::CopyDepthPlane { texture, mip, slice, stencil, to_texture, buffer, size: sz, row_pitch } => {
                     let format = texture.tex.pixelFormat();
                     let combined = format == MTLPixelFormat::Depth32Float_Stencil8;
                     let texel = match (format, *stencil) {
@@ -4941,6 +4946,7 @@ impl Metal {
                     };
                     let at = off(buffer.0, buffer.1);
                     if *mip >= texture.tex.mipmapLevelCount()
+                        || *slice >= texture.tex.arrayLength().max(1)
                         || sz[0] > (texture.tex.width() >> mip).max(1)
                         || sz[1] > (texture.tex.height() >> mip).max(1)
                         || *row_pitch < sz[0] * texel
@@ -4967,7 +4973,7 @@ impl Metal {
                                 row_pitch * sz[1],
                                 whole,
                                 &texture.tex,
-                                0,
+                                *slice,
                                 *mip,
                                 origin([0, 0, 0]),
                                 options,
@@ -4975,7 +4981,7 @@ impl Metal {
                         } else {
                             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                                 &texture.tex,
-                                0,
+                                *slice,
                                 *mip,
                                 origin([0, 0, 0]),
                                 whole,

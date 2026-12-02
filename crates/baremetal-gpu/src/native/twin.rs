@@ -23,7 +23,11 @@
 //!   more than it reads) and from its depth target. As on the D3D12 host, shaders that index
 //!   the heap themselves move nothing.
 //!
-//! Models slice 0. Writable views select mip 0, while shader-resource views can read its mip chain.
+//! An array texture gets an array twin, one layer per slice, and the copies move every slice: the
+//! title's lamps keep a 3-layer shadow map of the static scene per light and copy it with compute
+//! (`CS_DepthCopy`, a 2D-array view) into that frame's map before drawing what moves into it; with
+//! slice 0 alone modelled, those writes had no twin to land in and no lamp shadowed the static
+//! scene. Writable views select mip 0, while shader-resource views can read its mip chain.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -37,9 +41,11 @@ pub(super) const TWIN: u8 = 2;
 pub(super) struct Plane<B: GraphicsBackend> {
     /// The colour texture unordered access views of this plane show.
     pub texture: Rc<B::Texture>,
-    /// Bytes a texel, and the plane's offset in the scratch buffer.
+    /// Bytes a texel, the plane's offset in the scratch buffer, and the bytes between its
+    /// slices' regions there.
     bytes: usize,
     at: usize,
+    slice_len: usize,
 }
 
 pub(super) struct Twin<B: GraphicsBackend> {
@@ -50,6 +56,8 @@ pub(super) struct Twin<B: GraphicsBackend> {
     base: *mut u8,
     size: [usize; 2],
     mips: usize,
+    /// Array slices (1 for a plain 2D texture).
+    layers: usize,
     /// Which side is newer as of the commands planned so far.
     pub newer: Cell<u8>,
 }
@@ -77,6 +85,28 @@ pub(super) fn plane_view(format: Format, mips: Option<(u32, u32)>, swizzle: [u8;
     ViewDesc { format, dim: None, mips, slices: (0, 1), swizzle }
 }
 
+/// [`plane_view`] of a twin of `layers` slices, for a title view of dimension `dim` over
+/// `slices` (first, count): a plain twin's view as before; an array twin's keeps the view's own
+/// dimension and slice range (a 2D view of an array resource reads its first slice).
+pub(super) fn plane_view_of(
+    format: Format,
+    mips: Option<(u32, u32)>,
+    swizzle: [u8; 4],
+    dim: Option<ViewDim>,
+    slices: Option<(u32, u32)>,
+    layers: usize,
+) -> ViewDesc {
+    let plain = plane_view(format, mips, swizzle);
+    if layers <= 1 {
+        return plain;
+    }
+    let (dim, slices) = match dim {
+        Some(ViewDim::D2) => (ViewDim::D2, (slices.map_or(0, |s| s.0 as usize), 1)),
+        _ => (ViewDim::D2Array, slices.map_or((0, layers), |(first, count)| (first as usize, count as usize))),
+    };
+    ViewDesc { dim: Some(dim), slices, ..plain }
+}
+
 /// The twin's plane formats for a host depth format, with their texel sizes.
 pub(super) fn plane_formats(depth: Format) -> Option<&'static [(Format, usize)]> {
     match depth {
@@ -97,25 +127,33 @@ impl<B: GraphicsBackend> Twin<B> {
         }
         let (w, h) = (desc.width, desc.height);
         let mips = if preserve_view() { desc.mips } else { 1 };
+        let layers = desc.depth_or_layers.max(1);
         let mut planes = Vec::new();
         let mut at = 0;
         for &(format, bytes) in formats {
             let texture = backend.create_texture(&TextureDesc {
-                dim: TexDim::D2,
+                dim: if layers > 1 { TexDim::D2Array } else { TexDim::D2 },
                 format,
                 width: w,
                 height: h,
-                depth_or_layers: 1,
+                depth_or_layers: layers,
                 mips,
                 // Attachable: an unordered access clear is a render pass's load action.
                 render_target: true,
                 unordered_access: true,
             })?;
-            planes.push(Plane { texture: Rc::new(texture), bytes, at });
-            at = (at + w * h * bytes).next_multiple_of(256);
+            // Each slice has a region of its own: the blits of one copy are in flight together.
+            let slice_len = (w * h * bytes).next_multiple_of(256);
+            planes.push(Plane { texture: Rc::new(texture), bytes, at, slice_len });
+            at += slice_len * layers;
         }
         let (scratch, base) = backend.host_buffer(at.max(256))?;
-        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], mips, newer: Cell::new(DEPTH) })
+        Ok(Twin { depth: depth.clone(), planes, scratch, base, size: [w, h], mips, layers, newer: Cell::new(DEPTH) })
+    }
+
+    /// Array slices (1 for a plain 2D texture).
+    pub(super) fn layers(&self) -> usize {
+        self.layers
     }
 
     /// Width and height.
@@ -127,15 +165,16 @@ impl<B: GraphicsBackend> Twin<B> {
     /// buffer.
     pub(super) fn copy(&self, to_depth: bool) -> Vec<BlitOp<'_, B>> {
         let mut ops = Vec::new();
-        for mip in 0..self.mips {
+        for (slice, mip) in (0..self.layers).flat_map(|s| (0..self.mips).map(move |m| (s, m))) {
             let [w, h] = self.size.map(|n| (n >> mip).max(1));
             for (i, p) in self.planes.iter().enumerate() {
-                // SAFETY: the scratch range holds the base mip; every smaller mip fits.
-                let buffer = (&self.scratch, unsafe { self.base.add(p.at) }.cast_const());
+                // SAFETY: the slice's scratch region holds its base mip; every smaller mip fits.
+                let buffer = (&self.scratch, unsafe { self.base.add(p.at + slice * p.slice_len) }.cast_const());
                 let (row_pitch, len) = (w * p.bytes, w * h * p.bytes);
                 let depth = BlitOp::CopyDepthPlane {
                     texture: self.depth.as_ref(),
                     mip,
+                    slice,
                     stencil: i == 1,
                     to_texture: to_depth,
                     buffer,
@@ -146,7 +185,7 @@ impl<B: GraphicsBackend> Twin<B> {
                     ops.push(BlitOp::CopyTextureToBuffer {
                         src: p.texture.as_ref(),
                         src_mip: mip,
-                        src_slice: 0,
+                        src_slice: slice,
                         src_origin: [0; 3],
                         size: [w, h, 1],
                         dst: buffer,
@@ -165,7 +204,7 @@ impl<B: GraphicsBackend> Twin<B> {
                         size: [w, h, 1],
                         dst: p.texture.as_ref(),
                         dst_mip: mip,
-                        dst_slice: 0,
+                        dst_slice: slice,
                         dst_origin: [0; 3],
                     });
                 }
