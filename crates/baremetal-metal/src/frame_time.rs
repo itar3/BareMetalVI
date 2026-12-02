@@ -379,6 +379,8 @@ pub struct LockTiming {
 
 /// Called just after TITLE.lock(), only when `start()` returned a timestamp.
 pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
+    #[cfg(target_os = "macos")]
+    crate::self_sample::holder_set();
     let held = Instant::now();
     TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
     TOTAL.add(Metric::LockTakes, 1);
@@ -387,6 +389,8 @@ pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
 
 /// Called immediately before the TITLE guard unlocks.
 pub fn lock_released(timing: LockTiming, kind: Metric) {
+    #[cfg(target_os = "macos")]
+    crate::self_sample::holder_clear();
     let ns = nanos(timing.held.elapsed());
     TOTAL.add(Metric::LockHeld, ns);
     TOTAL.add(kind, ns);

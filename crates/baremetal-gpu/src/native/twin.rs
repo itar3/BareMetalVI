@@ -54,6 +54,16 @@ pub(super) struct Twin<B: GraphicsBackend> {
     pub newer: Cell<u8>,
 }
 
+/// `BAREMETAL_TWIN_HEAP_READS=1`: a command whose shaders index the heap themselves may read any
+/// twin, which the planner cannot see from its tables (#4: "shaders that index the heap themselves
+/// move nothing"). Before such a command every twin whose depth side is newer is brought up to
+/// date. The lighting reads the lamps' shadow maps so, as 16-bit colour through the heap: their
+/// twins stayed as compute last left them (all zero in the prison cell), so no lamp cast a shadow.
+pub(super) fn heap_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TWIN_HEAP_READS").as_deref() == Ok("1"))
+}
+
 pub(super) fn preserve_view() -> bool {
     baremetal_core::switch_on!(baremetal_core::switches::DEPTH_TWIN_VIEWS)
 }

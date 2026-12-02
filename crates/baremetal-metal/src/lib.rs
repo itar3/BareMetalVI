@@ -18,6 +18,8 @@ pub mod disk;
 #[cfg(target_os = "macos")]
 pub mod frame_time;
 #[cfg(target_os = "macos")]
+pub mod self_sample;
+#[cfg(target_os = "macos")]
 pub mod gfx;
 #[cfg(target_os = "macos")]
 pub mod mem;

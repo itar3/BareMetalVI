@@ -2994,7 +2994,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let resources = self.resources.borrow();
                 // The view table's lock is held for the decode alone, never across a write.
                 let views = crate::descriptor::view_records();
-                Self::classify(views.get(record), &resources)
+                Self::classify(views.get(record).as_deref().map_err(|e| *e), &resources)
             };
             if let Some(done) = self.mirror_quick(&heap, index, record, quick, memory, epoch) {
                 return done;
@@ -3129,7 +3129,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     != Some(&(record, dependencies.memory, dependencies.resources))
             {
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
-                quick.push((index, record, Self::classify(views.get(record), &resources)));
+                quick.push((index, record, Self::classify(views.get(record).as_deref().map_err(|e| *e), &resources)));
             }
         }
     }
@@ -3239,8 +3239,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         }
         let views = crate::descriptor::view_records();
+        let (old, new) = (views.get(stamp.record), views.get(record));
         let (Ok(View::Placed(false, old_res, old_desc)), Ok(View::Placed(false, res, desc))) =
-            (views.get(stamp.record), views.get(record))
+            (old.as_deref(), new.as_deref())
         else { return false };
         // The placed key also ignores resource-description padding.
         if res[0] <= 1 || res[0] != old_res[0] || res[2..13] != old_res[2..13] || desc[..10] != old_desc[..10] {
@@ -3265,7 +3266,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Ok(()) => return Ok(true), Err(reason) => reason,
         };
         let (view, nothing) = match crate::descriptor::view_records().get(record) {
-            Ok(view) => (Some(view.clone()), Nothing::Unknown),
+            Ok(view) => (Some(view.into_owned()), Nothing::Unknown),
             Err(e) => (None, Nothing::of(e)),
         };
         if heap.kind == HeapKind::Resource
@@ -3564,7 +3565,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let step = Self::step(h.kind);
             // Decoded in place under one lock of the view table: only the written keys are kept.
             let views = crate::descriptor::view_records();
-            let mut note = |record: [u8; 12]| match views.get(record) {
+            let mut note = |record: [u8; 12]| match views.get(record).as_deref() {
                 Ok(View::Unordered(r, ..)) => written.push(*r),
                 Ok(View::Placed(true, res, d)) if res[0] > 1 => {
                     let address = u64::from(d[10]) | u64::from(d[11]) << 32;
@@ -3648,7 +3649,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
                 if let Ok(v) = views.get(record) {
-                    match v {
+                    match &*v {
                         View::Shader(r, _) | View::Unordered(r, ..) => {
                             named.insert(*r);
                         }
@@ -5131,6 +5132,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         need(t, twin::TWIN, true);
                     }
                 });
+            }
+            // A shader that indexes the heap itself reads twins the tables above do not show: copy
+            // into every twin whose depth side is newer (not the command's own depth target). Its
+            // writes stay unknown, so nothing is marked written.
+            if twin::heap_reads()
+                && let Some(b) = binding
+                && (b.heap || b.ps.as_ref().is_some_and(|p| p.heap))
+            {
+                for t in twins.values().flatten() {
+                    if t.newer.get() == twin::DEPTH && !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
+                        need(t, twin::TWIN, false);
+                    }
+                }
             }
             if !out.is_empty() {
                 // `BAREMETAL_TRACE_TWIN=1`: each copy, and the kind of command it is for.

@@ -561,6 +561,35 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+/// A constant buffer view named whole in its record (`BAREMETAL_CBV_INLINE=1`): the tag, then its
+/// 256-byte-aligned address with (size / 256 - 1) in the low byte. No table entry and no lock: the
+/// title creates such views by the tens of thousands a frame from several threads, and every one
+/// took the view table's lock, as every read of a record did (the TITLE holder waited ~18% of its
+/// time on it in the prison cell).
+const CBV_TAG: u32 = u32::from_le_bytes(*b"vCBV");
+
+/// Whether constant buffer views go in their records (`BAREMETAL_CBV_INLINE=1`).
+fn cbv_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CBV_INLINE").as_deref() == Ok("1"))
+}
+
+/// The record words of constant buffer view (`address`, `size`) named whole, where it fits: an
+/// address aligned to 256 bytes and a size of 256 to 65536 bytes in steps of 256 (D3D12's rules).
+fn inline_cbv(address: u64, size: u32) -> Option<[u32; 3]> {
+    (address.is_multiple_of(256) && size != 0 && size.is_multiple_of(256) && size <= 65536)
+        .then(|| [CBV_TAG, address as u32 | (size / 256 - 1), (address >> 32) as u32])
+}
+
+/// The constant buffer view an inline record names.
+fn cbv_of(words: [u32; 3]) -> View {
+    let address = u64::from(words[2]) << 32 | u64::from(words[1] & !0xff);
+    View::Constant(address, ((words[1] & 0xff) + 1) * 256)
+}
+
+fn record_words(record: [u8; 12]) -> [u32; 3] {
+    std::array::from_fn(|n| u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word")))
+}
 
 impl View {
     /// The resource objects the view names.
@@ -601,6 +630,24 @@ pub(crate) fn record(handle: u64, view: View) {
     }
     if crate::kit::on() {
         kit_view(&view);
+    }
+    if cbv_inline()
+        && let View::Constant(address, size) = view
+        && let Some(words) = inline_cbv(address, size)
+    {
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+        #[cfg(windows)]
+        mirror(handle);
+        #[cfg(target_os = "macos")]
+        {
+            let mut record = [0u8; 12];
+            for (n, w) in words.iter().enumerate() {
+                record[n * 4..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+            crate::native::glue::mirror_created(handle, record, CreatedRealize::Nothing);
+        }
+        return;
     }
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
@@ -694,7 +741,8 @@ fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
     records
         .iter()
         .map(|&[tag, i, generation]| {
-            tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+            tag == CBV_TAG
+                || tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
         })
         .collect()
 }
@@ -718,12 +766,14 @@ pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
     let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
-    f(view_records().get(record).ok())
+    f(view_records().get(record).ok().as_deref())
 }
 
 /// The view table, locked: the views of many records (a bound table's) are read in place under
 /// one lock. Held only to decode: dropped before anything that can record or forget a view.
-pub(crate) struct ViewRecords(std::sync::MutexGuard<'static, Views>);
+/// The table's lock is taken at the first record that needs it: records that name their view
+/// whole (`CBV_TAG`) decode without it.
+pub(crate) struct ViewRecords(std::cell::OnceCell<std::sync::MutexGuard<'static, Views>>);
 
 /// Why a record names no view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -737,9 +787,7 @@ pub(crate) enum RecordError {
 }
 
 pub(crate) fn view_records() -> ViewRecords {
-    #[cfg(test)]
-    VIEW_LOCKS.with(|n| n.set(n.get() + 1));
-    ViewRecords(VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+    ViewRecords(std::cell::OnceCell::new())
 }
 
 #[cfg(test)]
@@ -750,25 +798,32 @@ thread_local! {
 
 impl ViewRecords {
     /// The view `record` (tag, index, generation) names, if it is current.
-    pub(crate) fn get(&self, record: [u8; 12]) -> Result<&View, RecordError> {
-        let [tag, i, generation] = std::array::from_fn(|n| {
-            u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
-        });
+    pub(crate) fn get(&self, record: [u8; 12]) -> Result<std::borrow::Cow<'_, View>, RecordError> {
+        let words = record_words(record);
+        let [tag, i, generation] = words;
+        if tag == CBV_TAG {
+            return Ok(std::borrow::Cow::Owned(cbv_of(words)));
+        }
         if tag != VIEW_TAG {
             return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
         }
-        let (view, current) = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
+        let views = self.0.get_or_init(|| {
+            #[cfg(test)]
+            VIEW_LOCKS.with(|n| n.set(n.get() + 1));
+            VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        let (view, current) = views.list.get(i as usize).ok_or(RecordError::Stale)?;
         if *current != generation {
             return Err(RecordError::Stale);
         }
-        Ok(view)
+        Ok(std::borrow::Cow::Borrowed(view))
     }
 }
 
 /// Decode the exact record already read by a native table scan. Re-reading the title's slot
 /// here could pair a newer view with the older bytes saved in its mirror stamp.
 pub(crate) fn view_record(record: [u8; 12]) -> Option<View> {
-    view_records().get(record).ok().cloned()
+    view_records().get(record).ok().map(std::borrow::Cow::into_owned)
 }
 
 /// A description of `N` words, if the title passes one.

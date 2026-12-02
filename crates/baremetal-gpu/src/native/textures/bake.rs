@@ -649,12 +649,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         let views = crate::descriptor::view_records();
                         for (k, rec) in records.iter().enumerate() {
                             let Ok(view) = views.get(*rec) else { continue };
-                            match view {
+                            match &*view {
                                 View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
                                     found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
                                 }
                                 _ if is_sbuf_offset(b, slot, k, sbuf_mask) => {
-                                    found.push(TableSource::Parameters(view.clone()));
+                                    found.push(TableSource::Parameters(view.clone().into_owned()));
                                 }
                                 _ => {}
                             }
