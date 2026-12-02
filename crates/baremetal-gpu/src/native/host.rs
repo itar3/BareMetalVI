@@ -1272,7 +1272,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn refresh_spans(&self) {
         #[cfg(target_os = "macos")]
         let _refresh = Timer::new(Metric::RefreshSpans);
-        if super::windows::on() {
+        // With every window in the table there is nothing a look would change.
+        if super::windows::on() && !super::windows::all_live() {
             self.look_for_written_windows();
         }
         let now = self.submissions.get();
@@ -4206,7 +4207,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             ));
         }
         // BAREMETAL_POOL_WINDOWS: a window that became live is in the table from its next build.
-        let stamp = |generation: u64| generation.wrapping_add(self.windows.borrow().version << 32);
+        // With every window in the table (`BAREMETAL_POOL_WINDOWS_ALL_LIVE`) liveness changes
+        // nothing in it: only the pool table's own changes make a new one.
+        let stamp = |generation: u64| {
+            if super::windows::all_live() {
+                generation
+            } else {
+                generation.wrapping_add(self.windows.borrow().version << 32)
+            }
+        };
         if let Some((g, t)) = &*heap.table.borrow()
             && *g == stamp(self.memory.generation())
         {
