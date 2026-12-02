@@ -418,7 +418,7 @@ super::switches! {
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
-        "Requires 64 KiB alignment for water height texture copy-back in render XOR layout (ported from foxhound, #22, expires 2026-12-16)";
+        "64 KiB alignment for water height copy-back in render XOR layout (foxhound, #22, expires 2026-12-16)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,

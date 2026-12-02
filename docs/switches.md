@@ -254,7 +254,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS` | bool | off | number | experimental | 1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16) (needs `BAREMETAL_TABLE_TEXTURE_INDICES`) |
 | `BAREMETAL_TABLE_CLEAN` | bool | on | unless 0 | kill switch | 0: disables the check that skips re-reading descriptor tables found clean within one submission |
 | `BAREMETAL_TEXTURE_BACK` | enum | unset | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one |
-| `BAREMETAL_TEXTURE_BACK_WATER_ALIGNED` | bool | off | number | experimental | Requires 64 KiB alignment for water height texture copy-back in render XOR layout (ported from foxhound, #22, expires 2026-12-16) |
+| `BAREMETAL_TEXTURE_BACK_WATER_ALIGNED` | bool | off | number | experimental | 64 KiB alignment for water height copy-back in render XOR layout (foxhound, #22, expires 2026-12-16) |
 | `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | Host drops top mips of large sampled textures: 1 drops level 0 (side &gt;= 1024), 2 also level 1 (&gt;= 4096) |
 | `BAREMETAL_TEXTURE_HELPERS` | bool | off | number | experimental | Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15) |
 | `BAREMETAL_TEXTURE_KEEP_PLACED_SRV` | bool | off | only 1 | experimental | Keeps a compatible placed texture SRV until its evicted replacement is ready (#627) |
