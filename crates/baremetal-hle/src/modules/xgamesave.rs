@@ -729,7 +729,10 @@ extern "system" fn delete_async(
 ) -> HRESULT {
     let hr = match (get(provider), text(name)) {
         (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+        (Some(_), Some(name)) => {
+            tracing::warn!(container = %name, "game save refused: container name");
+            INVALID_CONTAINER_NAME
+        }
         _ => E_INVALIDARG,
     };
     xasync::finished(block, (&raw const DELETE).cast(), hr)
@@ -752,6 +755,7 @@ extern "system" fn container_info(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
+        tracing::warn!(container = %name, "game save refused: container name");
         return INVALID_CONTAINER_NAME;
     }
     report(&p.root, |n| n == name, context, callback);
@@ -782,6 +786,7 @@ extern "system" fn create_container(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
+        tracing::warn!(container = %name, "game save refused: container name");
         return INVALID_CONTAINER_NAME;
     }
     put(out, give(p.container(&name)))
