@@ -1418,10 +1418,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let open_before = gpu_value_waits.len();
         let open_max = gpu_value_waits_open_max();
+        // Only a wait the fence has not reached yet goes to the GPU. A fence at or past the
+        // reference while the word may have gone back (the title restarting a counter from the
+        // CPU, or a fill that resets it on a queue not pumped yet: a new video's frame counter)
+        // would let the wait through at once, before the work it orders (torn intro video frames).
+        // Those wait on the CPU against memory as before.
         let mut gpu_serve = |w: &ValueWait| -> bool {
             fence_like(w)
                 && open_before + opened.borrow().len() < open_max
-                && slots.borrow().get(&w.address).is_some_and(|s| s.rising && s.signalled && s.bytes == w.bytes)
+                && slots.borrow().get(&w.address).is_some_and(|s| {
+                    s.rising && s.signalled && s.bytes == w.bytes && host.backend.completed(&s.fence) < w.reference
+                })
         };
         let done = held.pump(&mut World {
             read: &read,
