@@ -880,6 +880,39 @@ fn replace_region(
     };
 }
 
+/// `replaceRegion` of texel rows `rows` (a band of whole BC block rows, or ending at the mip's last
+/// row) of one mip and slice: [`ResourceBackend::upload_texture_rows`]'s transfer, also run through
+/// an [`UploadTarget`]. A band that does not fit the mip is skipped.
+fn replace_rows(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    format: Format,
+    (mip, slice): (usize, usize),
+    rows: std::ops::Range<usize>,
+    data: &[u8],
+    row_pitch: usize,
+) {
+    let width = (tex.width() >> mip).max(1);
+    let height = (tex.height() >> mip).max(1);
+    let block = format.block().0;
+    if rows.is_empty() || rows.end > height || !rows.start.is_multiple_of(block)
+        || (rows.end != height && !rows.end.is_multiple_of(block))
+        || !transfer_fits_as("upload_texture_rows", format, tex, mip, [width, rows.len(), 1], row_pitch, data.len(), data.len())
+    {
+        return;
+    }
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: rows.start, z: 0 },
+        size: size([width, rows.len(), 1]),
+    };
+    // SAFETY: the validated pitches cover the region, including a final partial BC block.
+    unsafe {
+        tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+            region, mip, slice, NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+            row_pitch, data.len(),
+        )
+    };
+}
+
 /// A texture's Metal object alone, for CPU uploads staged under the title's lock and run after
 /// it is let go (`BAREMETAL_NATIVE_TEXTURE_UNLOCK_UPLOAD`): no backend, views or caches.
 pub struct UploadTarget {
@@ -891,6 +924,11 @@ impl UploadTarget {
     /// [`ResourceBackend::upload_texture`] into this texture.
     pub fn upload(&self, mip: usize, slice: usize, data: &[u8], row_pitch: usize, slice_pitch: usize) {
         replace_region(&self.tex, self.format, mip, slice, data, row_pitch, slice_pitch);
+    }
+
+    /// [`ResourceBackend::upload_texture_rows`] into this texture.
+    pub fn upload_rows(&self, at: (usize, usize), rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize) {
+        replace_rows(&self.tex, self.format, at, rows, data, row_pitch);
     }
 }
 
@@ -2638,26 +2676,7 @@ impl ResourceBackend for Metal {
         &self, t: &Texture, (mip, slice): (usize, usize),
         rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize,
     ) {
-        let width = (t.tex.width() >> mip).max(1);
-        let height = (t.tex.height() >> mip).max(1);
-        let block = t.format.block().0;
-        if rows.is_empty() || rows.end > height || !rows.start.is_multiple_of(block)
-            || (rows.end != height && !rows.end.is_multiple_of(block))
-            || !transfer_fits("upload_texture_rows", t, mip, [width, rows.len(), 1], row_pitch, data.len(), data.len())
-        {
-            return;
-        }
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: rows.start, z: 0 },
-            size: size([width, rows.len(), 1]),
-        };
-        // SAFETY: the validated pitches cover the region, including a final partial BC block.
-        unsafe {
-            t.tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                region, mip, slice, NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
-                row_pitch, data.len(),
-            )
-        };
+        replace_rows(&t.tex, t.format, (mip, slice), rows, data, row_pitch);
     }
 
     fn read_texture(

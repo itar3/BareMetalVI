@@ -1272,3 +1272,22 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
     let out: Vec<u32> = a.read(dst, 1);
     assert_eq!((mid_out[0], out[0]), (expected, expected * 2 + 5));
 }
+
+/// A changed-row band staged for an upload off the title's lock lands in its rows alone: the rest
+/// of the mip keeps what it had, and a band given as a whole mip would be refused.
+#[test]
+fn an_upload_target_writes_a_row_band_of_a_bc_mip() {
+    let Some(m) = backend() else { return };
+    // 8x16 BC1 = 2 blocks a row, 4 block rows; 8 bytes a block.
+    let row = Format::Bc1.row_bytes(8);
+    let t = m.create_texture(&d2(Format::Bc1, 8, 16)).unwrap();
+    m.upload_texture(&t, 0, 0, &[0x11; 64], row, 0);
+    // Texel rows 4..12 are block rows 1 and 2.
+    let band: Vec<u8> = (0..2 * row as u8).collect();
+    t.upload_target().upload_rows((0, 0), 4..12, &band, row);
+    let mut out = vec![0; 64];
+    m.read_texture(&t, 0, 0, &mut out, row, 64);
+    assert_eq!(&out[..row], &[0x11; 16][..], "block row 0 untouched");
+    assert_eq!(&out[row..3 * row], &band[..], "the band in block rows 1 and 2");
+    assert_eq!(&out[3 * row..], &[0x11; 16][..], "block row 3 untouched");
+}

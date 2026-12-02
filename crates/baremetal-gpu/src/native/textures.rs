@@ -4308,7 +4308,11 @@ impl TextureUploads {
     pub(super) fn run(self) {
         for (tex, levels) in self.0 {
             for l in levels {
-                tex.upload(l.mip, l.slice, &l.texels, l.row, l.slice_pitch);
+                // A changed-row band (write watch) is only its rows: as a whole mip it is refused.
+                match l.rows {
+                    Some(rows) => tex.upload_rows((l.mip, l.slice), rows, &l.texels, l.row),
+                    None => tex.upload(l.mip, l.slice, &l.texels, l.row, l.slice_pitch),
+                }
             }
         }
     }
