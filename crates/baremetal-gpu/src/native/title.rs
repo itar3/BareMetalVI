@@ -88,6 +88,16 @@ const VALUE_SLOTS_MAX: usize = 4096;
 /// held one only holds (no console behaviour; longer than the pipeline-compile waits).
 const GPU_VALUE_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Counts the waits [`serve`] kept on the CPU because no submitted list writes their value yet,
+/// with a line at the first and every 20,000th (each is retried at the next pump).
+fn note_unsubmitted_wait() {
+    static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n % 20_000 == 0 {
+        tracing::info!(held = n, "memory-value waits kept on the CPU until a submitted list writes their value");
+    }
+}
+
 /// Whether a wait compares the whole word (`bytes` 4 or 8) with greater-or-equal.
 fn fence_like(w: &ValueWait) -> bool {
     let whole = match w.bytes {
@@ -108,6 +118,40 @@ pub(super) struct ValueSlot<B: PresentBackend> {
     rising: bool,
     /// A list write has signalled the fence: only then is a wait made on the GPU.
     signalled: bool,
+}
+
+/// Where a greater-or-equal wait on a word that is a fence ([`ValueSlot`]) is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Serve {
+    /// On the GPU: the producer is GPU work already submitted.
+    Gpu,
+    /// On the CPU against memory: the word's writes went back or none signalled the fence yet,
+    /// or the fence already reached the value.
+    Cpu,
+    /// On the CPU, retried at each pump: no submitted list writes the value yet.
+    Unsubmitted,
+}
+
+/// [`Serve`] for a wait for `reference` on a slot whose writes so far rose (`rising`), one of
+/// which signalled its fence (`signalled`), the last submitted one writing `last`; `completed`
+/// reads the fence. Only a wait whose producer is GPU work already submitted goes to the GPU: a
+/// wait for a value that only a later list or a CPU write gives waits there for CPU work, and a
+/// long CPU stall (a pipeline compile in a new area, a traced frame) outlives the GPU watchdog
+/// (s56, s69, s70: GPU timeouts, the work of the waiting command buffers lost, the picture broken
+/// for the rest of the run). A fence at or past the reference while memory may have gone back
+/// (the title restarting a counter) would let the wait through before the work it orders.
+fn serve(rising: bool, signalled: bool, last: u64, reference: u64, completed: impl FnOnce() -> u64) -> Serve {
+    if !(rising && signalled) {
+        return Serve::Cpu;
+    }
+    let completed = completed();
+    if completed >= reference {
+        Serve::Cpu
+    } else if reference > last {
+        Serve::Unsubmitted
+    } else {
+        Serve::Gpu
+    }
 }
 
 /// A value wait given to the GPU, until its fence or memory shows the value.
@@ -1418,16 +1462,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let open_before = gpu_value_waits.len();
         let open_max = gpu_value_waits_open_max();
-        // Only a wait the fence has not reached yet goes to the GPU. A fence at or past the
-        // reference while the word may have gone back (the title restarting a counter from the
-        // CPU, or a fill that resets it on a queue not pumped yet: a new video's frame counter)
-        // would let the wait through at once, before the work it orders (torn intro video frames).
-        // Those wait on the CPU against memory as before.
+        // Only a wait the fence has not reached yet, for a value a submitted list writes, goes to
+        // the GPU ([`serve`]). A fence at or past the reference while the word may have gone back
+        // (the title restarting a counter from the CPU, or a fill that resets it on a queue not
+        // pumped yet: a new video's frame counter) would let the wait through at once, before the
+        // work it orders (torn intro video frames). Those wait on the CPU against memory as
+        // before; one whose producer is not submitted yet is tried again as the pump goes on.
         let mut gpu_serve = |w: &ValueWait| -> bool {
             fence_like(w)
                 && open_before + opened.borrow().len() < open_max
                 && slots.borrow().get(&w.address).is_some_and(|s| {
-                    s.rising && s.signalled && s.bytes == w.bytes && host.backend.completed(&s.fence) < w.reference
+                    s.bytes == w.bytes
+                        && match serve(s.rising, s.signalled, s.last, w.reference, || host.backend.completed(&s.fence)) {
+                            Serve::Gpu => true,
+                            Serve::Cpu => false,
+                            Serve::Unsubmitted => {
+                                note_unsubmitted_wait();
+                                false
+                            }
+                        }
                 })
         };
         let done = held.pump(&mut World {
@@ -1959,5 +2012,35 @@ mod timer_cpu_tests {
         assert_eq!(parse_hold_limit(Some("0")), None);
         assert_eq!(parse_hold_limit(Some("soon")), None);
         assert_eq!(parse_hold_limit(Some(" 45 ")), Some(std::time::Duration::from_secs(45)));
+    }
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::{Serve, serve};
+
+    #[test]
+    fn a_wait_goes_to_the_gpu_only_when_a_submitted_list_writes_its_value() {
+        // The producer was submitted (the last list write is the value or past it).
+        assert_eq!(serve(true, true, 10, 10, || 9), Serve::Gpu);
+        assert_eq!(serve(true, true, 12, 10, || 9), Serve::Gpu);
+        // No submitted list writes the value yet: a later list or a CPU write gives it.
+        assert_eq!(serve(true, true, 9, 10, || 9), Serve::Unsubmitted);
+        assert_eq!(serve(true, true, 9, 10, || 0), Serve::Unsubmitted);
+    }
+
+    #[test]
+    fn a_fence_already_at_the_value_or_a_word_that_is_no_fence_waits_on_the_cpu() {
+        assert_eq!(serve(true, true, 12, 10, || 10), Serve::Cpu);
+        assert_eq!(serve(true, true, 9, 10, || 11), Serve::Cpu);
+        // Writes went back, or none has signalled the fence yet.
+        assert_eq!(serve(false, true, 12, 10, || 9), Serve::Cpu);
+        assert_eq!(serve(true, false, 12, 10, || 9), Serve::Cpu);
+    }
+
+    #[test]
+    fn the_fence_is_read_only_for_a_slot_that_can_serve() {
+        assert_eq!(serve(false, true, 12, 10, || unreachable!("not read")), Serve::Cpu);
+        assert_eq!(serve(true, false, 12, 10, || unreachable!("not read")), Serve::Cpu);
     }
 }
