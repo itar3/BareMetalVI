@@ -18,8 +18,9 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     tracing::info!("memory by kind: pools: {}", pools(&title.host));
     tracing::info!("memory by kind: blank textures: {}", blank(title));
     tracing::info!(
-        "memory by kind: views: {}",
-        crate::descriptor::with_views(census)
+        "memory by kind: views: {}; placed shapes named inline: {}",
+        crate::descriptor::with_views(census),
+        crate::descriptor::placed_shapes()
     );
     let [gc, gb, cc, cb] = crate::pipeline::held_by_kind();
     let back = crate::pipeline::read_backs();

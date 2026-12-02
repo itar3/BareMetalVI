@@ -598,6 +598,97 @@ fn cbv_of(words: [u32; 3]) -> View {
     View::Constant(address, ((words[1] & 0xff) + 1) * 256)
 }
 
+/// A memory view (`View::Placed`) named whole in its record (`BAREMETAL_PLACED_INLINE=1`): the
+/// tag, the low half of its address, then the index of its shape (the view without its address,
+/// [`placed_shape`]) with the address's bits 32..47 above it. The view table kept every memory view
+/// for the run (they have no resource to be released with): ring addresses make nearly each one
+/// new, ~10k-50k entries a second in the world (upstream #668: 1.35M placed entries after 4
+/// minutes, ~540 MiB, but only ~67k distinct once the address is left out), and the host's
+/// footprint grew ~0.6 GB a minute here (s67, s73). A shape is kept for the run in a bounded,
+/// append-only table; a view whose shape does not fit or whose address is past 47 bits goes in the
+/// view table as before. Nothing names an entry that can be freed, so no record goes stale.
+const PLACED_TAG: u32 = u32::from_le_bytes(*b"vPLC");
+/// Bits of a placed record's last word that hold the shape's index.
+const SHAPE_BITS: u32 = 17;
+/// Shapes the table holds at most.
+const SHAPES_MAX: usize = 1 << SHAPE_BITS;
+/// Shapes in a chunk of the table (allocated as the table grows).
+const SHAPE_CHUNK: usize = 1024;
+
+/// A memory view without its address: whether it is unordered access, the resource description
+/// and the view description with words 10 and 11 (the address) zero.
+type Shape = (bool, [u32; 14], [u32; 16]);
+
+/// The shapes by index, read without a lock (a record's decode may hold the view table's lock):
+/// a slot is set once, before its index is handed out, and never changed.
+static SHAPE_LIST: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES_MAX / SHAPE_CHUNK] =
+    [const { std::sync::OnceLock::new() }; SHAPES_MAX / SHAPE_CHUNK];
+/// The shapes' indices, for [`record`] (the title's threads); never taken with the view table's.
+static SHAPE_INDEX: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<Shape, u32>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether memory views go in their records (`BAREMETAL_PLACED_INLINE=1`).
+fn placed_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("BAREMETAL_PLACED_INLINE").as_deref() == Ok("1");
+        if on {
+            tracing::info!("memory views are named whole in their records (BAREMETAL_PLACED_INLINE)");
+        }
+        on
+    })
+}
+
+/// The index of `shape` in the shape table, added if new; `None` once the table is full.
+fn placed_shape(shape: &Shape) -> Option<u32> {
+    if let Some(&i) = SHAPE_INDEX.read().unwrap_or_else(|e| e.into_inner()).get(shape) {
+        return Some(i);
+    }
+    let mut index = SHAPE_INDEX.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&i) = index.get(shape) {
+        return Some(i);
+    }
+    let i = index.len();
+    if i >= SHAPES_MAX {
+        return None;
+    }
+    let chunk = SHAPE_LIST[i / SHAPE_CHUNK].get_or_init(|| (0..SHAPE_CHUNK).map(|_| std::sync::OnceLock::new()).collect());
+    // Set before the index is handed out: a record naming it is written after this.
+    let _ = chunk[i % SHAPE_CHUNK].set(*shape);
+    index.insert(*shape, i as u32);
+    Some(i as u32)
+}
+
+/// The shape at `i`, if the table holds one there.
+fn shape_at(i: u32) -> Option<&'static Shape> {
+    SHAPE_LIST.get(i as usize / SHAPE_CHUNK)?.get()?.get(i as usize % SHAPE_CHUNK)?.get()
+}
+
+/// Shapes in the table (the memory trace's view census).
+#[cfg(target_os = "macos")]
+pub(crate) fn placed_shapes() -> usize {
+    SHAPE_INDEX.read().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// The record words of memory view (`unordered`, `res`, `desc`) named whole, where it fits.
+fn inline_placed(unordered: bool, res: &[u32; 14], desc: &[u32; 16]) -> Option<[u32; 3]> {
+    let high = desc[11];
+    if high >> (32 - SHAPE_BITS) != 0 {
+        return None;
+    }
+    let mut shape = *desc;
+    (shape[10], shape[11]) = (0, 0);
+    let i = placed_shape(&(unordered, *res, shape))?;
+    Some([PLACED_TAG, desc[10], high << SHAPE_BITS | i])
+}
+
+/// The memory view an inline record names, if its shape is in the table.
+fn placed_of(words: [u32; 3]) -> Option<View> {
+    let (unordered, res, mut desc) = *shape_at(words[2] & (SHAPES_MAX as u32 - 1))?;
+    (desc[10], desc[11]) = (words[1], words[2] >> SHAPE_BITS);
+    Some(View::Placed(unordered, res, desc))
+}
+
 fn record_words(record: [u8; 12]) -> [u32; 3] {
     std::array::from_fn(|n| u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word")))
 }
@@ -662,6 +753,24 @@ pub(crate) fn record(handle: u64, view: View) {
     }
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
+    if placed_inline()
+        && let View::Placed(unordered, res, desc) = &view
+        && let Some(words) = inline_placed(*unordered, res, desc)
+    {
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+        #[cfg(windows)]
+        mirror(handle);
+        #[cfg(target_os = "macos")]
+        {
+            let mut record = [0u8; 12];
+            for (n, w) in words.iter().enumerate() {
+                record[n * 4..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+            crate::native::glue::mirror_created(handle, record, realize);
+        }
+        return;
+    }
     // A view the table holds already (the common case) needs only the read lock; a new one is
     // looked up again under the write lock, which another thread may have taken first.
     let read = views_read();
@@ -787,6 +896,7 @@ fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
         .iter()
         .map(|&[tag, i, generation]| {
             tag == CBV_TAG
+                || tag == PLACED_TAG
                 || tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
         })
         .collect()
@@ -817,7 +927,7 @@ pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R
 /// The view table, locked: the views of many records (a bound table's) are read in place under
 /// one lock. Held only to decode: dropped before anything that can record or forget a view.
 /// The table's lock is taken at the first record that needs it: records that name their view
-/// whole (`CBV_TAG`) decode without it.
+/// whole (`CBV_TAG`, `PLACED_TAG`) decode without it.
 pub(crate) struct ViewRecords(std::cell::OnceCell<std::sync::RwLockReadGuard<'static, Views>>);
 
 /// Why a record names no view.
@@ -848,6 +958,9 @@ impl ViewRecords {
         let [tag, i, generation] = words;
         if tag == CBV_TAG {
             return Ok(std::borrow::Cow::Owned(cbv_of(words)));
+        }
+        if tag == PLACED_TAG {
+            return placed_of(words).map(std::borrow::Cow::Owned).ok_or(RecordError::Foreign);
         }
         if tag != VIEW_TAG {
             return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
@@ -1309,6 +1422,55 @@ pub(crate) fn image_words(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_memory_view_named_in_its_record_decodes_to_the_same_view() {
+        use super::{PLACED_TAG, View, inline_placed, placed_of, view_record};
+        let res: [u32; 14] = std::array::from_fn(|n| 0x100 + n as u32);
+        let mut desc: [u32; 16] = std::array::from_fn(|n| 0x200 + n as u32);
+        for (unordered, address) in [(false, 0x7c_619b_3340u64), (true, 0x7c_619b_3340), (false, 0x7fff_ffff_fff0), (true, 0x10)] {
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            let words = inline_placed(unordered, &res, &desc).expect("fits");
+            assert_eq!(words[0], PLACED_TAG);
+            let view = View::Placed(unordered, res, desc);
+            assert_eq!(placed_of(words), Some(view.clone()));
+            let mut record = [0u8; 12];
+            for (n, w) in words.iter().enumerate() {
+                record[n * 4..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+            assert_eq!(view_record(record), Some(view));
+        }
+    }
+
+    #[test]
+    fn memory_views_that_differ_only_by_address_share_one_shape() {
+        use super::{SHAPE_BITS, inline_placed};
+        let res = [7u32; 14];
+        let mut desc = [9u32; 16];
+        (desc[10], desc[11]) = (0x1000, 0x7c);
+        let a = inline_placed(false, &res, &desc).expect("fits");
+        (desc[10], desc[11]) = (0x2000, 0x7d);
+        let b = inline_placed(false, &res, &desc).expect("fits");
+        let shape = |w: [u32; 3]| w[2] & ((1 << SHAPE_BITS) - 1);
+        assert_eq!(shape(a), shape(b));
+        assert_ne!(a, b);
+        // Unordered access is part of the shape.
+        assert_ne!(shape(inline_placed(true, &res, &desc).expect("fits")), shape(b));
+    }
+
+    #[test]
+    fn a_memory_view_past_47_address_bits_is_not_named_inline() {
+        use super::inline_placed;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (0, 1 << 15);
+        assert_eq!(inline_placed(false, &[0; 14], &desc), None);
+    }
+
+    #[test]
+    fn a_placed_record_of_a_shape_never_made_names_no_view() {
+        use super::{PLACED_TAG, SHAPES_MAX, placed_of};
+        assert_eq!(placed_of([PLACED_TAG, 0, SHAPES_MAX as u32 - 1]), None);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_rtv_preserves_base_3d_views_and_checks_explicit_shapes() {
