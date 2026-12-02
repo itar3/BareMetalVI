@@ -4867,7 +4867,7 @@ fn submission_sync_uploads_the_texture_named_by_a_mesh_stage_raw_buffer_load() {
 fn submission_sync_prepares_table_textures(exact: bool) {
     use super::super::textures::{bake::HeapDrawScan, switch};
     use crate::descriptor::View;
-    use crate::native::list::{Binding, IndexBase, NativeList, StageHeapAccess, StageHeapElem, StageTextureIndex};
+    use crate::native::list::{Binding, NativeList, StageHeapAccess, StageHeapElem, StageTextureIndex};
     use baremetal_backend::resources::{
         Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream,
     };
@@ -4957,7 +4957,7 @@ fn submission_sync_prepares_table_textures(exact: bool) {
         name: "gbuffer_test_230".into(),
         heap: exact,
         texture_indices: if exact {
-            vec![StageTextureIndex { table: 0, entry: 3, base: IndexBase::Constants { slot: 4, dword: 1 }, mask: !3, byte_offset: 24, stride: 0, slots: 1 }]
+            vec![StageTextureIndex { table: 0, entry: 3, constants: 4, dword: 1, mask: !3, byte_offset: 24 }]
         } else {
             Vec::new()
         },
