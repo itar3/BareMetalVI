@@ -16,6 +16,8 @@ fn mib(b: u64) -> u64 {
 
 pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     tracing::info!("memory by kind: pools: {}", pools(&title.host));
+    let (spans, bytes) = super::super::host::span_pruning::retired_totals();
+    tracing::info!(spans, bytes, "memory by kind: idle spans queued for retirement");
     tracing::info!("memory by kind: blank textures: {}", blank(title));
     tracing::info!(
         "memory by kind: views: {}; placed shapes named inline: {}",

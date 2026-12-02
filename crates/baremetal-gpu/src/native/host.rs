@@ -263,6 +263,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 mod descriptor_batch;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
+#[path = "span_pruning.rs"]
+pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
 mod table_clean;
 pub use mirror_cache::DescriptorBackend;
@@ -1589,37 +1591,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if dropped > 0 || pruned > 0 {
             self.forget_stale_spans();
         }
-    }
-
-    fn prune_idle_spans(&self, now: u64) -> usize {
-        if self.spans.borrow().len() <= IDLE_SPANS {
-            return 0;
-        }
-        let mut shown = std::collections::HashSet::new();
-        for heap in self.heaps.borrow().iter() {
-            if heap.kind == HeapKind::Resource {
-                shown.extend(heap.spanned.borrow().values().map(|&(k, _)| k));
-            }
-        }
-        let mut spans = self.spans.borrow_mut();
-        let excess = spans.len().saturating_sub(IDLE_SPANS);
-        if excess == 0 {
-            return 0;
-        }
-        let mut idle: Vec<(u64, (usize, usize))> = spans
-            .iter()
-            .filter(|&(&k, s)| !shown.contains(&k) && s.used < now)
-            .map(|(&k, s)| (s.used, k))
-            .collect();
-        idle.sort_unstable();
-        let mut pruned = 0;
-        for (_, k) in idle.into_iter().take(excess) {
-            if let Some(old) = spans.remove(&k) {
-                self.retired_spans.borrow_mut().push_back((now, self.backend.work_mark(), old.buf));
-                pruned += 1;
-            }
-        }
-        pruned
     }
 
     /// The buffer and address of `[addr, addr + len)` where no single run of one pool shows it:
