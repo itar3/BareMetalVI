@@ -4219,7 +4219,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut c = self.contract.borrow_mut();
         let words = if super::windows::on() {
             let live = self.windows.borrow();
-            addr::build_in(&maps, &mut c.pairs, heap.count as u32, super::windows::window(), &|pool, w| live.is_live(pool, w))
+            addr::build_in(&maps, &mut c.pairs, heap.count as u32, super::windows::window(), &|pool, w| {
+                super::windows::all_live() || live.is_live(pool, w)
+            })
         } else {
             addr::build(&maps, &mut c.pairs, heap.count as u32)
         };

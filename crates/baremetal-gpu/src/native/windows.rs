@@ -39,6 +39,14 @@ pub fn on() -> bool {
     })
 }
 
+/// `BAREMETAL_POOL_WINDOWS_ALL_LIVE=1`: every mapped window is in the page table, live or not.
+/// The GPU may write title memory by address before the CPU touches it (the intro video's frames
+/// are decoded so): a window the table leaves out maps to the null page, which drops those writes.
+pub fn all_live() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_POOL_WINDOWS_ALL_LIVE"))
+}
+
 /// The window size in use: [`WINDOW`], or `BAREMETAL_POOL_WINDOW_MIB=<n>` (a power of two from 4
 /// to 1024). A multiple of the title's 64 KiB page and of the host's 16 KiB page.
 pub fn window() -> u64 {
