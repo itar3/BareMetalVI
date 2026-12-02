@@ -1018,13 +1018,14 @@ impl BackMode {
     }
 
     fn includes(self, info: &TextureInfo) -> bool {
-        if info.flags & UNORDERED_ACCESS == 0 || info.render_target() {
+        if info.flags & UNORDERED_ACCESS == 0 {
             return false;
         }
         match self {
             Self::Off => false,
-            Self::All => true,
+            Self::All => !info.render_target(),
             Self::Water => {
+                // The water passes write UAVs that are also declared as render targets (#22).
                 // The shapes found by the CPU read watch in the Windows fix (victory-fork #999).
                 info.dimension == Dimension::Tex2d
                     && info.depth_or_layers == 1
@@ -2282,8 +2283,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.stats.copy_back_checks += 1;
         let mut tiled = vec![0u8; info.size];
         // Preserve title writes and refuse a partial snapshot (which would fill holes with zero).
+        // A GPU-only target has no title upload to compare against before its first copy-back (#22).
         if read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial)
-            || t.last != Some(crate::native::content_hash::hash(&tiled))
+            || t.last.is_some_and(|last| last != crate::native::content_hash::hash(&tiled))
         {
             return;
         }
@@ -6131,7 +6133,11 @@ mod tests {
             assert!(BackMode::Water.includes(&info));
             assert!(!BackMode::Off.includes(&info));
         }
-        info.flags |= RENDER_TARGET;
+        (info.width, info.height, info.format) = (256, 256, 41);
+        info.flags = RENDER_TARGET | UNORDERED_ACCESS;
+        assert!(BackMode::Water.includes(&info));
+        assert!(!BackMode::All.includes(&info));
+        info.flags = RENDER_TARGET;
         assert!(!BackMode::Water.includes(&info));
         info.flags = UNORDERED_ACCESS;
         info.depth_or_layers = 2;
@@ -6140,6 +6146,50 @@ mod tests {
         info.format = 28;
         assert!(!BackMode::Water.includes(&info));
         assert!(BackMode::All.includes(&info));
+    }
+
+    #[test]
+    fn copy_back_initializes_the_hash_and_preserves_later_title_writes() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 1, height: 1, depth: 1, mips: 1,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        let mut memory = vec![0u8; layout.size as usize];
+        let base = memory.as_mut_ptr() as usize;
+        let size = memory.len();
+        let pool = PoolInfo { id: 1, base, len: size, memory_entry: None };
+        let pools = Arc::new(PoolTable::default());
+        pools.mapped(base, size, &pool, 0);
+        let mapped_at = pools.with_linear_mapping(base as u64, size as u64, |_, _, version| version).unwrap();
+        let mut t = Title::new(Recording::default(), pools);
+        let key = 1;
+        t.texture_created(key, TextureInfo {
+            dimension: Dimension::Tex2d, format: 41, width: 1, height: 1, depth_or_layers: 1,
+            flags: RENDER_TARGET | UNORDERED_ACCESS, layout, memory: base as *const u8, size,
+        });
+        assert!(t.realize(key));
+        assert_eq!(t.textures[&key].last, None);
+        let target = BackTarget { key, serial: t.textures[&key].serial, mapped_at };
+
+        t.host.backend.texture_readback = Some(vec![0x31; 4]);
+        t.write_back(target);
+        let first_copy = memory.clone();
+        let first_hash = t.textures[&key].last;
+
+        memory.fill(0x5a);
+        t.host.backend.texture_readback = Some(vec![0x62; 4]);
+        t.write_back(target);
+        let last = t.textures[&key].last;
+        t.texture_released(key);
+
+        assert_eq!(first_copy[..4], [0x31; 4]);
+        assert_eq!(first_hash, Some(crate::native::content_hash::hash(&first_copy)));
+        assert!(memory.iter().all(|&b| b == 0x5a));
+        assert_eq!(last, first_hash);
     }
 
     /// Every mip, array slice and depth slice goes up and comes back where it was: 1D, 2D and 3D,

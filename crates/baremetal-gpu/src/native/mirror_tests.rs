@@ -28,6 +28,8 @@ pub(in crate::native) struct Recording {
     flushes: Cell<u64>,
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
     uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
+    /// Texels returned by a test's texture readback.
+    pub(in crate::native) texture_readback: Option<Vec<u8>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -272,8 +274,8 @@ impl ResourceBackend for Recording {
     fn upload_texture(&self, t: &usize, mip: usize, slice: usize, texels: &[u8], _: usize, _: usize) {
         self.uploads.borrow_mut().push((*t, mip, slice, texels.iter().all(|&b| b == 0)));
     }
-    fn read_texture(&self, _: &usize, _: usize, _: usize, _: &mut [u8], _: usize, _: usize) {
-        unreachable!()
+    fn read_texture(&self, _: &usize, _: usize, _: usize, out: &mut [u8], _: usize, _: usize) {
+        out.copy_from_slice(self.texture_readback.as_deref().expect("test texture readback"));
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<SamplerDesc, String> {
         Ok(*desc)
