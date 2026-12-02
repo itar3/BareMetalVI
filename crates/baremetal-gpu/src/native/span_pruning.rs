@@ -10,7 +10,7 @@ static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn prune_idle_spans(&self, now: u64) -> usize {
-        if self.spans.borrow().len() <= IDLE_SPANS {
+        if !self.span_prune || self.spans.borrow().len() <= IDLE_SPANS {
             return 0;
         }
 

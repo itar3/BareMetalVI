@@ -4393,6 +4393,11 @@ fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     h.resolve(0x5_0000_0000 + (TOTAL - 1) as u64 * STRIDE, 0x2_0000).unwrap();
     h.backend.work.set(Some((1, 0)));
 
+    assert!(!h.span_prune, "idle span pruning is off by default");
+    h.refresh_spans();
+    assert_eq!(h.spans.borrow().len(), TOTAL, "default-off switch skips pruning");
+
+    h.span_prune = true;
     h.refresh_spans();
     let spans = h.spans.borrow();
     assert_eq!(spans.len(), super::IDLE_SPANS);
@@ -4414,7 +4419,8 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
     const START: usize = 0x5_0000_0000;
     const PAGE: usize = 0x1_0000;
     const STRIDE: usize = 2 * PAGE;
-    let h = NativeHost::new(Recording::default());
+    let mut h = NativeHost::new(Recording::default());
+    h.span_prune = true;
     let first = PoolInfo { id: 1, base: 0x1000_0000, len: PAGE, memory_entry: None };
     let second = PoolInfo { id: 2, base: 0x2000_0000, len: PAGE, memory_entry: None };
     for index in 0..=IDLE_SPANS {

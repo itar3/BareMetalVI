@@ -248,6 +248,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SKIP_DRAWS` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored |
 | `BAREMETAL_SKIP_DRAWS_ALTERNATE` | bool | off | set | diagnostic | Drops the SKIP_DRAWS draws only in frames after an even number of presents (needs `BAREMETAL_SKIP_DRAWS`) |
 | `BAREMETAL_SKIP_PIPELINES` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one |
+| `BAREMETAL_SPAN_PRUNE` | bool | off | only 1 | experimental | 1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16) |
 | `BAREMETAL_SUBMIT_TIMING` | bool | off | set | diagnostic | Logs each submission's CPU time, split into prep and encode+commit |
 | `BAREMETAL_SYNC_PROBES_OFFLOCK` | bool | on | unless 0 | kill switch | 0: texture probe reads run under the title lock again instead of off the lock |
 | `BAREMETAL_TABLE_TEXTURE_INDICES` | bool | on | number | kill switch | Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset (needs `BAREMETAL_BAKE_SOURCES`) |

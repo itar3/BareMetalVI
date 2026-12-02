@@ -277,6 +277,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     keep_placed_srv: bool,
     /// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): see [`Self::drop_moved_snapshots`].
     cache_keep: bool,
+    span_prune: bool,
     fast_buffers: bool,
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
@@ -869,6 +870,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
+            span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             cache_keep: mirror_cache::keep_untouched(),
             mirror_cache: RefCell::default(),
