@@ -554,12 +554,23 @@ struct Views {
     free: Vec<u32>,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+/// A read-write lock: the title's threads record views by the tens of thousands a frame, nearly
+/// all of them views the table holds already, and the TITLE holder decodes records all the while;
+/// those are all reads. Only a new entry and a release write.
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
 });
+
+fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
+    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// A constant buffer view named whole in its record (`BAREMETAL_CBV_INLINE=1`): the tag, then its
 /// 256-byte-aligned address with (size / 256 - 1) in the low byte. No table entry and no lock: the
@@ -651,28 +662,23 @@ pub(crate) fn record(handle: u64, view: View) {
     }
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match views.index.get(&view) {
-        Some(&i) => i,
+    // A view the table holds already (the common case) needs only the read lock; a new one is
+    // looked up again under the write lock, which another thread may have taken first.
+    let read = views_read();
+    let held = read.index.get(&view).copied();
+    let (views, i) = match held {
+        Some(i) => (Guard::Read(read), i),
         None => {
-            let i = match views.free.pop() {
-                Some(i) => {
-                    views.list[i as usize].0 = view.clone();
-                    i
-                }
-                None => {
-                    views.list.push((view.clone(), 1));
-                    views.list.len() as u32 - 1
-                }
+            drop(read);
+            let mut views = views_write();
+            let i = match views.index.get(&view) {
+                Some(&i) => i,
+                None => views.insert(view),
             };
-            for r in view.resources().into_iter().filter(|&r| r != 0) {
-                views.by_resource.entry(r).or_default().push(i);
-            }
-            views.index.insert(view, i);
-            i
+            (Guard::Write(views), i)
         }
     };
-    let generation = views.list[i as usize].1;
+    let generation = views.list()[i as usize].1;
     let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
@@ -689,6 +695,45 @@ pub(crate) fn record(handle: u64, view: View) {
     }
 }
 
+/// The view table under either lock, for [`record`].
+enum Guard {
+    Read(std::sync::RwLockReadGuard<'static, Views>),
+    Write(std::sync::RwLockWriteGuard<'static, Views>),
+}
+
+impl Guard {
+    fn list(&self) -> &[(View, u32)] {
+        match self {
+            Guard::Read(v) => &v.list,
+            Guard::Write(v) => &v.list,
+        }
+    }
+}
+
+impl Views {
+    /// Adds `view` as a new entry (a freed one, or one more), under the write lock.
+    fn insert(&mut self, view: View) -> u32 {
+        let views = self;
+        {
+            let i = match views.free.pop() {
+                Some(i) => {
+                    views.list[i as usize].0 = view.clone();
+                    i
+                }
+                None => {
+                    views.list.push((view.clone(), 1));
+                    views.list.len() as u32 - 1
+                }
+            };
+            for r in view.resources().into_iter().filter(|&r| r != 0) {
+                views.by_resource.entry(r).or_default().push(i);
+            }
+            views.index.insert(view, i);
+            i
+        }
+    }
+}
+
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
 /// descriptor count (`None` for other heap types).
 #[cfg(target_os = "macos")]
@@ -699,7 +744,7 @@ pub(crate) fn span(this: This) -> Option<(u64, bool, usize)> {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -722,14 +767,14 @@ pub(crate) fn forget(resource: usize) {
 /// trace, `native::textures::memory_trace`).
 #[cfg(target_os = "macos")]
 pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = views_read();
     f(&views.list, views.free.len())
 }
 
 /// The view of entry `i` if `generation` is still its own.
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = views_read();
     let (view, current) = views.list.get(i as usize)?;
     (*current == generation).then(|| view.clone())
 }
@@ -737,7 +782,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
 /// For each record (tag, index, generation): whether it names a view that
 /// is current, as [`view_at`] would find it (one lock for them all).
 fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = views_read();
     records
         .iter()
         .map(|&[tag, i, generation]| {
@@ -773,7 +818,7 @@ pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R
 /// one lock. Held only to decode: dropped before anything that can record or forget a view.
 /// The table's lock is taken at the first record that needs it: records that name their view
 /// whole (`CBV_TAG`) decode without it.
-pub(crate) struct ViewRecords(std::cell::OnceCell<std::sync::MutexGuard<'static, Views>>);
+pub(crate) struct ViewRecords(std::cell::OnceCell<std::sync::RwLockReadGuard<'static, Views>>);
 
 /// Why a record names no view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -810,7 +855,7 @@ impl ViewRecords {
         let views = self.0.get_or_init(|| {
             #[cfg(test)]
             VIEW_LOCKS.with(|n| n.set(n.get() + 1));
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+            views_read()
         });
         let (view, current) = views.list.get(i as usize).ok_or(RecordError::Stale)?;
         if *current != generation {
