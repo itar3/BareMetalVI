@@ -6203,6 +6203,7 @@ mod tests {
         assert_eq!(first_hash, Some(crate::native::content_hash::hash(&first_copy)));
         assert!(memory.iter().all(|&b| b == 0x5a));
         assert_eq!(last, first_hash);
+    }
 
     #[test]
     fn water_height_readback_alignment_applies_only_to_render_xor() {
