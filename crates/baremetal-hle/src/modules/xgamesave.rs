@@ -501,6 +501,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
+            tracing::warn!(container = %self.name, written, limit = MAX_UPDATE, "game save refused: update too big");
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
@@ -512,7 +513,9 @@ impl Update {
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        let used = used_bytes(root);
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
+            tracing::warn!(container = %self.name, written, replaced, used, free, hr = format!("{:#x}", hr as u32), "game save refused: no room");
             return hr;
         }
         let display = self.display.as_deref();
@@ -936,6 +939,7 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
+        tracing::warn!(blob = %name, size, limit = MAX_UPDATE, "game save refused: blob too big");
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
