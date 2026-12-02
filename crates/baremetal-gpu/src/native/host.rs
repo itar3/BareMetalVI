@@ -1809,8 +1809,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(sig) = self.alias_signature(base, end - base) else {
             // A real gap: the title maps nothing at part of the view. It stays the null view.
             static GAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if GAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-                tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view over title memory with a gap stays the null view");
+            // The first 64, then the 128th, 256th...: how many there are later in a run too.
+            let n = GAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 64 || n.is_power_of_two() {
+                tracing::info!(addr = format!("{addr:#x}"), len, n, "a buffer view over title memory with a gap stays the null view");
             }
             return None;
         };
