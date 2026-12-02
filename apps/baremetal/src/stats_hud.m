@@ -58,7 +58,7 @@ static double footprint(void) {
 
 // Keep this layout in sync with HostStats in window.rs.
 typedef struct {
-    double ramGB, vramGB, cpuPercent, gpuPercent;
+    double footprintGB, gpuMemoryGB, cpuPercent, gpuPercent;
 } BMHostStats;
 
 static io_service_t gpuService;
@@ -99,8 +99,8 @@ void bm_stats_sample_host(CAMetalLayer *layer, BMHostStats *stats) {
     double capacity = (now - previousTime) * process.activeProcessorCount;
     id<MTLDevice> device = layer.device;
     *stats = (BMHostStats){
-        .ramGB = footprint(),
-        .vramGB = device ? device.currentAllocatedSize / 1e9 : NAN,
+        .footprintGB = footprint(),
+        .gpuMemoryGB = device ? device.currentAllocatedSize / 1e9 : NAN,
         .cpuPercent = previousTime > 0 && capacity > 0 ? 100 * (cpu - previousCPU) / capacity : NAN,
         .gpuPercent = gpuUtilization(device),
     };
@@ -240,7 +240,7 @@ typedef enum {
         return;
     }
     _load = host->cpuPercent;
-    _used = host->ramGB;
+    _used = host->footprintGB;
     [self refresh];
 }
 - (BOOL)setFrameRate:(double)fps {

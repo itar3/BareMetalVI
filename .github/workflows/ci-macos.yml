@@ -1,25 +1,15 @@
 name: CI
 
-# GitHub-hosted macOS (Apple Silicon) runners. Hosted minutes are free on a public repository, so
-# draft pull requests run too. Nothing here needs the title, a GPU or Apple's Metal Shader
-# Converter. `test` compiles every test target in the workspace (`--no-run`, so GPU test code is
-# compile-checked) and runs the suites that need no Metal device and no converter. `clippy-windows`
-# lints the macOS target (with the shrink-only allow list in tools/macos/clippy-allow.txt) and the
-# Windows target. `test-mac` runs the suites that need a Mac; it is not a required check. Running
-# the baremetal-gpu suite and the converter suites stays local with `tools/macos/verify.sh full`.
-#
-# The ruleset requires exactly three check names: "Format, policy and scripts", "Clippy (Windows
-# target)" and "Unit tests (no GPU, no converter)". Keep those job names; put new gating work in
-# steps of those jobs, and anything that may fail on hosted runners in a separate job.
-#
-# The file is not called ci.yml: the self-hosted workflow of that name was deleted in #394, and
-# GitHub keeps that path in the deleted state, so a new ci.yml on a branch does not run.
+# The ruleset requires these job names: Format, policy and scripts; Clippy (Windows target);
+# Unit tests (no GPU, no converter). GPU tests stay on the team's Mac; see #667.
 
 on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
     branches: [main]
+  schedule:
+    - cron: '23 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -28,7 +18,7 @@ permissions:
 concurrency:
   # A pull request's own runs supersede each other: the newest run cancels the older.
   # A push to main gets a group of its own per commit, so its verdict is never replaced (#259).
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -37,24 +27,49 @@ env:
   TOOLCHAIN: "1.98.1"
 
 jobs:
+  scope:
+    name: Select CI packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.affected.outputs.mode }}
+      args: ${{ steps.affected.outputs.args }}
+      unit_args: ${{ steps.affected.outputs.unit_args }}
+      unit_needed: ${{ steps.affected.outputs.unit_needed }}
+      crates: ${{ steps.affected.outputs.crates }}
+      native_args: ${{ steps.affected.outputs.native_args }}
+      cross_needed: ${{ steps.affected.outputs.cross_needed }}
+      rosetta_needed: ${{ steps.affected.outputs.rosetta_needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          fetch-depth: 2
+      - name: Test path selection
+        run: bash tools/ci/test-affected.sh
+      - name: Select changed crates and their dependents
+        id: affected
+        run: bash tools/ci/affected.sh
+
   lint:
     name: Format, policy and scripts
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The parent commit too, so a pull request's new files can be listed.
+          filter: blob:none
           fetch-depth: 2
       - name: Toolchain
         run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
           # The pinned toolchain's bin first, or another rustc on PATH shadows it.
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: lint
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Most of the tree predates rustfmt (about 290 of 420 files differ), and a one-off
       # reformat would conflict with every open pull request. So the gate covers only the .rs
@@ -91,136 +106,199 @@ jobs:
       - name: Switch registry (advisory)
         run: cargo xtask switches --check
 
-      - name: Cargo target-directory script regressions (Bash 3.2)
-        run: /bin/bash tools/macos/tests/target-directory.sh
-      - name: Default console model by RAM (Bash 3.2)
-        run: /bin/bash tools/macos/tests/console-default.sh
-      - name: find_rustup PATH handling (Bash 3.2)
+      - name: find_rustup PATH handling
         run: /bin/bash tools/macos/tests/rustup-path.sh
-      - name: verify.sh picks the host target off a Mac (Bash 3.2)
+      - name: verify.sh picks the host target off a Mac
         run: /bin/bash tools/macos/tests/verify-target.sh
-      - name: verify.sh fails fast without the Metal Shader Converter (Bash 3.2)
+      - name: verify.sh fails fast without the Metal Shader Converter
         run: /bin/bash tools/macos/tests/verify-msc.sh
-      - name: test-native.sh converter fail-fast (Bash 3.2)
+      - name: test-native.sh converter fail-fast
         run: /bin/bash tools/macos/tests/msc-check.sh
-      - name: build-native-probe.sh names a missing cross tool (Bash 3.2)
+      - name: build-native-probe.sh names a missing cross tool
         run: /bin/bash tools/macos/tests/probe-prerequisites.sh
-      - name: bench.sh passes a scene's keys file (Bash 3.2)
+      - name: bench.sh passes a scene's keys file
         run: /bin/bash tools/macos/tests/bench-keys.sh
-      - name: Run-log summary self-test (Bash 3.2)
+      - name: Run-log summary self-test
         run: /bin/bash tools/macos/run-summary.sh --self-test
-      - name: Run-log summary --compare (Bash 3.2)
+      - name: Run-log summary --compare
         run: /bin/bash tools/macos/tests/run-summary-compare.sh
-      - name: Tester report script regressions (Bash 3.2)
+      - name: Tester report script regressions
         run: /bin/bash tools/macos/tests/tester-report.sh
-      - name: Corpus sweep comparison self-test (Bash 3.2)
+      - name: Corpus sweep comparison self-test
         run: /bin/bash tools/corpus/compare.sh --self-test
 
-  # The name is kept because the ruleset requires the check "Clippy (Windows target)", although the
-  # job now lints the macOS target as well.
   clippy-windows:
     name: Clippy (Windows target)
-    runs-on: macos-15
-    timeout-minutes: 60
+    needs: scope
+    if: needs.scope.outputs.mode != 'skip'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PACKAGES: ${{ needs.scope.outputs.args }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Cross tools (CONTRIBUTING.md, "Set up")
-        run: brew install llvm lld mingw-w64
       - name: Toolchain
         run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
-          rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnullvm x86_64-apple-darwin
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy
+          rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnullvm
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: clippy-windows
-          save-if: ${{ github.event_name != 'pull_request' }}
-      # macOS target first. The allow list is in tools/macos/clippy-allow.txt and may only shrink.
-      - name: Clippy, macOS target (allow list may only shrink)
-        run: sh tools/macos/clippy-macos.sh
-      # The Rosetta build is the one we ship: it has the target_arch = "x86_64" code.
-      - name: Clippy, x86_64 macOS target (same allow list)
-        run: sh tools/macos/clippy-macos.sh --target x86_64-apple-darwin
-      - name: Clippy, the merge gate
-        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy, Windows target
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          cargo clippy "${packages[@]}" --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
 
   test:
-    name: Unit tests (no GPU, no converter)
-    runs-on: macos-15
+    name: Run GPU-free unit tests
+    needs: scope
+    if: needs.scope.outputs.unit_needed == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
         run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
-          save-if: ${{ github.event_name != 'pull_request' }}
-      # The crates whose tests run with neither a Metal device nor the Metal Shader Converter.
-      # Executing baremetal-gpu, baremetal-metal, baremetal-hle, baremetal-rt or the baremetal app
-      # reaches Metal or the converter, so executing them stays with `tools/macos/verify.sh full`
-      # on a real Mac; GPU test targets are compile-checked below without running.
-      # RUST_TEST_THREADS=1 comes from .cargo/config.toml.
-      - name: cargo test
-        run: >-
-          cargo test --locked
-          -p baremetal-core -p baremetal-pe -p baremetal-formats -p baremetal-game
-          -p baremetal-pipeline -p baremetal-backend -p baremetal-platform -p baremetal-loader
-          -p baremetal-shader -p xtask
-      # Only the unit tests: the differential tests in tests/ build C and run x86-64 code under
-      # Rosetta for many minutes.
-      - name: cargo test (baremetal-recomp unit tests)
-        run: cargo test --locked -p baremetal-recomp --lib
-      # Compile every test target in the workspace without executing it. GPU tests must NOT execute
-      # here (they need real Metal hardware and the Metal Shader Converter, and running them in
-      # parallel can hang a GPU, #20); compiling catches broken #[cfg(test)] code without either.
-      # Everything builds natively on arm64; the x86_64 target is only needed to run baremetal-hle.
-      - name: cargo test --no-run (every test target)
-        run: cargo test --workspace --locked --no-run
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run GPU-free tests
+        if: needs.scope.outputs.unit_args != ''
+        env:
+          PACKAGES: ${{ needs.scope.outputs.unit_args }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          RUST_TEST_THREADS="$(nproc)" cargo test --locked "${packages[@]}"
+      - name: Run core tests serially (process environment)
+        if: needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-core')
+        run: cargo test --locked -p baremetal-core
+      - name: Run recomp unit tests (no Rosetta differential tests)
+        if: needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-recomp')
+        run: RUST_TEST_THREADS="$(nproc)" cargo test --locked -p baremetal-recomp --lib
 
-  # Not a required check, so it may fail on hosted runners. Its first hosted run shows which of the
-  # four suites pass there. No Metal Shader Converter is installed on hosted runners and we do not
-  # fetch it, so baremetal-gpu is not run. Each suite is its own step, so one failure does not hide
-  # the others.
-  test-mac:
-    name: Tests that need a Mac (hle, app, rt, metal)
+  mac:
+    name: macOS compilation, Clippy and tests
+    needs: scope
+    if: needs.scope.outputs.mode != 'skip'
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      PACKAGES: ${{ needs.scope.outputs.args }}
+    outputs:
+      required: ${{ steps.verdict.outputs.required }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The hle tests build their stand-in title with tools/macos/build-native-probe.sh (#661).
-      - name: Cross tools (CONTRIBUTING.md, "Set up")
-        run: brew install llvm lld mingw-w64
       - name: Toolchain
+        id: toolchain
         run: |
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy
           rustup target add --toolchain "$TOOLCHAIN" x86_64-apple-darwin
           echo "$(rustup run "$TOOLCHAIN" rustc --print sysroot)/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-mac
-          save-if: ${{ github.event_name != 'pull_request' }}
-      # baremetal-hle and the app run x86_64 binaries, as in tools/macos/verify.sh.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: macOS packaging script regressions (Bash 3.2)
+        id: packaging
+        run: /bin/bash tools/macos/tests/target-directory.sh
+      - name: Clippy, macOS target (allow list may only shrink)
+        id: clippy-native
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          sh tools/macos/clippy-macos.sh "${packages[@]}"
+      - name: Clippy, x86_64 macOS target (same allow list)
+        id: clippy-rosetta
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          sh tools/macos/clippy-macos.sh "${packages[@]}" --target x86_64-apple-darwin
+      - name: Compile selected test targets, including GPU and differential tests
+        id: compile
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          cargo test "${packages[@]}" --locked --no-run
+      - name: Run platform and loader tests
+        id: native
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && needs.scope.outputs.native_args != '' }}
+        env:
+          NATIVE: ${{ needs.scope.outputs.native_args }}
+        run: |
+          read -r -a packages <<< "$NATIVE"
+          cargo test "${packages[@]}" --locked --no-fail-fast
+      - name: Record required macOS checks
+        id: verdict
+        if: ${{ !cancelled() }}
+        env:
+          PACKAGING: ${{ steps.packaging.outcome }}
+          CLIPPY_NATIVE: ${{ steps.clippy-native.outcome }}
+          CLIPPY_ROSETTA: ${{ steps.clippy-rosetta.outcome }}
+          COMPILE: ${{ steps.compile.outcome }}
+          NATIVE: ${{ steps.native.outcome }}
+          NATIVE_ARGS: ${{ needs.scope.outputs.native_args }}
+        run: |
+          test "$PACKAGING" = success
+          test "$CLIPPY_NATIVE" = success
+          test "$CLIPPY_ROSETTA" = success
+          test "$COMPILE" = success
+          if [ -n "$NATIVE_ARGS" ]; then test "$NATIVE" = success; fi
+          echo 'required=success' >> "$GITHUB_OUTPUT"
+      # These suites remain advisory, as before. Their failures still appear on the macOS job.
+      - name: Cross tools for PE fixtures
+        id: cross
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && needs.scope.outputs.cross_needed == 'true' }}
+        uses: ./.github/actions/cross-tools
       - name: Rosetta
+        id: rosetta
+        if: ${{ !cancelled() && steps.cross.outcome == 'success' && needs.scope.outputs.rosetta_needed == 'true' }}
         run: sudo softwareupdate --install-rosetta --agree-to-license
-      - name: baremetal-hle tests (x86_64)
+      - name: HLE tests (x86_64)
+        if: ${{ !cancelled() && steps.rosetta.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-hle')) }}
         run: cargo test --locked --target x86_64-apple-darwin -p baremetal-hle -- --test-threads=1
-      - name: baremetal app tests (x86_64)
-        if: ${{ !cancelled() }}
+      - name: App tests (x86_64)
+        if: ${{ !cancelled() && steps.rosetta.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal')) }}
         run: cargo test --locked --target x86_64-apple-darwin -p baremetal -- --test-threads=1
-      - name: baremetal-rt tests
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p baremetal-rt
-      - name: baremetal-metal tests
-        if: ${{ !cancelled() }}
-        # GitHub's macOS runners have a paravirtual GPU that fails most Metal calls and segfaults on
-        # binary archives and mesh pipelines (#665): build the tests there, run them on a real GPU.
+      - name: Runtime tests
+        if: ${{ !cancelled() && steps.cross.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-rt')) }}
+        run: cargo test --locked -p baremetal-rt -- --test-threads=1
+      - name: Skip Metal execution on a virtual GPU (#667)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && (needs.scope.outputs.mode == 'full' || contains(fromJSON(needs.scope.outputs.crates), 'baremetal-metal')) }}
         run: |
           if [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" = 1 ]; then
-            echo "::notice::virtual machine (paravirtual GPU): baremetal-metal tests built, not run (#665)"
-            cargo test --locked -p baremetal-metal --no-run
+            echo "::notice::Paravirtual GPU. Metal tests compiled and execution skipped (#667)."
           else
             cargo test --locked -p baremetal-metal -- --test-threads=1
           fi
+
+  test-result:
+    name: Unit tests (no GPU, no converter)
+    needs: [scope, mac, test]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    env:
+      SCOPE: ${{ needs.scope.result }}
+      MODE: ${{ needs.scope.outputs.mode }}
+      MAC: ${{ needs.mac.result }}
+      MAC_REQUIRED: ${{ needs.mac.outputs.required }}
+      TEST: ${{ needs.test.result }}
+      UNIT_NEEDED: ${{ needs.scope.outputs.unit_needed }}
+    steps:
+      - name: Check compilation and unit test results
+        run: |
+          test "$SCOPE" = success
+          case "$MODE" in
+            skip) test "$MAC" = skipped ;;
+            full|affected) test "$MAC_REQUIRED" = success ;;
+            *) exit 1 ;;
+          esac
+          case "$UNIT_NEEDED" in
+            true) test "$TEST" = success ;;
+            false) test "$TEST" = skipped ;;
+            *) exit 1 ;;
+          esac

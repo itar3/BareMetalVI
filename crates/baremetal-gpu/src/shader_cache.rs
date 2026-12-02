@@ -372,6 +372,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         barrier_fence: baremetal_shader::emit::BarrierFence::Translator,
         lds_bounds: false,
         quad_sample_mask: false,
+        // Native 16-bit multiply-adds are measured on the Metal host only (#708).
+        native_f16: false,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,

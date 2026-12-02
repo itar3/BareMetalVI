@@ -6,6 +6,8 @@
 //! rename is atomic within the directory, and the staging file is removed
 //! if publication fails.
 
+#![cfg(any(windows, test))]
+
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -987,6 +987,22 @@ mod tests {
     fn native_module_paths_main_exports_dbghelp_and_callers() {
         use baremetal_loader::native::{NativeImage, bridge};
         use baremetal_pe::layout::dir;
+        use std::sync::atomic::{AtomicPtr, Ordering};
+
+        // The mapped image enables bridges process-wide. Other tests call host tables directly.
+        const CHILD: &str = "TEST_NATIVE_MODULE_PATHS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "modules::kernel::tests::native_module_paths_main_exports_dbghelp_and_callers",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "native module test child: {status}");
+            return;
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let pkg = std::path::absolute(dir.path()).unwrap();
@@ -1139,14 +1155,22 @@ mod tests {
         assert_eq!(DisableThreadLibraryCalls(0xDEAD as *mut c_void), 0);
         assert_eq!(crate::host_posix::GetLastError(), 6);
 
-        // 5. `host::callers()` unwinds back to `image+0x1006` while inside a bridged host call.
+        // 5. An exposed method table bridges the call, and `host::callers()` unwinds to the image.
         static SEEN_CALLERS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
         extern "C" fn capture_callers() -> u64 {
             *SEEN_CALLERS.lock().unwrap() = super::host::callers();
             0x99
         }
-        let stub = bridge::host_callbacks(&[(capture_callers as *const () as usize, false)]).unwrap()[0];
-        let r = unsafe { bridge::call_win64(image.base() + 0x1000, &[stub as u64]) };
+        let methods = [capture_callers as *const ()];
+        let object = AtomicPtr::new(methods.as_ptr().cast_mut());
+        // SAFETY: the live object starts with an AtomicPtr to the one-slot method table.
+        unsafe { crate::title::expose(&raw const object, methods.len(), "test method table") };
+        let table = object.load(Ordering::Acquire).cast_const();
+        assert!(bridge::is_bridged(table), "the mapped title must receive a bridged table");
+        // SAFETY: the bridge's table contains the entry for `capture_callers`.
+        let stub = unsafe { *table } as u64;
+        // SAFETY: the fixture entry takes one argument and calls it as a Windows function.
+        let r = unsafe { bridge::call_win64(image.base() + 0x1000, &[stub]) };
         assert_eq!(r, 0x99);
         let chain = SEEN_CALLERS.lock().unwrap().clone();
         assert!(chain.contains("image+0x1006"), "unexpected caller chain: {chain}");

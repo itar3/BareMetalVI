@@ -1,10 +1,10 @@
 #!/bin/bash
 # Runs the game natively and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] [--lifted DIR] [game folder or .exe]
+# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [game folder or .exe]
 #        tools/macos/run-native.sh --settings
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
-#   --console MODEL       override the saved console (Automatic: series-s on <=24 GB Macs, else series-x)
+#   --console MODEL       override the saved console (Automatic lets the runtime choose)
 #   --lifted DIR          run the arm64 build (no Rosetta) on the recompiled title in DIR (docs/recompiler.md)
 # Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
@@ -56,7 +56,7 @@ if [[ $# -eq 0 ]]; then
 fi
 if [[ -d "$target" ]]; then
   exe=$(find "$target" -maxdepth 1 -iname 'game_*master.exe' | head -1)
-  [[ -n "$exe" ]] || { echo "No game_*master.exe found in $target"; exit 2; }
+  [[ -n "$exe" ]] || { echo "No compatible game executable found in $target"; exit 2; }
 else
   exe="$target"
 fi
@@ -70,12 +70,24 @@ else
 fi
 cd "$script_dir/../.." || exit 2
 
-ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+ram_bytes=$(sysctl -n hw.memsize 2>/dev/null) || ram_bytes=0
+[[ "$ram_bytes" =~ ^[0-9]+$ ]] || ram_bytes=0
+ram_gb=$((ram_bytes / 1073741824))
 if [[ -z "$console" && -f "$settings_dir/Console" ]]; then
   saved_console=$(cat "$settings_dir/Console")
   case "$saved_console" in series-s|series-x) console="$saved_console" ;; esac
 fi
-[[ -n "$console" ]] || console=$(default_console "$ram_gb")
+console="${console:-automatic}"
+forced_console=""
+# Match the runtime's explicit Series X policy (#770).
+if [[ "$console" == series-x && "${BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY:-0}" != 1 ]] &&
+    (( ram_bytes < 24 * 1073741824 )); then
+  console=series-s
+  forced_console="console=series-s (forced: ${ram_gb} GB)"
+  if (( ram_bytes == 0 )); then
+    forced_console="console=series-s (forced: physical memory unavailable)"
+  fi
+fi
 bin=$(native_binary) || exit 2
 if [[ -n "$lifted" ]]; then
   # The native arm64 build: cargo build --release -p baremetal
@@ -94,6 +106,7 @@ if [[ $# -eq 1 ]]; then
 fi
 {
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
+  [[ -z "$forced_console" ]] || echo "# $forced_console"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   [[ -z "$lifted" ]] || echo "# arm64, recompiled title in $lifted"
 } > "$log"

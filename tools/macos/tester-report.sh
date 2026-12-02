@@ -81,8 +81,9 @@ sha=$(shasum -a 256 "$out/$name" | awk '{print $1}')
 esc=$(printf '\033')
 sed "s/${esc}\\[[0-9;]*m//g" "$tmp/baremetal.log" > "$tmp/plain.log"
 log_commit=$(awk '/^# commit /{print $3; exit}' "$tmp/plain.log")
-console=$(awk 'match($0, /console=series-[sx]/){print substr($0, RSTART + 8, RLENGTH - 8); exit}
-  /^console  /{sub(/^console +/, ""); print; exit}' "$tmp/plain.log")
+console=$(awk '/^console  /{sub(/^console +/, ""); selected = $0; exit}
+  !requested && match($0, /console=series-[sx]/){requested = substr($0, RSTART + 8, RLENGTH - 8)}
+  END {print selected ? selected : requested}' "$tmp/plain.log")
 converter=$(awk 'i = index($0, "metal: shader converter "){print substr($0, i + 24); exit}' "$tmp/plain.log")
 grep -q 'the shader converter is not' "$tmp/plain.log" && converter="$converter (warned: not Apple's default copy)"
 

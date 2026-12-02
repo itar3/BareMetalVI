@@ -584,10 +584,11 @@ fn lanes_alike(
         && !["cndmask", "addc", "subb", "_co_ci", "div_fmas", "16"].iter().any(|k| name.contains(k))
         && f.opsel & 8 == 0
         && !f.src.iter().any(|o| matches!(o, gfx10::Operand::Scalar { code, .. } if *code >= EXEC));
-    // `v_fmac_f32` and the like add to their destination: it is an operand too.
+    // `v_fmac_f32` and the like add to their destination: it is an operand too. In u16: an operand
+    // ending at v255 ends at 256.
     let source = |n: u8| {
         ["mac", "dot"].iter().any(|k| name.contains(k))
-            || f.src.iter().any(|o| matches!(*o, gfx10::Operand::Vector { reg, dwords } if (reg..reg + dwords).contains(&n)))
+            || f.src.iter().any(|o| matches!(*o, gfx10::Operand::Vector { reg, dwords } if (u16::from(reg)..u16::from(reg) + u16::from(dwords)).contains(&u16::from(n))))
     };
     depth > 0
         && db == b
@@ -1016,6 +1017,102 @@ mod tests {
         let swap = barriers_alike(&swapped);
         GROUP_LOOPS.set(false);
         assert!(!swap, "a swapped-in lane value is accepted as alike");
+    }
+
+    /// #308 review of #440: a vector operand ending at the last VGPR (`v255`, `v[254:255]`). Its
+    /// exclusive end is 256, past `u8`: it overflowed (a panic in debug builds, 0 in release).
+    #[test]
+    fn a_barrier_loop_counted_through_the_last_vgpr_is_reached_alike() {
+        let program = |copy: [u32; 2]| {
+            let mut w = copy.to_vec();
+            w.extend([
+                0x7E18_0502, // v_readfirstlane_b32 s12, v2
+                0xBE8D_0380, // s_mov_b32 s13, 0
+                0xBF8A_0000, // LOOP: s_barrier
+                0x808D_810D, // s_add_u32 s13, s13, 1
+                0xBF09_0C0D, // s_cmp_ge_u32 s13, s12
+                0xBF84_FFFC, // s_cbranch_scc0 LOOP
+                0xBF81_0000, // s_endpgm
+            ]);
+            w
+        };
+        GROUP_LOOPS.set(true);
+        // v_mov_b32 v255, s4; v_mov_b32 v2, v255
+        let one = barriers_alike(&program([0x7FFE_0204, 0x7E04_03FF]));
+        // v_cvt_f64_u32 v[254:255], s4; v_cvt_f32_f64 v2, v[254:255]
+        let two = barriers_alike(&program([0x7FFC_2C04, 0x7E04_1FFE]));
+        GROUP_LOOPS.set(false);
+        assert!(one);
+        assert!(two);
+    }
+
+    /// #308: the mask a barrier's branch tests is a join, the waves taking its two edges by a first
+    /// lane read of the thread id: wave 0 jumps to the join, wave 1 runs `arm` first. Copies of the
+    /// launch EXEC on both edges: never 0, taken. A mask that may be 0 on wave 1's edge, be it 0
+    /// itself, EXEC anded with a mask that is 0 unless `s4` is, or the EXEC an
+    /// `s_and_saveexec_b64` of that mask leaves: wave 1 may skip a barrier wave 0 waits at, refused.
+    #[test]
+    fn a_barrier_behind_a_join_of_masks_that_may_be_0_in_one_wave_is_refused() {
+        let program = |arm: u32, tested: u32| {
+            [
+                0xBF06_8004, // s_cmp_eq_u32 s4, 0
+                0x8588_807E, // s_cselect_b64 s[8:9], exec, 0
+                0xBE86_047E, // s_mov_b64 s[6:7], exec
+                0x7E0A_0500, // v_readfirstlane_b32 s5, v0
+                0xBF06_8005, // s_cmp_eq_u32 s5, 0
+                0xBF85_0001, // s_cbranch_scc1 +1
+                arm,
+                tested,
+                0xBF86_0001, // s_cbranch_vccz +1
+                0xBF8A_0000, // s_barrier
+                0xBF8A_0000, // s_barrier
+                0xBF81_0000, // s_endpgm
+            ]
+        };
+        let joined = 0x87EA_067E; // s_and_b64 vcc, exec, s[6:7]
+        assert!(barriers_alike(&program(0xBE86_047E, joined)), "s_mov_b64 s[6:7], exec");
+        assert!(!barriers_alike(&program(0xBE86_0480, joined)), "s_mov_b64 s[6:7], 0");
+        assert!(!barriers_alike(&program(0x8786_087E, joined)), "s_and_b64 s[6:7], exec, s[8:9]");
+        // Here the join is EXEC's: s_and_b64 vcc, exec, -1.
+        let exec = 0x87EA_C17E;
+        assert!(barriers_alike(&program(0xBEFE_0406, exec)), "s_mov_b64 exec, s[6:7]");
+        assert!(!barriers_alike(&program(0xBE82_2408, exec)), "s_and_saveexec_b64 s[2:3], s[8:9]");
+    }
+
+    /// #308: a barrier loop counted to the first lane of a VGPR some lanes hold another value of.
+    /// Lanes below 20 alone write `s4` over the thread id, so wave 1, with none, counts to 64; or
+    /// `v_fmac_f32` adds `s4 * s5` to each lane's own number. Refused; the same programs with every
+    /// lane on, and with a number every lane holds to add to, are taken.
+    #[test]
+    fn a_barrier_loop_counted_to_a_first_lane_of_a_value_lanes_keep_their_own_of_is_refused() {
+        let alike = |count: &[u32]| {
+            let mut w = count.to_vec();
+            w.extend([
+                0x7E18_0502, // v_readfirstlane_b32 s12, v2
+                0xBE8D_0380, // s_mov_b32 s13, 0
+                0xBF8A_0000, // LOOP: s_barrier
+                0x808D_810D, // s_add_u32 s13, s13, 1
+                0xBF09_0C0D, // s_cmp_ge_u32 s13, s12
+                0xBF84_FFFC, // s_cbranch_scc0 LOOP
+                0xBF81_0000, // s_endpgm
+            ]);
+            GROUP_LOOPS.set(true);
+            let alike = barriers_alike(&w);
+            GROUP_LOOPS.set(false);
+            alike
+        };
+        let written = |on: &[u32]| {
+            let mut w = vec![0x7E04_0300, 0xBE82_047E]; // v_mov_b32 v2, v0; s_mov_b64 s[2:3], exec
+            w.extend(on);
+            w.extend([0x7E04_0204, 0xBEFE_0402]); // v_mov_b32 v2, s4; s_mov_b64 exec, s[2:3]
+            w
+        };
+        assert!(alike(&written(&[])));
+        assert!(!alike(&written(&[0x7DA8_0094])), "v_cmpx_gt_u32 20, v0");
+        // v_mov_b32 v3, s5; `to`; v_fmac_f32 v2, s4, v3; v_cvt_u32_f32 v2, v2
+        let added = |to: u32| [0x7E06_0205, to, 0x5604_0604, 0x7E04_0F02];
+        assert!(alike(&added(0x7E04_0C04)), "v_cvt_f32_u32 v2, s4");
+        assert!(!alike(&added(0x7E04_0D00)), "v_cvt_f32_u32 v2, v0");
     }
 
     #[test]

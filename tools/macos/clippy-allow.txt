@@ -3,7 +3,6 @@
 # One lint per line; blank lines and lines starting with # are ignored.
 dead_code
 unused_assignments
-unused_mut
 clippy::undocumented_unsafe_blocks
 clippy::type_complexity
 clippy::not_unsafe_ptr_arg_deref
@@ -27,12 +26,8 @@ clippy::bool_assert_comparison
 clippy::manual_range_contains
 clippy::int_plus_one
 clippy::cloned_ref_to_slice_refs
-clippy::clone_on_copy
 clashing_extern_declarations
 clippy::items_after_test_module
-clippy::manual_dangling_ptr
 clippy::upper_case_acronyms
 private_interfaces
 unused_unsafe
-clippy::duplicated_attributes
-function_casts_as_integer

@@ -701,10 +701,12 @@ pub(crate) fn expand_constants(layout: &mut [RootParam]) {
     }
 }
 
-/// For each root parameter of a root signature blob (`RTS0`, bare or the part of a DXBC
-/// container), its `Num32BitValues` if it is root constants of 1 to 64 dwords; `None` if the
-/// blob does not read as `RTS0`.
-fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
+/// The serialized root signature of a blob (`RTS0`, bare or the part of a DXBC container), if it
+/// has a version this reader knows: 1.0 to 1.2 (1 to 3) share the header (version, parameter
+/// count and offset, static sampler count and offset, flags), the parameter headers (type,
+/// shader visibility, payload offset) and the root constants' payload. Not the rest: 1.1 adds
+/// flags to descriptor ranges and root descriptors, 1.2 a field to static samplers.
+fn rts0(blob: &[u8]) -> Option<&[u8]> {
     let rts0 = if blob.starts_with(b"DXBC") {
         crate::Container::parse(blob)
             .ok()?
@@ -713,11 +715,108 @@ fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
     } else {
         blob
     };
+    (1..=3).contains(&u32_at(rts0, 0).ok()?).then_some(rts0)
+}
+
+/// `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`: the shaders index the CBV/SRV/UAV
+/// heap themselves (SM 6.6 `ResourceDescriptorHeap`).
+const ROOT_RESOURCE_HEAP_INDEXED: u32 = 0x400;
+/// `D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED`: the same for the sampler heap
+/// (`SamplerDescriptorHeap`).
+const ROOT_SAMPLER_HEAP_INDEXED: u32 = 0x800;
+
+/// The `D3D12_ROOT_SIGNATURE_FLAGS` of a root signature blob (bare `RTS0` or a DXBC container):
+/// the header's sixth dword (+20), at the same place in every version [`rts0`] reads; `None` for
+/// a blob too short, not a root signature, or of another version.
+fn root_signature_flags(blob: &[u8]) -> Option<u32> {
+    u32_at(rts0(blob)?, 20).ok()
+}
+
+/// The user-data dwords a root signature blob's parameters take (bare `RTS0` or a DXBC
+/// container): a descriptor table 1 (its 32-bit heap address), root constants their
+/// `Num32BitValues`, a root CBV, SRV or UAV 2 (its address). `None` for a blob [`rts0`] does not
+/// read, a parameter it cannot read, or a parameter of another type.
+fn root_signature_dwords(blob: &[u8]) -> Option<u32> {
+    root_parameters(blob)?.iter().try_fold(0u32, |sum, p| sum.checked_add(p.dwords))
+}
+
+/// One parameter of a root signature blob, as [`root_parameters`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootParameter {
+    /// `D3D12_SHADER_VISIBILITY` (0 is ALL).
+    visibility: u32,
+    /// The user-data dwords it takes, as [`root_signature_dwords`] counts them.
+    dwords: u32,
+}
+
+/// The parameters of a root signature blob, in order: the one reader behind
+/// [`root_signature_dwords`] and [`graphics_heaps`]. `None` as for [`root_signature_dwords`].
+fn root_parameters(blob: &[u8]) -> Option<Vec<RootParameter>> {
+    let rts0 = rts0(blob)?;
     let word = |at: usize| u32_at(rts0, at).ok();
-    // Versions 1.0 to 1.2 lay their parameters out alike.
-    if !(1..=3).contains(&word(0)?) {
-        return None;
+    let (count, at) = (word(4)?.min(256) as usize, word(8)? as usize);
+    (0..count)
+        .map(|i| {
+            // Each parameter: type, visibility, offset of its body.
+            let param = at.checked_add(12 * i)?;
+            let dwords = match word(param)? {
+                0 => 1,
+                // D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: register, space, Num32BitValues.
+                1 => word((word(param + 8)? as usize).checked_add(8)?)?,
+                2..=4 => 2,
+                _ => return None,
+            };
+            Some(RootParameter { visibility: word(param + 4)?, dwords })
+        })
+        .collect()
+}
+
+/// The user-data dwords in which a root signature with `flags` passes its descriptor heaps'
+/// 32-bit addresses, each with its heap kind: one per heap the flags let the shaders index
+/// ([`ROOT_RESOURCE_HEAP_INDEXED`], [`ROOT_SAMPLER_HEAP_INDEXED`]), from `params_end` (the dword
+/// after the root signature's parameters, as [`graphics_heaps`] counts it), the resource heap
+/// before the sampler heap. None at all unless they end the program's `user_sgprs` exactly and no
+/// root parameter of `layout` holds one of them: otherwise the guess does not fit the program.
+///
+/// Guess (#11): the console compiler puts them there; the evidence for graphics programs is at
+/// [`graphics_heaps`], its one caller.
+fn flagged_heaps(
+    flags: u32,
+    params_end: u32,
+    layout: &[RootParam],
+    user_sgprs: u8,
+) -> Vec<(u8, RootType)> {
+    let kinds: Vec<RootType> = [
+        (ROOT_RESOURCE_HEAP_INDEXED, RootType::ResourceHeap),
+        (ROOT_SAMPLER_HEAP_INDEXED, RootType::SamplerHeap),
+    ]
+    .into_iter()
+    .filter(|&(flag, _)| flags & flag != 0)
+    .map(|(_, kind)| kind)
+    .collect();
+    if params_end.checked_add(kinds.len() as u32) != Some(u32::from(user_sgprs)) {
+        return Vec::new();
     }
+    let held = |d: u8| {
+        let d = u32::from(d);
+        layout
+            .iter()
+            .any(|p| d >= u32::from(p.user_data) && d < u32::from(p.user_data) + p.sgprs)
+    };
+    // Below `user_sgprs`, so within a u8.
+    let heaps: Vec<(u8, RootType)> = (params_end as u8..).zip(kinds).collect();
+    if heaps.iter().any(|&(d, _)| held(d)) {
+        return Vec::new();
+    }
+    heaps
+}
+
+/// For each root parameter of a root signature blob (`RTS0`, bare or the part of a DXBC
+/// container), its `Num32BitValues` if it is root constants of 1 to 64 dwords; `None` if the
+/// blob does not read as `RTS0`.
+fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
+    let rts0 = rts0(blob)?;
+    let word = |at: usize| u32_at(rts0, at).ok();
     // Metadata slots are bytes: later parameters are never asked for.
     let (count, at) = (word(4)?.min(256) as usize, word(8)? as usize);
     (0..count)
@@ -731,6 +830,59 @@ fn root_constant_counts(blob: &[u8]) -> Option<Vec<Option<u32>>> {
             Some((1..=64).contains(&values).then_some(values))
         })
         .collect()
+}
+
+/// The user-data dwords of a guessed graphics program (vertex, mesh or pixel) before its root
+/// parameters': user data 8 (s8 of a vertex or pixel program, s16 of a mesh program). Guess
+/// (#11), observed: every metadata record of the 18,697 guessed graphics containers with records
+/// in a corpus dumped with their root signatures sits at 8 plus the dwords of the parameters
+/// before its slot.
+const GRAPHICS_RESERVED_USER_DATA: u32 = 8;
+
+/// The heaps a guessed graphics program's root signature `blob` lets its shaders index
+/// ([`flagged_heaps`]), as user-data dwords: right after the root parameters, which start at
+/// [`GRAPHICS_RESERVED_USER_DATA`]. None unless every metadata record of `layout` sits where the
+/// root signature lays its parameter out from there (each record's dword is 8 plus the dwords of
+/// the parameters before its slot), every parameter is visible to all stages, and the heaps end
+/// the program's user SGPRs: `user_sgprs` when the register image gives them (a pixel program's,
+/// [`crate::emit::graphics::ps_user_sgprs`]); else, for a vertex or mesh program, they are taken
+/// to (at most 32).
+///
+/// Guess (#11), the graphics side of [`flagged_heaps`]. Observed on that corpus: every pixel
+/// program's user SGPR count (9,959) is 8 plus its root signature's parameter dwords plus one per
+/// flagged heap, and every heap inferred from its use (`hi == 0`; 20,962: 13,523 in pixel programs,
+/// 6,880 in mesh programs, 559 in vertex programs) sits where this places it; no counterexample. A
+/// vertex or mesh program's own user SGPR count is not known (the register image words that matched
+/// it are copies of the pixel program's, which shares the root signature), so for those the
+/// placement rests on the heaps inferred from use alone. Every parameter in that corpus was visible
+/// to all stages: how the console lays out one visible to some stages only is not known, so such a
+/// root signature places nothing.
+pub(crate) fn graphics_heaps(blob: &[u8], layout: &[RootParam], user_sgprs: Option<u8>) -> Vec<(u8, RootType)> {
+    let (Some(flags), Some(params)) = (root_signature_flags(blob), root_parameters(blob)) else {
+        return Vec::new();
+    };
+    if params.iter().any(|p| p.visibility != 0) {
+        return Vec::new();
+    }
+    let laid = |p: &RootParam| {
+        params.get(..usize::from(p.slot)).is_some_and(|before| {
+            u32::from(p.user_data) == GRAPHICS_RESERVED_USER_DATA + before.iter().map(|q| q.dwords).sum::<u32>()
+        })
+    };
+    if !layout.iter().all(laid) {
+        return Vec::new();
+    }
+    let Some(dwords) = root_signature_dwords(blob) else { return Vec::new() };
+    let params_end = GRAPHICS_RESERVED_USER_DATA + dwords;
+    let heaps = u32::from(flags & ROOT_RESOURCE_HEAP_INDEXED != 0) + u32::from(flags & ROOT_SAMPLER_HEAP_INDEXED != 0);
+    let user_sgprs = match user_sgprs {
+        Some(n) => n,
+        None => match u8::try_from(params_end + heaps) {
+            Ok(n) if n <= 32 => n,
+            _ => return Vec::new(),
+        },
+    };
+    flagged_heaps(flags, params_end, layout, user_sgprs)
 }
 
 /// Root constants that are the last user data of a compute program fill its user SGPRs up to
@@ -2023,6 +2175,150 @@ pub(crate) mod tests {
             past.unwrap_err().to_string(),
             what("root constants past the user SGPRs")
         );
+    }
+
+    /// A root signature's flags are its header's sixth dword in versions 1.0 to 1.2, bare or in a
+    /// DXBC container; a blob too short for them, of another version or no root signature at
+    /// all has none.
+    #[test]
+    fn root_signature_flags_are_read_only_from_a_known_header() {
+        let flagged = |version: u32, flags: u32| {
+            let mut root = rts0(&[(0, 0)]);
+            root[0..4].copy_from_slice(&version.to_le_bytes());
+            root[20..24].copy_from_slice(&flags.to_le_bytes());
+            root
+        };
+        for version in 1..=3 {
+            assert_eq!(root_signature_flags(&flagged(version, 0xC00)), Some(0xC00));
+        }
+        let container = crate::dxbc::build(&[(crate::FourCC::RTS0, &flagged(2, 0x400))]);
+        assert_eq!(root_signature_flags(&container), Some(0x400));
+        for blob in [
+            flagged(0, 0x400),
+            flagged(4, 0x400),
+            flagged(2, 0x400)[..20].to_vec(),
+            Vec::new(),
+            crate::dxbc::build(&[]),
+        ] {
+            assert_eq!(root_signature_flags(&blob), None, "{blob:x?}");
+        }
+    }
+
+    /// A graphics program's heaps follow its root parameters, which start at user data 8: three
+    /// tables, a root SRV and b500 (2 dwords) put the resource heap at 15 and the sampler heap at
+    /// 16. A record elsewhere than the root signature lays its parameter out (moved, all shifted
+    /// down by one, a slot the root signature lacks), a pixel program's user SGPR count that the
+    /// heaps do not end, heaps past 32 dwords, or no root signature place none.
+    #[test]
+    fn graphics_heaps_follow_the_root_parameters() {
+        use RootType::{Constants, Descriptor, ResourceHeap, SamplerHeap, Table};
+        let param = |root, user_data, slot, sgprs| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let root = |b500: u32, flags: u32| {
+            let mut root = rts0(&[(0, 0), (0, 0), (0, 0), (3, 0), (1, b500)]);
+            root[20..24].copy_from_slice(&flags.to_le_bytes());
+            root
+        };
+        // Slot 2 (user data 10) has no record: it still takes its dword.
+        let layout = [
+            param(Table, 8, 0, 1),
+            param(Table, 9, 1, 1),
+            param(Descriptor, 11, 3, 2),
+            param(Constants, 13, 4, 2),
+        ];
+        assert_eq!(graphics_heaps(&root(2, 0x400), &layout, None), [(15, ResourceHeap)]);
+        assert_eq!(graphics_heaps(&root(2, 0xC00), &layout, None), [(15, ResourceHeap), (16, SamplerHeap)]);
+        assert_eq!(graphics_heaps(&root(2, 0x800), &layout, None), [(15, SamplerHeap)]);
+        assert_eq!(graphics_heaps(&root(2, 0xC00), &layout, Some(17)), [(15, ResourceHeap), (16, SamplerHeap)]);
+        assert_eq!(graphics_heaps(&root(2, 0xC00), &layout, Some(16)), []);
+        assert_eq!(graphics_heaps(&root(2, 0), &layout, None), []);
+        assert_eq!(graphics_heaps(&root(1, 0x400), &layout[..2], None), [(14, ResourceHeap)]);
+        // b500's record at 12 puts the start at 7, the others' at 8: they disagree.
+        let mut moved = layout;
+        moved[3].user_data = 12;
+        assert_eq!(graphics_heaps(&root(2, 0x400), &moved, None), []);
+        let shifted = layout.map(|p| RootParam { user_data: p.user_data - 1, ..p });
+        assert_eq!(graphics_heaps(&root(2, 0x400), &shifted, None), []);
+        let mut slotless = layout;
+        slotless[0].slot = 5;
+        assert_eq!(graphics_heaps(&root(2, 0x400), &slotless, None), []);
+        let mut wide = rts0(&[(1, 30)]);
+        wide[20..24].copy_from_slice(&0x400u32.to_le_bytes());
+        assert_eq!(graphics_heaps(&wide, &[param(Constants, 8, 0, 30)], None), []);
+        assert_eq!(graphics_heaps(&[], &layout, None), []);
+        assert_eq!(graphics_heaps(&[7; 24], &layout, None), []);
+        // A parameter visible to one stage only (the table of slot 2, to the pixel stage, 5):
+        // how the console lays those out is not known, so nothing is placed.
+        let mut pixel_only = root(2, 0x400);
+        let at = 24 + 12 * 2 + 4;
+        pixel_only[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(graphics_heaps(&pixel_only, &layout, None), []);
+    }
+
+    /// A root signature's parameters take a dword per table, their values' count per root
+    /// constants and two per root descriptor; a parameter of an unknown type or past the blob
+    /// gives no count.
+    #[test]
+    fn root_signature_dwords_count_each_parameters_user_data() {
+        assert_eq!(root_signature_dwords(&rts0(&[])), Some(0));
+        assert_eq!(root_signature_dwords(&rts0(&[(0, 0), (0, 0)])), Some(2));
+        assert_eq!(
+            root_signature_dwords(&rts0(&[(1, 4), (0, 0), (2, 0), (3, 0), (4, 0)])),
+            Some(11)
+        );
+        let container = crate::dxbc::build(&[(crate::FourCC::RTS0, &rts0(&[(1, 3)]))]);
+        assert_eq!(root_signature_dwords(&container), Some(3));
+        assert_eq!(root_signature_dwords(&rts0(&[(0, 0), (5, 0)])), None);
+        let cut = rts0(&[(0, 0), (0, 0)]);
+        assert_eq!(root_signature_dwords(&cut[..30]), None);
+        assert_eq!(root_signature_dwords(&[]), None);
+    }
+
+    /// The heaps the flags let the shaders index follow the root signature's parameters and end
+    /// the user SGPRs, the resource heap first; none at all when they would not end them
+    /// exactly, or when a parameter holds one of their dwords.
+    #[test]
+    fn flagged_heaps_follow_the_parameters_and_end_the_user_sgprs() {
+        use RootType::{ResourceHeap, SamplerHeap};
+        let table = |user_data| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot: 0,
+        };
+        // Two tables at s4 and s5: the parameters end at user data 6.
+        let layout = [table(4), table(5)];
+        assert_eq!(flagged_heaps(0, 6, &layout, 6), []);
+        assert_eq!(flagged_heaps(0x400, 6, &layout, 7), [(6, ResourceHeap)]);
+        assert_eq!(flagged_heaps(0x800, 6, &layout, 7), [(6, SamplerHeap)]);
+        assert_eq!(
+            flagged_heaps(0xC00, 6, &layout, 8),
+            [(6, ResourceHeap), (7, SamplerHeap)]
+        );
+        // Other flags are not heaps.
+        assert_eq!(
+            flagged_heaps(0x400 | 0x1 | 0x20, 6, &layout, 7),
+            [(6, ResourceHeap)]
+        );
+        // The count disagrees: one heap flagged, two SGPRs past the parameters, or two flagged
+        // and one SGPR.
+        assert_eq!(flagged_heaps(0x400, 6, &layout, 8), []);
+        assert_eq!(flagged_heaps(0xC00, 6, &layout, 7), []);
+        assert_eq!(flagged_heaps(0x400, 6, &layout, 6), []);
+        // The count fits but a parameter of the metadata holds the dword: no heap, not just
+        // the other one.
+        assert_eq!(flagged_heaps(0xC00, 5, &layout, 7), []);
+        assert_eq!(flagged_heaps(0x400, 5, &layout, 6), []);
+        assert_eq!(flagged_heaps(0x400, 0, &[], 0), []);
+        assert_eq!(flagged_heaps(0x400, u32::MAX, &[], 7), []);
     }
 
     #[test]

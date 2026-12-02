@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn the_platform_starts_and_nothing_can_be_created() {
         assert_eq!(MFStartup(0x0002_0070, 0), S_OK);
-        let mut object = 1usize as *mut c_void;
+        let mut object = std::ptr::dangling_mut();
         let none = std::ptr::null_mut();
         let results = [
             MFCreateAttributes(&mut object, 4),

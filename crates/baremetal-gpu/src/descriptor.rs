@@ -671,6 +671,14 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// `f` over the view table's entries and its count of free ones, under its lock (the memory
+/// trace, `native::textures::memory_trace`).
+#[cfg(target_os = "macos")]
+pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    f(&views.list, views.free.len())
+}
+
 /// The view of entry `i` if `generation` is still its own.
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {

@@ -26,6 +26,15 @@ prepare() {
   export PATH="$root/$1/bin:$sysroot/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   export RECORD="$root/$1/invocation"
   bin_dir="$root/$1/bin"
+  cat > "$bin_dir/sysctl" <<'FIXTURE'
+#!/bin/bash
+if [[ "$*" == "-n hw.memsize" ]]; then
+  printf '%s\n' "${LAUNCH_TEST_RAM_BYTES:-34359738368}"
+else
+  exec /usr/sbin/sysctl "$@"
+fi
+FIXTURE
+  chmod +x "$bin_dir/sysctl"
   default="$repo/target"
   shared="$root/$1/shared \"quoted\" target"
   input="$root/$1/harmless input.txt"
@@ -455,6 +464,10 @@ test_launch_preferences() {
   [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "launch without a path should stop"
   contains 'Choose a game folder with --settings'
 
+  run_script run-native.sh "$game"
+  [[ "$rc" == 0 ]] || fail "launch with the default console failed"
+  grep -Fx -- automatic "$RECORD" >/dev/null || fail "the runtime did not receive Automatic"
+
   printf '%s' series-x > "$settings/Console"
   run_script run-native.sh "$game"
   [[ "$rc" == 0 ]] || fail "launch with a saved console failed"
@@ -466,6 +479,10 @@ test_launch_preferences() {
   grep -Fx -- "$game/game_TESTmaster.exe" "$RECORD" >/dev/null || fail "saved folder was not used"
   grep -Fx -- series-s "$RECORD" >/dev/null || fail "CLI console did not override the preference"
   [[ $(cat "$settings/Console") == series-x ]] || fail "CLI override replaced the saved console"
+
+  run_script run-native.sh --console automatic
+  [[ "$rc" == 0 ]] || fail "launch with explicit Automatic failed"
+  grep -Fx -- automatic "$RECORD" >/dev/null || fail "explicit Automatic did not override the preference"
 
   run_script run-native.sh "$input"
   [[ "$rc" == 0 && $(cat "$settings/GamePath") == "$input" ]] || fail "explicit executable path was not remembered"
@@ -498,6 +515,38 @@ FIXTURE
   printf invalid > "$settings/WindowMode"
   run_script run-native.sh
   [[ "$rc" == 0 && $(cat "$RECORD") == windowed ]] || fail "unrecognized mode did not fall back to windowed"
+}
+
+test_low_memory_console() {
+  local settings="$HOME/Library/Application Support/BareMetalVI" log
+  mkdir -p "$settings"
+  printf '%s' series-x > "$settings/Console"
+  fixture "$default"
+  export LAUNCH_TEST_RAM_BYTES=17179869184
+
+  run_script run-native.sh "$input"
+  [[ "$rc" == 0 ]] || fail "low-memory launch with a saved profile failed"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "saved Series X was used on 16 GB"
+  [[ $(cat "$settings/Console") == series-x ]] || fail "forced profile changed the preference"
+  log=$(sed -n 's/^Log: //p' "$root/output" | head -n 1)
+  grep -Fx '# console=series-s (forced: 16 GB)' "$repo/$log" >/dev/null ||
+    fail "the log did not explain the fallback"
+
+  BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=true run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "low-memory launch with explicit Series X failed"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "explicit Series X or a non-1 override bypassed the limit"
+
+  BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "developer override launch failed"
+  grep -Fx -- series-x "$RECORD" >/dev/null || fail "developer override was ignored"
+
+  LAUNCH_TEST_RAM_BYTES=25769803775 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "launch just below 24 GiB failed"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "Series X was used below 24 GiB"
+
+  LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "launch at exactly 24 GiB failed"
+  grep -Fx -- series-x "$RECORD" >/dev/null || fail "Series X was blocked at 24 GiB"
 }
 
 test_hud_preference() {
@@ -553,7 +602,7 @@ if [[ $# == 0 ]]; then
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences window_mode_preference hud_preference start_button_preference
+    launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

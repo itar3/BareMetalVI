@@ -530,7 +530,7 @@ fn every_supported_instruction_form_matches_x86() {
     let mut forms: Vec<Form> = vec![];
     let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
     let mut tried_codes = 0usize;
-    let mut info = InstructionInfoFactory::new();
+    let info = InstructionInfoFactory::new();
     let ctx_funcs = |bytes: &[u8]| -> Result<(), String> {
         // Lift the snippet alone: `lift_function` says whether the form is supported.
         let sn = snippet(bytes.to_vec(), 0);

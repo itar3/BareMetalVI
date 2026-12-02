@@ -48,6 +48,8 @@ pub(super) mod write_watch;
 #[cfg(target_os = "macos")]
 pub use write_watch::{note_texture_copy, note_texture_write};
 pub(crate) mod helpers;
+#[cfg(target_os = "macos")]
+mod memory_trace;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -125,13 +127,18 @@ pub(super) mod switch {
     /// of the name set and checks each only when reached (`Title::refresh_named_lazily`): the same
     /// textures in the same order.
     pub const REFRESH_LAZY: u32 = 131072;
-    const NAMES: [(&str, u32); 16] = [
+    /// `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS=1` (experiment, #230): also follow texture
+    /// indices whose raw buffer offset is a dword of another raw table view (a character's
+    /// per-figure block offset), so their textures (metalness among them) are made before the draw.
+    pub const TABLE_TEXTURE_INDICES_FROM_VIEWS: u32 = 2048;
+    const NAMES: [(&str, u32); 17] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
         ("BAREMETAL_REMIRROR", REMIRROR),
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
         ("BAREMETAL_TABLE_TEXTURE_INDICES", TABLE_TEXTURE_INDICES),
+        ("BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS", TABLE_TEXTURE_INDICES_FROM_VIEWS),
         ("BAREMETAL_LOAD_BEFORE_WRITE", LOAD_BEFORE_WRITE),
         ("BAREMETAL_WRITTEN_BEFORE_SYNC", WRITTEN_BEFORE_SYNC),
         ("BAREMETAL_UAV_DECLARED_ONLY", UAV_DECLARED_ONLY),
@@ -4886,6 +4893,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.memory_logged = Some(std::time::Instant::now());
         tracing::info!("memory by kind: textures: {}", self.memory_breakdown());
         tracing::info!("memory by kind: buffers: {}", self.host.buffer_breakdown());
+        #[cfg(target_os = "macos")]
+        memory_trace::report(self);
         #[cfg(target_os = "macos")]
         baremetal_metal::memory_trace::report();
     }

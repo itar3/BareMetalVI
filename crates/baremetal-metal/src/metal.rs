@@ -100,6 +100,20 @@ pub struct Metal {
     /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
     /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
     pub(crate) default_depth: crate::gfx::DepthState,
+    /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
+    /// elements share one texture buffer (`write_typed_buffer`).
+    pub(crate) texbuf_window: bool,
+}
+
+/// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
+/// convert typed buffers with unaligned-typed support (`BAREMETAL_MSC_UNALIGNED_TYPED=0`, or a
+/// converter without the symbol): the shader would then ignore the element offset the shared
+/// texture relies on, and read the wrong elements of almost every typed view.
+fn texbuf_window_on(asked: bool, unaligned_typed: bool) -> bool {
+    if asked && !unaligned_typed {
+        tracing::warn!("BAREMETAL_TEXBUF_WINDOW is off: the converter has no unaligned typed buffers (MSC_UNALIGNED_TYPED)");
+    }
+    asked && unaligned_typed
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -501,12 +515,20 @@ fn physical_memory() -> u64 {
 /// Guess: the heaps' sets are safe from 32 GiB. The world's heap set holds 17 to 18 GB, more
 /// than a 16 or 18 GB Mac has, and none has run it: until one has, a smaller Mac keeps
 /// `useResource` unless `heap` asks for the sets.
+///
+/// From 48 GiB the pool's queue set is the default too (#530): named per encoder, the pool's
+/// no-copy buffers over title memory are wired again for each command buffer, and once the
+/// system has trimmed part of them (memory asked for elsewhere around the world's first scene
+/// change) a 70pct run never recovers: about 1 GB goes in and out of residency every second and
+/// the frame goes from about 270 to 360-540 ms. In the queue set they stay resident, and the GPU
+/// memory in use is the same 22 GB. Guess: 32 to 47 GiB Macs keep the encoders' naming until
+/// one has run the world with the set.
 fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, bool) {
     match asked {
         Some("0") => (false, false),
         Some("heap") => (supported, false),
         Some(_) => (supported, supported),
-        None => (supported && memory >= 32 << 30, false),
+        None => (supported && memory >= 32 << 30, supported && memory >= 48 << 30),
     }
 }
 
@@ -559,9 +581,14 @@ impl Metal {
             });
         let default_depth = crate::gfx::new_depth_state(&dev, &MTLDepthStencilDescriptor::new())
             .ok_or("Metal made no default depth-stencil state")?;
+        let msc = Msc::try_open_default().map(std::sync::Arc::new);
+        let texbuf_window = texbuf_window_on(
+            baremetal_core::switches::TEXBUF_WINDOW.on(),
+            msc.as_ref().is_ok_and(|m| m.converts_unaligned_typed()),
+        );
         Ok(Metal {
             dev,
-            msc: Msc::try_open_default().map(std::sync::Arc::new),
+            msc,
             residency_sets,
             pool_sets,
             dependency_sync: baremetal_core::env_on("BAREMETAL_NATIVE_DEPENDENCY_SYNC"),
@@ -602,6 +629,7 @@ impl Metal {
             kept_until_done: Default::default(),
             samplers: Default::default(),
             default_depth,
+            texbuf_window,
         })
     }
 
@@ -924,11 +952,21 @@ pub(crate) struct Compiler {
 // SAFETY: Metal's devices may be used from any thread; the converter and the archive are `Sync`.
 unsafe impl Send for Compiler {}
 
+/// The compiler-crash memo's key of a compute pipeline: its DXIL, and the converter target its
+/// library was made for when there is one (`BAREMETAL_MSC_TARGET=1`, #745), so a crash with one
+/// library does not refuse the other. Without a target the key is the DXIL's alone, as before.
+fn crash_key(dxil: &[u8], target: Option<&str>) -> String {
+    match target {
+        Some(t) => crate::disk::key(&[dxil, t.as_bytes()]),
+        None => crate::disk::key(&[dxil]),
+    }
+}
+
 impl Compiler {
     /// DXIL to a compute pipeline state: converted, loaded, then from the archive or compiled.
     fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
         // A pipeline that crashed Metal's compiler on an earlier run would only crash it again.
-        let crash_key = crate::disk::key(&[dxil]);
+        let crash_key = crash_key(dxil, self.msc.target_key());
         if crate::disk::crashed(crash_key.as_bytes()) {
             return Err("Metal's compiler crashed on it on an earlier run".into());
         }
@@ -1340,6 +1378,26 @@ mod tests {
         assert!(metal.blocker(&fence, 5).unwrap()(0), "already reached");
     }
 
+    /// The window switch needs the converter's unaligned typed buffers; without them it is off.
+    #[test]
+    fn texbuf_window_needs_unaligned_typed_buffers() {
+        assert!(super::texbuf_window_on(true, true));
+        assert!(!super::texbuf_window_on(true, false));
+        assert!(!super::texbuf_window_on(false, true));
+        assert!(!super::texbuf_window_on(false, false));
+    }
+
+    /// A compute pipeline's crash memo is apart with a converter target, and as before without
+    /// one, so default runs keep what earlier runs remembered (#745).
+    #[test]
+    fn the_crash_key_holds_the_converter_target() {
+        let dxil = &b"dxil"[..];
+        assert_eq!(super::crash_key(dxil, None), crate::disk::key(&[dxil]));
+        let apple9 = super::crash_key(dxil, Some("min-gpu-family 1009 macos 26.0.0"));
+        assert_ne!(apple9, super::crash_key(dxil, None));
+        assert_ne!(apple9, super::crash_key(dxil, Some("min-gpu-family 1010 macos 26.0.0")));
+    }
+
     /// Every queue `create_queue` makes is counted (#20).
     #[test]
     fn command_queues_are_counted() {
@@ -1562,13 +1620,15 @@ mod tests {
         assert!((0..N).all(|i| mem.get(0, i) == SUBS as u32));
     }
 
-    /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB), `heap`
-    /// forces them on any Mac, `0` names everything per encoder and `1` adds the pool's queue set.
+    /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB) and the
+    /// pool's queue set only from 48 GiB, `heap` forces the heaps' sets alone on any Mac, `0` names
+    /// everything per encoder and `1` adds the pool's queue set.
     #[test]
     fn the_default_residency_mode_follows_the_macs_memory() {
         const GIB: u64 = 1 << 30;
         assert_eq!(residency_mode(None, true, 18 * GIB), (false, false));
         assert_eq!(residency_mode(None, true, 32 * GIB), (true, false));
+        assert_eq!(residency_mode(None, true, 48 * GIB), (true, true));
         assert_eq!(residency_mode(None, false, 64 * GIB), (false, false));
         assert_eq!(residency_mode(Some("heap"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("heap"), false, 16 * GIB), (false, false));

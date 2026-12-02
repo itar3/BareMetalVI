@@ -706,7 +706,7 @@ impl Nothing {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn enable_descriptor_batch_for_test(&mut self) {
         self.descriptor_batch = descriptor_batch::Mode::On;
     }

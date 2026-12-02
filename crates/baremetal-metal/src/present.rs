@@ -418,6 +418,7 @@ impl PresentBackend for Metal {
             Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
             Err(_) => return Err("drawable worker stopped".into()),
         };
+        let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
             let target = drawable.texture();
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
@@ -467,6 +468,16 @@ impl PresentBackend for Metal {
                 unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
             }
             cb.presentDrawable(presentable);
+            if let Some(started) = crate::frame_time::start() {
+                let timing = crate::frame_time::GpuSubmission::begin(started);
+                let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    // SAFETY: Metal passes the command buffer that completed.
+                    let done = unsafe { done.as_ref() };
+                    timing.execution(done.GPUStartTime(), done.GPUEndTime());
+                });
+                // SAFETY: Metal retains the completion block until the callback runs.
+                unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
+            }
             cb.commit();
             if counting_green() {
                 let mut g = surface.green.borrow_mut();

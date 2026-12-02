@@ -110,9 +110,9 @@ enum QuickHelp {
     static let memory = QuickRow(title: "Memory", symbol: "memorychip",
         explanation: "Lean caps host texture copies at 3 GiB and evicts cold ones (experimental, for 16 GB Macs; #623).",
         switchNames: ["BAREMETAL_METAL_TEXTURE_BUDGET_MB", "BAREMETAL_COLD_HEAP_EVICT"])
-    static let console = QuickRow(title: "Console profile", symbol: "cpu",
-        explanation: "Series S declares less title memory (Automatic picks it on Macs with 24 GB or less).",
-        switchNames: [])
+    static func console(label: String) -> QuickRow {
+        QuickRow(title: "Console profile", symbol: "cpu", explanation: label, switchNames: [])
+    }
     static let runtime = QuickRow(title: "Runtime", symbol: "memorychip.fill",
         explanation: "x86_64 under Rosetta, or arm64 on the recompiled title when the build has it.", switchNames: [])
     static let window = QuickRow(title: "Window", symbol: "macwindow",

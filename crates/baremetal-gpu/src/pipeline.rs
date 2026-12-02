@@ -91,6 +91,60 @@ pub(crate) struct Shader {
     /// host put it together), to read it again for [`native_threads`].
     #[cfg(target_os = "macos")]
     at: std::sync::atomic::AtomicUsize,
+    /// The prewarm pool put its translation in the disk cache without keeping it ([`prewarm`]):
+    /// `native()` reads it there, without translating.
+    #[cfg(target_os = "macos")]
+    ahead: std::sync::atomic::AtomicBool,
+    /// The prewarm pool keeps its translation: an earlier run bound it early, or a pipeline put
+    /// off waits for it.
+    #[cfg(target_os = "macos")]
+    wanted: std::sync::atomic::AtomicBool,
+}
+
+/// Containers in memory now, by `[graphics count, graphics bytes, compute count, compute bytes]`
+/// (`BAREMETAL_TRACE_MEMORY`).
+#[cfg(target_os = "macos")]
+static HELD: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
+/// Containers read again when not in memory: `[disk, title memory, failed]`.
+#[cfg(target_os = "macos")]
+static READ_BACK: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_backs() -> [usize; 3] {
+    std::array::from_fn(|i| READ_BACK[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// How many containers the shaders hold in memory, and their bytes, as `[graphics count, graphics bytes, compute count, compute bytes]`.
+#[cfg(target_os = "macos")]
+pub(crate) fn held_by_kind() -> [usize; 4] {
+    std::array::from_fn(|i| HELD[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(target_os = "macos")]
+fn held_add(stage: &str, bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = if stage == "compute" { 2 } else { 0 };
+    HELD[at].fetch_add(1, Relaxed);
+    HELD[at + 1].fetch_add(bytes, Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+fn held_sub(stage: &str, bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = if stage == "compute" { 2 } else { 0 };
+    HELD[at].fetch_sub(1, Relaxed);
+    HELD[at + 1].fetch_sub(bytes, Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Shader {
+    fn drop(&mut self) {
+        let held = self.container.get_mut().map_or_else(|e| e.into_inner().len(), |c| c.len());
+        if held != 0 {
+            held_sub(self.stage, held);
+        }
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -126,15 +180,17 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// Translate `shader` ahead on a host worker, so the title's thread finds it done when it first
 /// binds it: ~1,300 first binds at the first world frame would otherwise translate inline, tens
 /// of seconds in all, past the title's own watchdog. `native()` is a `OnceLock`, so whoever gets
-/// there first does the work. Shaders earlier runs bound go first ([`crate::prewarm`]); the
-/// workers are all cores but two, below the title's threads. `BAREMETAL_NO_SHADER_PREWARM=1` turns
-/// this off.
+/// there first does the work. Translations the pool does not keep go only to the disk cache
+/// ([`keeps_translation`]), where the first bind reads them. Shaders earlier runs bound go first
+/// ([`crate::prewarm`]); the workers are all cores but two, below the title's threads.
+/// `BAREMETAL_NO_SHADER_PREWARM=1` turns this off.
 #[cfg(target_os = "macos")]
 static QUEUE: crate::prewarm::Queue<Arc<Shader>> = crate::prewarm::Queue::new();
 
 /// Puts `shader` at the front of the prewarm pool's work (a pipeline that was put off waits for it).
 #[cfg(target_os = "macos")]
 pub(crate) fn prewarm_next(shader: &Arc<Shader>) {
+    shader.wanted.store(true, std::sync::atomic::Ordering::Relaxed);
     QUEUE.push(shader.clone(), true);
 }
 
@@ -161,7 +217,7 @@ fn prewarm(shader: &Arc<Shader>) {
                 crate::prewarm::lower_priority();
                 loop {
                     let s = QUEUE.pop();
-                    let held = s.native().map_or(0, |h| h.dxil.len());
+                    let held = s.warm();
                     let dxil_mb = (DXIL.fetch_add(held, Relaxed) + held) >> 20;
                     let n = DONE.fetch_add(1, Relaxed) + 1;
                     if n.is_power_of_two() {
@@ -176,8 +232,20 @@ fn prewarm(shader: &Arc<Shader>) {
     });
     if on {
         QUEUED.fetch_add(1, Relaxed);
-        QUEUE.push(shader.clone(), with_first_binds(|l| l.contains(&shader.hash)));
+        let first = with_first_binds(|l| l.contains(&shader.hash));
+        shader.wanted.store(first, Relaxed);
+        QUEUE.push(shader.clone(), first);
     }
+}
+
+/// Whether the prewarm pool keeps a shader's translation in memory rather than only putting it
+/// in the disk cache: when it is `wanted` ([`Shader::wanted`]), when there is no disk cache to
+/// read it back from, and when every container is being dumped (`BAREMETAL_DUMP_ALL_SHADERS`,
+/// which `native()` does). The game registers some 16,000 shaders and binds a fraction of them;
+/// their DXIL, about 1 GiB, otherwise stays for the whole run.
+#[cfg(any(test, target_os = "macos"))]
+fn keeps_translation(wanted: bool, disk_cache: bool, dumping: bool) -> bool {
+    wanted || !disk_cache || dumping
 }
 
 /// Inspect both archive DXIL/XDAT and the native host's ACCC/FSPX pieces, through
@@ -228,6 +296,8 @@ impl Shader {
         let ambient = crate::native::ambient::role(stage, bytes, &hash);
         #[cfg(target_os = "macos")]
         let builder = if stage == "compute" { builder_container(bytes) } else { (false, false) };
+        #[cfg(target_os = "macos")]
+        held_add(stage, bytes.len());
         Shader {
             stage,
             hash,
@@ -252,6 +322,10 @@ impl Shader {
             threads: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             at: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(target_os = "macos")]
+            ahead: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            wanted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -264,22 +338,7 @@ impl Shader {
     #[cfg(target_os = "macos")]
     pub(crate) fn native(&self) -> Result<&Arc<baremetal_shader::emit::HostShader>, &str> {
         self.native
-            .get_or_init(|| {
-                let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                // For `baremetal translate --cache`, once the translator has changed.
-                crate::native::shaders::keep(&container);
-                let made = crate::native::shaders::translate(&container).map(Arc::new);
-                if (made.is_err() || std::env::var_os("BAREMETAL_DUMP_ALL_SHADERS").is_some())
-                    && let Some(dir) = std::env::var_os("BAREMETAL_DUMP_REFUSED")
-                {
-                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &*container);
-                }
-                // A vertex shader keeps its container: a rectangle-list draw translates it again.
-                if !matches!(self.stage, "vertex" | "mesh" | "pixel") {
-                    *container = Vec::new();
-                }
-                made
-            })
+            .get_or_init(|| self.translate_native(crate::prewarm::kept_dir().as_deref()))
             .as_ref()
             .map_err(String::as_str)
     }
@@ -393,8 +452,11 @@ impl Shader {
         if self.linked_in_memory(pixel) {
             return true;
         }
-        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let Ok(mesh) = self.container_again() else { return false };
+        let ps = match pixel.map(Shader::container_again).transpose() {
+            Ok(ps) => ps,
+            Err(_) => return false,
+        };
         let settings = linked_settings(&linked_options(ps.as_deref()), crate::native::shaders::mesh_fit());
         crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
     }
@@ -413,8 +475,8 @@ impl Shader {
                 .or_insert_with(|| Arc::new(OnceLock::new())),
         );
         slot.get_or_init(|| {
-            let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            let mesh = self.container_again()?;
+            let ps = pixel.map(Shader::container_again).transpose()?;
             let options = linked_options(ps.as_deref());
             let fit = crate::native::shaders::mesh_fit();
             let settings = linked_settings(&options, fit);
@@ -448,9 +510,44 @@ impl Shader {
         .clone()
     }
 
-    /// Whether the translation for the native host is made (or refused) already.
+    /// Whether the translation for the native host is made (or refused) already, or in the disk
+    /// cache, where `native()` reads it without translating.
     pub(crate) fn native_ready(&self) -> bool {
-        self.native.get().is_some()
+        self.native.get().is_some() || self.ahead.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The prewarm pool's work on this shader: its translation made, and kept
+    /// ([`keeps_translation`]) or only put in the disk cache. Returns the DXIL bytes kept.
+    fn warm(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dumping = baremetal_core::switch_on!(baremetal_core::switches::DUMP_ALL_SHADERS);
+        if self.native.get().is_some() || keeps_translation(self.wanted.load(Relaxed), true, dumping) {
+            return self.native().map_or(0, |h| h.dxil.len());
+        }
+        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        if self.native.get().is_some() || container.is_empty() {
+            return 0;
+        }
+        crate::native::shaders::keep(&container);
+        if crate::native::shaders::cached(&container) {
+            drop(container);
+            self.release_if_kept(crate::prewarm::kept_dir().as_deref());
+            self.ahead.store(true, Relaxed);
+            return 0;
+        }
+        // Into the disk cache (a refusal too), where `native()` reads it.
+        let made = crate::native::shaders::translate(&container);
+        if keeps_translation(false, crate::native::shaders::cached(&container), false) {
+            // No disk cache: keep what was made, as `native()` would have.
+            drop(container);
+            let held = made.as_ref().map_or(0, |h| h.dxil.len());
+            let _ = self.native.set(made.map(Arc::new));
+            return held;
+        }
+        drop(container);
+        self.release_if_kept(crate::prewarm::kept_dir().as_deref());
+        self.ahead.store(true, Relaxed);
+        0
     }
 
     /// Whether the rectangle-list translation is made (or refused) already.
@@ -473,14 +570,65 @@ impl Shader {
             .clone()
     }
 
-    /// The container: kept (vertex and pixel shaders), or read again from where the title held
-    /// it (a compute shader's is let go once translated).
-    fn container_again(&self) -> Result<Vec<u8>, String> {
-        let kept = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        if !kept.is_empty() {
-            return Ok(kept.clone());
+    /// The translation itself. The container may be gone already (the prewarm lets go of what it
+    /// has put in the disk cache), so it comes from [`Self::container_from`].
+    #[cfg(target_os = "macos")]
+    fn translate_native(&self, kept: Option<&std::path::Path>) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
+        let container = self.container_from(kept)?;
+        // For `baremetal translate --cache`, once the translator has changed.
+        crate::native::shaders::keep(&container);
+        let made = crate::native::shaders::translate(&container).map(Arc::new);
+        if (made.is_err() || std::env::var_os("BAREMETAL_DUMP_ALL_SHADERS").is_some())
+            && let Some(dir) = std::env::var_os("BAREMETAL_DUMP_REFUSED")
+        {
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &container);
         }
-        drop(kept);
+        // A graphics container is read again (rectangle lists, linking, variants): it goes once
+        // it is on disk. A compute container is read again from the title.
+        if matches!(self.stage, "vertex" | "mesh" | "pixel") {
+            self.release_if_kept(kept);
+        } else {
+            let mut held = self.container.lock().unwrap_or_else(|e| e.into_inner());
+            if !held.is_empty() {
+                held_sub(self.stage, held.len());
+                *held = Vec::new();
+            }
+        }
+        made
+    }
+
+    /// Lets the container go if the kept-containers folder `kept` holds it, so that
+    /// [`Self::container_from`] can read it from there.
+    #[cfg(target_os = "macos")]
+    fn release_if_kept(&self, kept: Option<&std::path::Path>) {
+        if kept.is_some_and(|d| d.join(&self.hash).is_file()) {
+            let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+            if !container.is_empty() {
+                held_sub(self.stage, container.len());
+                *container = Vec::new();
+            }
+        }
+    }
+
+    /// The container, from memory, else from the kept-containers folder `kept` (checked against
+    /// its hash), else from where the title held it.
+    fn container_from(&self, kept: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
+        let held = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.is_empty() {
+            return Ok(held.clone());
+        }
+        drop(held);
+        if let Some(bytes) = kept.and_then(|d| crate::prewarm::read_kept(&d.join(&self.hash))) {
+            READ_BACK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(bytes);
+        }
+        let again = self.title_container();
+        READ_BACK[if again.is_ok() { 1 } else { 2 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        again
+    }
+
+    /// The container read again from where the title held it.
+    fn title_container(&self) -> Result<Vec<u8>, String> {
         let mut container = vec![0; self.size];
         let at = self.at.load(std::sync::atomic::Ordering::Relaxed);
         if at == 0 || !crate::queue::read_bytes(at, &mut container) {
@@ -490,6 +638,12 @@ impl Shader {
             return Err("its container changed since the pipeline was made".into());
         }
         Ok(container)
+    }
+
+    /// The container: kept in memory, read from the kept-containers folder, or read again from
+    /// where the title held it (a compute shader's is let go once translated).
+    fn container_again(&self) -> Result<Vec<u8>, String> {
+        self.container_from(crate::prewarm::kept_dir().as_deref())
     }
 
     /// A pixel shader's translation for integer colour targets (`Options::integer_targets`);
@@ -507,22 +661,19 @@ impl Shader {
 
     /// Whether [`Self::translate_extra`] would find its translation on disk.
     pub(crate) fn extra_cached(&self, rect: bool, extra: u32, copy: [u8; 32], reads: Option<(u32, u64)>) -> bool {
-        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::extra_cached(&container, rect, extra, copy, reads)
+        self.container_again().is_ok_and(|c| crate::native::shaders::extra_cached(&c, rect, extra, copy, reads))
     }
 
     /// A translation that also writes the `TEXCOORD` parameters in `extra` (not cached).
     pub(crate) fn translate_extra(&self, rect: bool, extra: u32, copy: [u8; 32], reads: Option<(u32, u64)>) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
-        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::translate_extra(&container, rect, extra, copy, reads).map(Arc::new)
+        crate::native::shaders::translate_extra(&self.container_again()?, rect, extra, copy, reads).map(Arc::new)
     }
 
     /// The translation for rectangle-list draws, made on first use.
     pub(crate) fn native_rect(&self) -> Result<&Arc<baremetal_shader::emit::HostShader>, &str> {
         self.rect
             .get_or_init(|| {
-                let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                crate::native::shaders::translate_rect(&container).map(Arc::new)
+                crate::native::shaders::translate_rect(&self.container_again()?).map(Arc::new)
             })
             .as_ref()
             .map_err(String::as_str)
@@ -1073,8 +1224,11 @@ pub(crate) extern "system" fn create_unread_1c8(
     // inferred state of `baremetal_shader::emit::graphics` and `native::state::Graphics::guessed`.
     #[cfg(target_os = "macos")]
     if !desc.is_null() && std::env::var_os("BAREMETAL_GUESS_GRAPHICS").is_some() {
+        // The root signature at +0: its flags place the heaps the programs index (#11).
         // SAFETY: the title passes a description of this layout.
-        match unsafe { graphics_containers(desc.add(8)) } {
+        let root = crate::root::blob_of(unsafe { desc.cast::<This>().read_unaligned() });
+        // SAFETY: as above.
+        match unsafe { graphics_containers(root.as_deref(), desc.add(8)) } {
             Ok(stages) => {
                 // Pair 0 of the slot is its register image (pointer, size).
                 // SAFETY: the title passes a description of this layout, and the image's bytes.
@@ -1124,13 +1278,14 @@ pub(crate) fn unread_stages(pairs: &[(usize, usize); 16]) -> Vec<&'static str> {
 
 /// The vertex and pixel shader containers of a graphics description's pairs at `slot` (pairs
 /// 4/5 VS or 6/7 GS, and 2/3 PS: code and metadata; see [`create_unread_1c8`]) as guessed
-/// pipelines have them. An empty stage list is a
+/// pipelines have them, each with the blob of the pipeline's root signature `root` if there is
+/// one ([`baremetal_shader::emit::graphics::container_with_root`]). An empty stage list is a
 /// slot without a vertex piece.
 ///
 /// # Safety
 /// `slot` points at a slot of eight (pointer, size) pairs.
 #[cfg(target_os = "macos")]
-unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'static str> {
+unsafe fn graphics_containers(root: Option<&[u8]>, slot: *const u8) -> Result<Vec<Arc<Shader>>, &'static str> {
     use baremetal_shader::HwStage;
     let entry = |pair: usize| {
         // SAFETY: the caller supplies all eight pairs.
@@ -1151,7 +1306,7 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
     // The pixel program's input enables and user SGPR count, from the register image (pair 0).
     let ps_input = piece(0).and_then(baremetal_shader::emit::graphics::ps_input_ena);
     let ps_user_sgprs = piece(0).and_then(baremetal_shader::emit::graphics::ps_user_sgprs);
-    let make = |stage, name, code, meta| match baremetal_shader::emit::graphics::container_with_inputs(stage, code, meta, ps_input, ps_user_sgprs) {
+    let make = |stage, name, code, meta| match baremetal_shader::emit::graphics::container_with_root(stage, code, meta, ps_input, ps_user_sgprs, root) {
         Ok(c) => Ok(shader(name, &c)),
         Err(e) => {
             tracing::warn!(stage = name, error = %e, "a guessed graphics piece is no program");
@@ -1786,6 +1941,25 @@ mod tests {
         assert!(s.native.get().is_some_and(|r| r.is_err()));
     }
 
+    #[test]
+    fn the_prewarm_pool_keeps_only_translations_it_cannot_read_back() {
+        assert!(!keeps_translation(false, true, false), "a shader no one waits for: disk cache only");
+        assert!(keeps_translation(true, true, false), "an early first bind or a put-off pipeline's");
+        assert!(keeps_translation(false, false, false), "no disk cache to read it back from");
+        assert!(keeps_translation(false, true, true), "dumping every container");
+    }
+
+    /// A translation in the disk cache counts as made: a pipeline is not put off for it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_shader_translated_ahead_into_the_disk_cache_is_ready() {
+        let s = Shader::for_test("compute", b"not a container, translated ahead");
+        assert!(!s.native_ready());
+        s.ahead.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(s.native_ready());
+        assert!(s.native.get().is_none(), "nothing held in memory");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn guessed_graphics_skips_vertexless_slots_and_lowers_depth_only() {
@@ -1808,7 +1982,7 @@ mod tests {
         let piece = |bytes: &[u8]| [bytes.as_ptr() as usize, bytes.len()];
         let read = |pairs: &[[usize; 2]; 8]| {
             // SAFETY: pairs covers the slot's eight entries and the live slices above back them.
-            unsafe { graphics_containers(pairs.as_ptr().cast()) }
+            unsafe { graphics_containers(None, pairs.as_ptr().cast()) }
         };
         let mut pairs = [[0; 2]; 8];
         pairs[2] = piece(&pixel);
@@ -1822,6 +1996,70 @@ mod tests {
         let depth_only = read(&pairs).unwrap();
         assert_eq!(depth_only.len(), 1);
         assert_eq!(depth_only[0].native().unwrap().stage, baremetal_shader::HwStage::Vs);
+    }
+
+    /// The root signature of a graphics description (+0) reaches the guessed programs' parts,
+    /// where its flags place the heaps (`native::graphics_heaps`, #11): the part ends with the
+    /// blob, its size and the tag `RTS0`. The root parameters are guessed as without it (b500 at
+    /// user data 0 stretched up to the table at 3), and a part made without one has no tag.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_graphics_descriptions_root_signature_reaches_its_programs_parts() {
+        let code: Vec<u8> = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_08CF,
+            0, // exp pos0 v0, v0, v0, v0 done
+            0xBF81_0000, // s_endpgm
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        // Metadata: a 0x10-byte header, b500 (slot 0) at user data 0, a table (slot 1) at 3.
+        let record = |kind: u8, root: u8, user_data: u8, slot: u8| {
+            let mut r = [0u8; 32];
+            r[0] = 0x41;
+            r[4] = kind;
+            r[5] = root;
+            r[20..23].copy_from_slice(&[4, user_data, slot]);
+            r
+        };
+        let mut meta = vec![0u8; 0x10];
+        meta[12] = 0x40;
+        meta[14] = 2;
+        meta.extend(record(2, 0, 0, 0));
+        meta.extend(record(0, 3, 3, 1));
+        let mut end = [0u8; 32];
+        end[0] = 0x43;
+        meta.extend(end);
+        // RTS0 1.0: two parameters, constants of 2 dwords and a table (no ranges).
+        let root: Vec<u8> = [1u32, 2, 24, 0, 0, 0, 1, 0, 48, 0, 0, 60, 0, 0, 2, 0, 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let piece = |bytes: &[u8]| [bytes.as_ptr() as usize, bytes.len()];
+        let mut pairs = [[0; 2]; 8];
+        pairs[4] = piece(&code);
+        pairs[5] = piece(&meta);
+        let part = |root: Option<&[u8]>| {
+            // SAFETY: pairs covers the slot's eight entries and the live slices above back them.
+            let stages = unsafe { graphics_containers(root, pairs.as_ptr().cast()) }.unwrap();
+            let bytes = stages[0].container.lock().unwrap().clone();
+            let c = baremetal_shader::Container::parse(&bytes).unwrap();
+            c.part(baremetal_shader::FourCC::ACCC).unwrap().data.to_vec()
+        };
+        let constants = |part: &[u8]| {
+            let p = baremetal_shader::native_programs(part).unwrap().remove(0);
+            p.layout
+                .iter()
+                .find(|r| r.root == baremetal_shader::native::RootType::Constants)
+                .map(|r| (r.user_data, r.sgprs))
+        };
+        let (with, without) = (part(Some(&root)), part(None));
+        let trailer = [&root[..], &(root.len() as u32).to_le_bytes(), b"RTS0"].concat();
+        assert!(with.ends_with(&trailer), "the part does not end with the root signature");
+        assert!(!without.ends_with(b"RTS0"));
+        assert_eq!(constants(&with), Some((0, 3)));
+        assert_eq!(constants(&without), Some((0, 3)));
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
@@ -2031,6 +2269,64 @@ mod pieces_tests {
 
     fn container_of(code: &[u32], records: &[[u8; 32]]) -> Vec<u8> {
         test_compute_container(code, records, 5)
+    }
+
+    #[test]
+    fn graphics_container_is_released_once_on_disk_and_read_back() {
+        let b = test_compute_container(&[0xBF81_0000], &[], 5);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let s = Shader::new("vertex", &b);
+        crate::prewarm::keep(dir, &s.hash, &b);
+        s.release_if_kept(Some(dir));
+        assert!(s.container.lock().unwrap().is_empty());
+        assert_eq!(s.container_from(Some(dir)).unwrap(), b);
+    }
+
+    #[test]
+    fn a_released_container_still_translates() {
+        let b = test_compute_container(&[0xBF81_0000], &[], 5);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        for stage in ["compute", "vertex"] {
+            let s = Shader::new(stage, &b);
+            let before = held_by_kind();
+            crate::prewarm::keep(dir, &s.hash, &b);
+            s.release_if_kept(Some(dir));
+            assert!(s.container.lock().unwrap().is_empty());
+            // What the prewarm leaves behind: the first bind translates from the disk copy.
+            s.translate_native(Some(dir)).expect("translates from the kept file");
+            assert!(s.container.lock().unwrap().is_empty());
+            let after = held_by_kind();
+            assert!(after.iter().zip(before).all(|(a, b)| *a <= b), "no counter grows or wraps: {before:?} -> {after:?}");
+        }
+    }
+
+    #[test]
+    fn container_stays_when_not_on_disk() {
+        let b = test_compute_container(&[0xBF81_0000], &[], 5);
+        let dir = tempfile::tempdir().unwrap();
+        let s = Shader::new("pixel", &b);
+        s.release_if_kept(Some(dir.path()));
+        assert_eq!(*s.container.lock().unwrap(), b);
+        s.release_if_kept(None);
+        assert_eq!(*s.container.lock().unwrap(), b);
+    }
+
+    #[test]
+    fn damaged_file_falls_back_to_title_memory_or_fails() {
+        let b = test_compute_container(&[0xBF81_0000], &[], 5);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let s = Shader::new("mesh", &b);
+        crate::prewarm::keep(dir, &s.hash, &b);
+        s.release_if_kept(Some(dir));
+        std::fs::write(dir.join(&s.hash), b"cut").unwrap();
+        let err = s.container_from(Some(dir)).unwrap_err();
+        assert!(err.contains("no longer in title memory"), "{err}");
+        std::fs::remove_file(dir.join(&s.hash)).unwrap();
+        let err = s.container_from(Some(dir)).unwrap_err();
+        assert!(err.contains("no longer in title memory"), "{err}");
     }
 
     #[test]

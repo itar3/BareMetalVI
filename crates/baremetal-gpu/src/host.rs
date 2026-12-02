@@ -187,23 +187,6 @@ fn create() -> windows::core::Result<Host> {
                 Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
                 Err(e) => tracing::warn!(error = %e, "no D3D12 debug layer"),
             }
-            // GPU-based validation (`BAREMETAL_D3D12_GBV`): out-of-range
-            // descriptor heap indices and the like become messages naming
-            // the command instead of page faults. Without state tracking
-            // (directly indexed textures are not transitioned).
-            if crate::switch::on("BAREMETAL_D3D12_GBV")
-                && let Some(l) = &layer
-            {
-                if let Ok(d1) = l.cast::<ID3D12Debug1>() {
-                    d1.SetEnableGPUBasedValidation(true);
-                }
-                if let Ok(d2) = l.cast::<ID3D12Debug2>() {
-                    d2.SetGPUBasedValidationFlags(
-                        D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
-                    );
-                }
-                tracing::info!("GPU-based validation on");
-            }
         }
         // Diagnostics: device-removed data (the command that faulted, the
         // faulting address), read when the device is removed.

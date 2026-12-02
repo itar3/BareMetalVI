@@ -12,7 +12,22 @@ fn checked(p: *mut c_void) -> *mut c_void {
     if p.is_null() {
         set_errno(ENOMEM);
     }
+    count(p, 1);
     p
+}
+
+/// Adds (`sign` 1) or takes away (-1) live block `p` from
+/// [`baremetal_core::trace_counters::TITLE_CRT_HEAP`] while `BAREMETAL_TRACE_MEMORY` is set.
+fn count(p: *mut c_void, sign: i64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if p.is_null() || !*ON.get_or_init(|| std::env::var_os("BAREMETAL_TRACE_MEMORY").is_some()) {
+        return;
+    }
+    let [blocks, bytes] = &baremetal_core::trace_counters::TITLE_CRT_HEAP;
+    // SAFETY: a live block of the title's.
+    let size = unsafe { libc::malloc_size(p) } as i64;
+    blocks.fetch_add(sign, Ordering::Relaxed);
+    bytes.fetch_add(sign * size, Ordering::Relaxed);
 }
 
 pub extern "system" fn malloc(size: usize) -> *mut c_void {
@@ -33,16 +48,22 @@ pub extern "system" fn calloc(count: usize, size: usize) -> *mut c_void {
 pub extern "system" fn realloc(p: *mut c_void, size: usize) -> *mut c_void {
     if size == 0 && !p.is_null() {
         // The CRT frees on a zero size and returns null.
-        // SAFETY: the title's own allocation.
-        unsafe { libc::free(p) };
+        free(p);
         return std::ptr::null_mut();
     }
+    count(p, -1);
     // SAFETY: null or the title's own allocation.
-    checked(unsafe { libc::realloc(p, size.max(1)) })
+    let q = unsafe { libc::realloc(p, size.max(1)) };
+    if q.is_null() {
+        // `p` lives on.
+        count(p, 1);
+    }
+    checked(q)
 }
 
 pub extern "system" fn free(p: *mut c_void) {
     if !p.is_null() {
+        count(p, -1);
         // SAFETY: the title's own allocation.
         unsafe { libc::free(p) };
     }
@@ -101,6 +122,7 @@ pub extern "system" fn _aligned_malloc(size: usize, align: usize) -> *mut c_void
         set_errno(ENOMEM);
         return std::ptr::null_mut();
     }
+    count(out, 1);
     out
 }
 
@@ -122,8 +144,8 @@ pub extern "system" fn _aligned_realloc(p: *mut c_void, size: usize, align: usiz
         unsafe {
             let n = libc::malloc_size(p).min(size);
             std::ptr::copy_nonoverlapping(p.cast::<u8>(), q.cast::<u8>(), n);
-            libc::free(p);
         }
+        free(p);
     }
     q
 }

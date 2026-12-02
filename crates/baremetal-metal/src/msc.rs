@@ -23,6 +23,12 @@ type SetSignature = unsafe extern "C" fn(*mut c_void, *const c_void);
 type SetFlags = unsafe extern "C" fn(*mut c_void, u32);
 type SetDualSource = unsafe extern "C" fn(*mut c_void, u32);
 type SetBool = unsafe extern "C" fn(*mut c_void, bool);
+/// `IRCompilerSetMinimumGPUFamily(IRCompiler*, IRGPUFamily)`.
+type SetFamily = unsafe extern "C" fn(*mut c_void, u32);
+/// `IRCompilerSetMinimumDeploymentTarget(IRCompiler*, IROperatingSystem, const char*)`.
+type SetDeployment = unsafe extern "C" fn(*mut c_void, u32, *const c_char);
+/// `IROperatingSystem_macOS`.
+const OS_MACOS: u32 = 0;
 
 /// `IRDualSourceBlendingConfigurationForceEnabled`: one target's two sources are shader outputs
 /// 0 and 1, both `[[color(0)]]` (`index(0)` and `index(1)`).
@@ -201,6 +207,146 @@ pub struct Msc {
     h: *mut c_void,
     /// Which converter this is (its path, size and modification time): part of the library cache's keys.
     id: String,
+    /// Whether conversions target this Mac's GPU family and macOS (`BAREMETAL_MSC_TARGET`).
+    target: TargetMode,
+}
+
+/// What `BAREMETAL_MSC_TARGET` asks of the converter (#745).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TargetMode {
+    /// The converter's own minimum GPU family and deployment target, as before.
+    Off,
+    /// Every conversion targets [`Target`], cached under keys of its own.
+    On(Target),
+    /// Conversions are made as with `Off`; each one is also made with [`Target`] and
+    /// compared, and the counts are logged ([`check_target`]).
+    Check(Target),
+}
+
+/// The minimum GPU family and macOS version the converter is told to target (#745). Its header
+/// says a newer family or OS "may enable the compiler to emit MetalIR further optimized" for it;
+/// what changes is not documented, hence the experiment and its check mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    /// `IRGPUFamily`, whose numbers are `MTLGPUFamily`'s: AppleN is 1000 + N, Metal3 5001.
+    family: u32,
+    /// The macOS version, `<major>.0.0`; none leaves the converter's own (15.0.0 for 4.0.3).
+    macos: Option<CString>,
+    /// Both, as the library cache keys hold them.
+    key: String,
+}
+
+impl Target {
+    fn new(family: u32, macos_major: u32) -> Target {
+        let macos = format!("{macos_major}.0.0");
+        Target {
+            family,
+            key: format!("min-gpu-family {family} macos {macos}"),
+            macos: Some(CString::new(macos).unwrap()),
+        }
+    }
+
+    /// The family alone, which check mode also compares.
+    fn family_only(&self) -> Target {
+        Target { family: self.family, macos: None, key: format!("min-gpu-family {}", self.family) }
+    }
+
+    /// The default Metal device's newest family the converter knows, and the running macOS.
+    /// guess (#745): libraries are cached per Mac and converter and only this OS loads them, so
+    /// the OS that runs them is the target, at `.0` so a point update keeps the cache warm. The
+    /// header warns that a target newer than the converter's SDK may fail to link: check mode
+    /// counts that as a refusal.
+    fn of_this_mac() -> Option<Target> {
+        use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
+        let dev = MTLCreateSystemDefaultDevice()?;
+        let family = newest_family(|f| dev.supportsFamily(MTLGPUFamily(f as isize)))?;
+        let (mut buf, mut len) = ([0u8; 32], 32usize);
+        // SAFETY: `kern.osproductversion` is a string of at most `len` bytes, written into `buf`.
+        let read = unsafe {
+            libc::sysctlbyname(c"kern.osproductversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+        };
+        let version = std::str::from_utf8(buf.get(..len)?).ok().filter(|_| read == 0)?;
+        Some(Target::new(family, major_version(version)?))
+    }
+}
+
+/// The newest `IRGPUFamily` that `supports` reports: Apple10 down to Apple6, else Metal3.
+fn newest_family(supports: impl Fn(u32) -> bool) -> Option<u32> {
+    (1006..=1010).rev().chain([5001]).find(|&f| supports(f))
+}
+
+/// The major number of a version such as `26.7.3` (a sysctl string ends in NUL).
+fn major_version(version: &str) -> Option<u32> {
+    version.trim_end_matches('\0').split('.').next()?.parse().ok().filter(|&m| m > 0)
+}
+
+/// [`TargetMode`] for a `BAREMETAL_MSC_TARGET` value (`None`: unset), `target` giving the
+/// device's or why there is none. Unset, empty and `0` are off; `1` is on; `check` checks; another
+/// value warns and is off.
+fn target_mode(value: Option<&str>, target: impl FnOnce() -> Result<Target, &'static str>) -> TargetMode {
+    let mode: fn(Target) -> TargetMode = match value.map(str::trim) {
+        None | Some("" | "0") => return TargetMode::Off,
+        Some("1") => TargetMode::On,
+        Some("check") => TargetMode::Check,
+        Some(v) => {
+            tracing::warn!("metal: BAREMETAL_MSC_TARGET={v} is not 0, 1 or check: off");
+            return TargetMode::Off;
+        }
+    };
+    let t = match target() {
+        Ok(t) => t,
+        Err(why) => {
+            tracing::warn!("metal: BAREMETAL_MSC_TARGET: {why}: off");
+            return TargetMode::Off;
+        }
+    };
+    tracing::info!("metal: shader converter target: GPU family {}, macOS {:?} (#745)", t.family, t.macos);
+    mode(t)
+}
+
+/// Check mode's counts (#745), per conversion asked for (a library asked for again, from the disk
+/// cache or by another pipeline, counts again): compared, identical, changed, refused by the
+/// converter with the target only, changed and not loaded by Metal; the changed ones' bytes
+/// without and with; identical with the family alone.
+type CheckCounts = [std::sync::atomic::AtomicU64; 8];
+static CHECKED: CheckCounts = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Check mode: `on` is the conversion with the target of a library converted without it to `off`,
+/// `family` the conversion with the family alone. Adds the outcome to `counts`, warns about each
+/// refusal, and logs the counts at the first conversion and at every 100th.
+fn check_target(counts: &CheckCounts, off: &[u8], on: Result<Vec<u8>, ConvError>, family: Result<Vec<u8>, ConvError>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [total, same, changed, refused, unloaded, off_bytes, on_bytes, family_same] = counts;
+    if family.is_ok_and(|f| f == off) {
+        family_same.fetch_add(1, Relaxed);
+    }
+    match on {
+        Ok(on) if on == off => _ = same.fetch_add(1, Relaxed),
+        Ok(on) => {
+            changed.fetch_add(1, Relaxed);
+            off_bytes.fetch_add(off.len() as u64, Relaxed);
+            on_bytes.fetch_add(on.len() as u64, Relaxed);
+            let loaded = objc2_metal::MTLCreateSystemDefaultDevice()
+                .ok_or_else(|| "no Metal device".to_string())
+                .and_then(|dev| crate::metal::load_library(&dev, &on).map(drop));
+            if let Err(e) = loaded {
+                unloaded.fetch_add(1, Relaxed);
+                tracing::warn!("metal: converter target check: Metal refused a library made with the target: {e}");
+            }
+        }
+        Err(e) => {
+            refused.fetch_add(1, Relaxed);
+            tracing::warn!("metal: converter target check: refused with the target only: {e}");
+        }
+    }
+    let n = total.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(100) {
+        let [s, c, r, u, ob, nb, f] = [same, changed, refused, unloaded, off_bytes, on_bytes, family_same].map(|a| a.load(Relaxed));
+        tracing::info!(
+            "metal: converter target check (#745): {n} conversions, {s} identical, {c} changed ({ob} -> {nb} bytes), \
+             {r} refused with the target, {u} not loaded by Metal; {f} identical with the family alone"
+        );
+    }
 }
 
 // SAFETY: the handle is a dlopen handle; every conversion makes and destroys its own IR objects.
@@ -356,19 +502,43 @@ impl Msc {
         let id = std::fs::metadata(path)
             .map(|m| format!("{path} {} {:?}", m.len(), m.modified().ok()))
             .unwrap_or_else(|_| path.to_owned());
-        Ok(Msc { h, id })
+        let settable = has("IRCompilerSetMinimumGPUFamily") && has("IRCompilerSetMinimumDeploymentTarget");
+        let switch = baremetal_core::switches::MSC_TARGET.var().ok();
+        let target = target_mode(switch.as_deref(), || match settable {
+            false => Err("the shader converter lacks IRCompilerSetMinimumGPUFamily or IRCompilerSetMinimumDeploymentTarget"),
+            true => Target::of_this_mac().ok_or("no Apple or Metal 3 GPU family, or no macOS version"),
+        });
+        Ok(Msc { h, id, target })
+    }
+
+    /// The target every conversion is made with: [`TargetMode::On`]'s, none otherwise.
+    fn applied_target(&self) -> Option<&Target> {
+        match &self.target {
+            TargetMode::On(t) => Some(t),
+            TargetMode::Off | TargetMode::Check(_) => None,
+        }
+    }
+
+    /// What tells [`Self::applied_target`] apart in other keys made from the DXIL (Metal's
+    /// compiler-crash memo): none when conversions use the converter's defaults.
+    pub(crate) fn target_key(&self) -> Option<&str> {
+        self.applied_target().map(|t| t.key.as_str())
     }
 
     /// Whether `dxil` is converted with [`UNALIGNED_TYPED`] on: it has typed buffers, the
     /// converter has the switch, and `BAREMETAL_MSC_UNALIGNED_TYPED` is not `0` (the A/B: the
     /// shader then ignores the element offset, as before 27 November).
     fn unaligned_typed(&self, dxil: &[u8]) -> bool {
+        self.converts_unaligned_typed() && baremetal_backend::dxil::dxil_uses_typed_buffers(dxil)
+    }
+
+    /// Whether typed-buffer modules are converted with [`UNALIGNED_TYPED`] on: the converter
+    /// has the switch and `BAREMETAL_MSC_UNALIGNED_TYPED` is not `0`.
+    pub(crate) fn converts_unaligned_typed(&self) -> bool {
         static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let wanted = *WANTED.get_or_init(|| std::env::var_os("BAREMETAL_MSC_UNALIGNED_TYPED").is_none_or(|v| v != "0"));
         // SAFETY: `h` is a live dlopen handle.
-        wanted
-            && !unsafe { libc::dlsym(self.h, UNALIGNED_TYPED.as_ptr()) }.is_null()
-            && baremetal_backend::dxil::dxil_uses_typed_buffers(dxil)
+        wanted && !unsafe { libc::dlsym(self.h, UNALIGNED_TYPED.as_ptr()) }.is_null()
     }
 
     /// The cache key of [`Self::convert_with`]'s library (`layout`: the root layout's `Debug`
@@ -387,6 +557,7 @@ impl Msc {
             layout,
             dual_source,
             self.unaligned_typed(dxil),
+            self.applied_target(),
             &self.id,
         )
     }
@@ -395,7 +566,7 @@ impl Msc {
     /// [`Self::library_cache_key`] is: the only way it is made, with the switch the conversion
     /// itself uses (#476 was a mesh key without it).
     fn mesh_cache_key(&self, dxil: &[u8], layout: &str) -> String {
-        mesh_key(dxil, layout, self.unaligned_typed(dxil), &self.id)
+        mesh_key(dxil, layout, self.unaligned_typed(dxil), self.applied_target(), &self.id)
     }
 
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
@@ -436,6 +607,7 @@ impl Msc {
     /// that carries no root signature), and out-of-range raw buffer accesses made safe if it asks.
     /// `dual_source`: the pixel shader's second output is target 0's second blend source, which
     /// the converter only emits as `[[color(0) index(1)]]` when told.
+    /// In check mode, the library is also converted with the target and compared ([`check_target`]).
     pub fn convert_with(
         &self,
         dxil: &[u8],
@@ -443,8 +615,23 @@ impl Msc {
         layout: Option<&RootLayout>,
         dual_source: bool,
     ) -> Result<(i32, Vec<u8>), ConvError> {
+        let made = self.convert_cached(dxil, entry, layout, dual_source);
+        if let (TargetMode::Check(t), Ok((_, off))) = (&self.target, &made) {
+            let with = |t: &Target| self.convert_uncached(dxil, entry, layout, dual_source, None, Some(t)).map(|(_, l)| l);
+            check_target(&CHECKED, off, with(t), with(&t.family_only()));
+        }
+        made
+    }
+
+    fn convert_cached(
+        &self,
+        dxil: &[u8],
+        entry: Option<&str>,
+        layout: Option<&RootLayout>,
+        dual_source: bool,
+    ) -> Result<(i32, Vec<u8>), ConvError> {
         let Some(dir) = crate::disk::dir() else {
-            return self.convert_uncached(dxil, entry, layout, dual_source, None);
+            return self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target());
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
@@ -456,7 +643,7 @@ impl Msc {
             note(started, dxil.len(), true);
             return Ok((stage, lib));
         }
-        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, None)?;
+        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target())?;
         crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
         note(started, dxil.len(), false);
         Ok((stage, lib))
@@ -464,7 +651,22 @@ impl Msc {
 
     /// Converts a mesh (stage 5) or amplification (6) shader, preserving its reflection.
     /// A separate cache record includes reflection, so an old library-only hit cannot lose it.
+    /// In check mode, the library is also converted with the target and compared ([`check_target`]).
     pub fn convert_mesh_with(
+        &self,
+        dxil: &[u8],
+        layout: Option<&RootLayout>,
+        amplification: bool,
+    ) -> Result<(Vec<u8>, MeshStage), ConvError> {
+        let made = self.convert_mesh_cached(dxil, layout, amplification);
+        if let (TargetMode::Check(t), Ok((off, _))) = (&self.target, &made) {
+            let with = |t: &Target| self.convert_uncached(dxil, None, layout, false, None, Some(t)).map(|(_, l)| l);
+            check_target(&CHECKED, off, with(t), with(&t.family_only()));
+        }
+        made
+    }
+
+    fn convert_mesh_cached(
         &self,
         dxil: &[u8],
         layout: Option<&RootLayout>,
@@ -483,7 +685,7 @@ impl Msc {
             return Ok((lib, stage));
         }
         let mut reflection = None;
-        let (stage, lib) = self.convert_uncached(dxil, None, layout, false, Some(&mut reflection))?;
+        let (stage, lib) = self.convert_uncached(dxil, None, layout, false, Some(&mut reflection), self.applied_target())?;
         if stage != wanted {
             return Err(ConvError {
                 code: u32::MAX,
@@ -594,9 +796,10 @@ impl Msc {
         layout: Option<&RootLayout>,
         dual_source: bool,
         mut reflection: Option<&mut Option<MeshStage>>,
+        target: Option<&Target>,
     ) -> Result<(i32, Vec<u8>), ConvError> {
         let h = self.h;
-        self.compiled(dxil, entry, layout, dual_source, |out| {
+        self.compiled(dxil, entry, layout, dual_source, target, |out| {
             // SAFETY: the converter's documented C API; the binary is destroyed below.
             unsafe {
                 let stage = sym::<Stage>(h, "IRObjectGetMetalIRShaderStage")(out);
@@ -631,6 +834,7 @@ impl Msc {
         entry: Option<&str>,
         layout: Option<&RootLayout>,
         dual_source: bool,
+        target: Option<&Target>,
         f: impl FnOnce(*mut c_void) -> Result<T, ConvError>,
     ) -> Result<T, ConvError> {
         let h = self.h;
@@ -641,6 +845,13 @@ impl Msc {
                 let set = libc::dlsym(h, UNALIGNED_TYPED.as_ptr());
                 let set: SetBool = std::mem::transmute_copy(&set);
                 set(comp, true);
+            }
+            // Only set when asked (#745): otherwise the converter keeps its own defaults.
+            if let Some(t) = target {
+                sym::<SetFamily>(h, "IRCompilerSetMinimumGPUFamily")(comp, t.family);
+                if let Some(macos) = &t.macos {
+                    sym::<SetDeployment>(h, "IRCompilerSetMinimumDeploymentTarget")(comp, OS_MACOS, macos.as_ptr());
+                }
             }
             // Older converters have no dual-source switch; those keep refusing such pipelines.
             // Every other conversion leaves the option alone, as before.
@@ -714,7 +925,7 @@ impl Msc {
 
 /// The parts of a library's cache key that say how [`Msc::compiled`] set the converter up, which
 /// come before the DXIL, entry, root layout and converter.
-fn setup_parts(dual_source: bool, unaligned_typed: bool) -> Vec<&'static [u8]> {
+fn setup_parts(dual_source: bool, unaligned_typed: bool, target: Option<&Target>) -> Vec<&[u8]> {
     // Conversions made before the min-LOD clamp flag and the LOD bias flag
     // ([`TEXTURE_MIN_LOD_CLAMP`], [`SAMPLER_LOD_BIAS`]) ignore both: every key changed so none is
     // read back.
@@ -729,21 +940,27 @@ fn setup_parts(dual_source: bool, unaligned_typed: bool) -> Vec<&'static [u8]> {
     if unaligned_typed {
         parts.push(b"unaligned typed buffers");
     }
+    // A library made for a GPU family and macOS has a key of its own (#745); without one, every
+    // key stays as it was, warm.
+    if let Some(t) = target {
+        parts.push(t.key.as_bytes());
+    }
     parts
 }
 
 /// The cache key of [`Msc::convert_with`]'s library: `unaligned_typed` is
-/// [`Msc::unaligned_typed`] of `dxil`, `layout` the root layout's `Debug` text and `id` the
-/// converter's.
+/// [`Msc::unaligned_typed`] of `dxil`, `target` [`Msc::applied_target`], `layout` the root
+/// layout's `Debug` text and `id` the converter's.
 fn library_key(
     dxil: &[u8],
     entry: Option<&str>,
     layout: &str,
     dual_source: bool,
     unaligned_typed: bool,
+    target: Option<&Target>,
     id: &str,
 ) -> String {
-    let mut parts = setup_parts(dual_source, unaligned_typed);
+    let mut parts = setup_parts(dual_source, unaligned_typed, target);
     parts.extend([
         dxil,
         entry.unwrap_or("").as_bytes(),
@@ -757,9 +974,9 @@ fn library_key(
 /// with the same converter setup parts as [`library_key`]. `v1` records had none of them, so a
 /// mesh program with typed buffers kept a conversion made without the unaligned typed-buffer
 /// switch, whatever `BAREMETAL_MSC_UNALIGNED_TYPED` said (#476); `v2` reads none of them back.
-fn mesh_key(dxil: &[u8], layout: &str, unaligned_typed: bool, id: &str) -> String {
+fn mesh_key(dxil: &[u8], layout: &str, unaligned_typed: bool, target: Option<&Target>, id: &str) -> String {
     let mut parts: Vec<&[u8]> = vec![b"mesh-reflection-v2"];
-    parts.extend(setup_parts(false, unaligned_typed));
+    parts.extend(setup_parts(false, unaligned_typed, target));
     parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
     crate::disk::key(&parts)
 }
@@ -835,9 +1052,117 @@ mod tests {
             crate::disk::key(&parts)
         };
         for (dual, unaligned) in [(false, false), (true, false), (false, true), (true, true)] {
-            let key = library_key(dxil, Some("main"), layout, dual, unaligned, id);
+            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id);
             assert_eq!(key, old(dual, unaligned));
         }
+    }
+
+    /// A library made for a GPU family and macOS (`BAREMETAL_MSC_TARGET=1`) is cached apart
+    /// from one made without, and from one made for another family or macOS (#745; #476 was a key
+    /// that left out how the converter was set up).
+    #[test]
+    fn a_converter_target_gets_keys_of_its_own() {
+        let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
+        let targets = [None, Some(Target::new(1009, 26)), Some(Target::new(1010, 26)), Some(Target::new(1009, 27))];
+        let library: Vec<_> = targets.iter().map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id)).collect();
+        let mesh: Vec<_> = targets.iter().map(|t| mesh_key(dxil, layout, true, t.as_ref(), id)).collect();
+        for keys in [&library, &mesh] {
+            for (i, a) in keys.iter().enumerate() {
+                assert!(keys[i + 1..].iter().all(|b| a != b), "{keys:?}");
+            }
+        }
+    }
+
+    /// The keys an `Msc` looks up hold the target its conversions use: its own when on, none when
+    /// off or checking (check mode keeps the plain libraries and converts with the target aside).
+    #[test]
+    fn the_cache_keys_hold_the_target_the_conversion_uses() {
+        let (dxil, layout) = (&b"not a container"[..], "None");
+        let apple = Msc::open_default();
+        let t = Target::new(1009, 26);
+        for (mode, used) in [(TargetMode::Off, None), (TargetMode::On(t.clone()), Some(&t)), (TargetMode::Check(t.clone()), None)] {
+            let msc = Msc { h: apple.h, id: apple.id.clone(), target: mode };
+            let typed = msc.unaligned_typed(dxil);
+            assert_eq!(msc.mesh_cache_key(dxil, layout), mesh_key(dxil, layout, typed, used, &msc.id));
+            for dual in [false, true] {
+                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id);
+                assert_eq!(msc.library_cache_key(dxil, Some("main"), layout, dual), key);
+            }
+        }
+    }
+
+    #[test]
+    fn the_target_is_the_newest_family_and_the_running_macos() {
+        assert_eq!(newest_family(|f| f <= 1009), Some(1009));
+        assert_eq!(newest_family(|f| f <= 1010), Some(1010));
+        assert_eq!(newest_family(|f| f == 1006 || f == 5001), Some(1006));
+        assert_eq!(newest_family(|f| f == 5001), Some(5001));
+        assert_eq!(newest_family(|_| false), None);
+        assert_eq!(major_version("26.7.3\0"), Some(26));
+        assert_eq!(major_version("15.1"), Some(15));
+        assert_eq!(major_version(""), None);
+        assert_eq!(major_version("0.1"), None);
+        let t = Target::new(1009, 26);
+        assert_eq!((t.macos.as_deref().map(CStr::to_str), t.key.as_str()), (Some(Ok("26.0.0")), "min-gpu-family 1009 macos 26.0.0"));
+        let f = t.family_only();
+        assert_eq!((f.family, f.macos, f.key.as_str()), (1009, None, "min-gpu-family 1009"));
+    }
+
+    /// Check mode counts each outcome: identical, changed (and here not a library Metal loads),
+    /// refused with the target; and identical with the family alone.
+    #[test]
+    fn check_mode_counts_each_outcome() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Counts of this test's own: the global ones are shared with any conversion in check mode.
+        let counts: CheckCounts = Default::default();
+        let refused = || Err(ConvError { code: 13, msg: "UnableToLinkModule".into() });
+        check_target(&counts, b"off", Ok(b"off".to_vec()), Ok(b"off".to_vec()));
+        check_target(&counts, b"off", Ok(b"not a metallib".to_vec()), Ok(b"other".to_vec()));
+        check_target(&counts, b"off", refused(), refused());
+        // total, identical, changed, refused, not loaded, bytes off, bytes on, family identical.
+        assert_eq!(counts.each_ref().map(|a| a.load(Relaxed)), [3, 1, 1, 1, 1, 3, 14, 1]);
+    }
+
+    #[test]
+    fn the_switch_value_picks_the_mode() {
+        let t = || Ok(Target::new(1009, 26));
+        for off in [None, Some(""), Some("0"), Some("yes")] {
+            assert_eq!(target_mode(off, t), TargetMode::Off, "{off:?}");
+        }
+        assert_eq!(target_mode(Some("1"), t), TargetMode::On(Target::new(1009, 26)));
+        assert_eq!(target_mode(Some("check"), t), TargetMode::Check(Target::new(1009, 26)));
+        // No family or OS to target, or no setters in the converter: off, whatever was asked.
+        assert_eq!(target_mode(Some("1"), || Err("no family")), TargetMode::Off);
+        assert_eq!(target_mode(Some("check"), || Err("no setters")), TargetMode::Off);
+    }
+
+    /// Whether a library names the macOS `t` targets (the converter's own default otherwise).
+    fn made_for(lib: &[u8], t: &Target) -> bool {
+        let macos = format!("macosx{}", t.macos.as_deref().unwrap().to_str().unwrap());
+        lib.windows(macos.len()).any(|w| w == macos.as_bytes())
+    }
+
+    /// With this Mac's target on, `convert_with` and `convert_mesh_with` (the paths the host uses,
+    /// with the disk cache or without) make libraries for that macOS, and Metal loads them (needs
+    /// the installed converter and a GPU, as the converter tests do).
+    #[test]
+    fn a_library_made_for_this_mac_converts_and_loads() {
+        let Some(apple) = converter_for_test() else { return };
+        let Some(t) = Target::of_this_mac() else { return skip_or_fail("no Apple or Metal 3 GPU family") };
+        let dev = objc2_metal::MTLCreateSystemDefaultDevice().unwrap();
+        let affine = include_bytes!("../tests/affine.dxil");
+        let mesh = include_bytes!("../tests/fixtures/tri_ms.dxil");
+        let off = Msc { h: apple.h, id: apple.id.clone(), target: TargetMode::Off };
+        let on = Msc { h: apple.h, id: apple.id.clone(), target: TargetMode::On(t.clone()) };
+        let (stage_off, lib_off) = off.convert_with(affine, None, None, false).unwrap();
+        let (stage_on, lib_on) = on.convert_with(affine, None, None, false).unwrap();
+        assert_eq!(stage_on, stage_off);
+        assert!(made_for(&lib_on, &t), "{t:?}");
+        crate::metal::load_library(&dev, &lib_on).unwrap();
+        let (mesh_on, _) = on.convert_mesh_with(mesh, None, false).unwrap();
+        assert!(made_for(&mesh_on, &t), "{t:?}");
+        crate::metal::load_library(&dev, &mesh_on).unwrap();
+        eprintln!("{t:?}: {} -> {} bytes, identical: {}", lib_off.len(), lib_on.len(), lib_off == lib_on);
     }
 
     /// A mesh or amplification library converted with the unaligned typed-buffer switch on is
@@ -853,13 +1178,13 @@ mod tests {
             layout.as_bytes(),
             id.as_bytes(),
         ]);
-        let off = mesh_key(dxil, layout, false, id);
-        let on = mesh_key(dxil, layout, true, id);
+        let off = mesh_key(dxil, layout, false, None, id);
+        let on = mesh_key(dxil, layout, true, None, id);
         assert_ne!(off, on);
         assert_ne!(off, v1);
         assert_ne!(on, v1);
         // Not one of the library keys either: the mesh record holds the reflection too.
-        assert_ne!(on, library_key(dxil, None, layout, false, true, id));
+        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id));
     }
 
     /// The keys `convert_with` and `convert_mesh_with` look up hold the switch the conversion is
@@ -879,17 +1204,18 @@ mod tests {
         let without = Msc {
             h,
             id: apple.id.clone(),
+            target: TargetMode::Off,
         };
         for (msc, on) in [(&apple, wanted), (&without, false)] {
             assert_eq!(msc.unaligned_typed(dxil), on);
             assert_eq!(
                 msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, on, &msc.id)
+                mesh_key(dxil, layout, on, msc.applied_target(), &msc.id)
             );
             for dual in [false, true] {
                 assert_eq!(
                     msc.library_cache_key(dxil, Some("main"), layout, dual),
-                    library_key(dxil, Some("main"), layout, dual, on, &msc.id)
+                    library_key(dxil, Some("main"), layout, dual, on, msc.applied_target(), &msc.id)
                 );
             }
         }

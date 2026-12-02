@@ -1433,7 +1433,7 @@ mod over_limit {
         let passes: Vec<&HostShader> = l.passes.iter().map(|p| &**p).collect();
         let ps = l.pixel.as_deref().unwrap();
         let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
-        let mut made = |t: &mut Title<Metal>, passes: &[&HostShader]| match t.render_pipe_passes(passes[0], &passes[1..], Some(ps), &state, "passes") {
+        let made = |t: &mut Title<Metal>, passes: &[&HostShader]| match t.render_pipe_passes(passes[0], &passes[1..], Some(ps), &state, "passes") {
             Pipe::Render(pso, _) => pso.mesh_passes(),
             _ => panic!("{:?}", t.shaders),
         };

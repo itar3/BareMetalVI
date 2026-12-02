@@ -36,7 +36,9 @@ fn main() {
             .define("BAREMETAL_EMBEDDED_SETTINGS", None)
             .flag("-fobjc-arc")
             .compile("launcher_settings");
-        for framework in ["GameController", "IOKit", "ImageIO", "UniformTypeIdentifiers"] {
+        println!("cargo:rerun-if-changed=src/console_gpu.m");
+        cc::Build::new().file("src/console_gpu.m").flag("-fobjc-arc").compile("console_gpu");
+        for framework in ["GameController", "IOKit", "ImageIO", "Metal", "UniformTypeIdentifiers"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

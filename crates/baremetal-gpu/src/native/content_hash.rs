@@ -148,7 +148,7 @@ mod tests {
     /// `cargo test --release --target x86_64-apple-darwin -p baremetal-gpu content_hash -- --ignored
     /// --nocapture`: throughput against BLAKE3 in the process's own (translated) architecture.
     #[test]
-    #[ignore]
+    #[ignore = "manual Rosetta throughput benchmark for texture change detection (#305)"]
     fn throughput_against_blake3() {
         let bytes = vec![0x5Au8; 64 << 20];
         let t = std::time::Instant::now();

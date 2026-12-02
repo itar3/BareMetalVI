@@ -25,6 +25,8 @@ enum TypeDef {
     Void,
     Int(u32),
     Float,
+    /// `half`: native 16-bit floats ([`Uses::native16`]).
+    Half,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
@@ -256,6 +258,9 @@ impl Module {
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -544,12 +549,17 @@ impl Module {
 
     pub(super) fn uses_with_plan(&self, plan: &Plan) -> Uses {
         let wide = |t: Ty| self.types[t.0 as usize] == TypeDef::Int(64);
+        let low = |t: Ty| matches!(self.types[t.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut u = Uses::default();
         for b in plan.layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().chain(&b.body).filter(|&&i| plan.live[i as usize]) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native16 |= low(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    u.int64 |= wide(self.type_of(v));
+                    u.native16 |= low(self.type_of(v));
+                });
                 let Op::Call(f, args) = &inst.op else { continue };
                 let name = self.funcs[*f as usize].name.as_str();
                 if name.starts_with("dx.op.createHandleFromHeap") {
@@ -953,6 +963,9 @@ impl Module {
     }
 
     pub(super) fn write_with_plan(&self, plan: Plan) -> Vec<u8> {
+        // Only a module that made a 16-bit type can write one: the rest skip the pass.
+        let native16 = [TypeDef::Half, TypeDef::Int(16)].iter().any(|t| self.type_ids.contains_key(t))
+            && self.uses_with_plan(&plan).native16;
         let (live, layout) = (&plan.live, &plan.layout);
         let term_of = |b: usize| self.term(b);
         let target = |t: usize| plan.pos[plan.to(t)];
@@ -992,6 +1005,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -1016,12 +1030,7 @@ impl Module {
         w.exit();
 
         w.record(2, &chars("dxil-ms-dx"));
-        w.record(
-            3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
-        );
+        w.record(3, &chars(if native16 { NATIVE16_LAYOUT } else { LAYOUT }));
         let first_const = u64::from(g_n) + u64::from(n);
         for g in self.globals.iter().zip(&kept_globals).filter(|(_, k)| **k != u32::MAX).map(|(g, _)| g) {
             // [type, address space << 2 | explicit type | constant, init id
@@ -1255,6 +1264,12 @@ const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
 
+/// DXIL's data layout with minimum precision: 16-bit types stored in 32 bits.
+const LAYOUT: &str = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64";
+/// DXIL's data layout with native 16-bit types (DXC's with `-enable-16bit-types`), for a module
+/// that writes one ([`Uses::native16`]).
+const NATIVE16_LAYOUT: &str = "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64";
+
 /// What the written instructions use of the features shader flags declare
 /// ([`Module::uses_with_plan`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1267,6 +1282,9 @@ pub struct Uses {
     pub wave: bool,
     /// 64-bit integers.
     pub int64: bool,
+    /// 16-bit types (`half`, `i16`): native low precision, which DXIL declares with its own data
+    /// layout and shader flags.
+    pub native16: bool,
 }
 
 /// What [`Module::write_with_plan`] writes ([`Module::plan`]).

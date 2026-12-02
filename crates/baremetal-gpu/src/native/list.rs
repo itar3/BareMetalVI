@@ -540,6 +540,9 @@ pub struct Binding {
     pub rect_strip: bool,
 }
 
+/// The most words a sampled heap index's per-lane selects and phis are followed through.
+const TEXTURE_INDEX_WORDS: usize = 64;
+
 /// One raw buffer dword that a translated stage uses as a sampled texture index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StageTextureIndex {
@@ -549,7 +552,19 @@ pub struct StageTextureIndex {
     pub dword: u32,
     pub mask: u32,
     pub byte_offset: u32,
+    /// `(table, entry)`: the offset's base is dword `dword` of this raw table view rather than
+    /// of root constants `constants` (a character's per-figure block offset, #230).
+    pub base_view: Option<(u8, u32)>,
+    /// Nonzero: the offset also adds a lane's material slot times this many bytes, so the
+    /// index may be at any of [`TEXTURE_INDEX_SLOTS`] such offsets (#230).
+    pub stride: u32,
+    /// Found only by #230's wider analysis (a word a lane picks among several, a view base or a
+    /// slot stride): followed only with `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS`.
+    pub wide: bool,
 }
+
+/// The material slots a [`StageTextureIndex`] with a stride is followed over.
+pub const TEXTURE_INDEX_SLOTS: u32 = 16;
 
 /// One statically bounded resource-heap access of a translated shader stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -755,6 +770,7 @@ fn scan_dxil_info(
     enum Node {
         Other,
         UserCbv,
+        Or(u32, u32),
         MemoryTable,
         UserRow(u32),
         UserDword(u32),
@@ -1076,6 +1092,7 @@ fn scan_dxil_info(
                                                 7 => Node::Shl(a, b),
                                                 8 => Node::LShr(a, b),
                                                 10 => Node::And(a, b),
+                                                11 => Node::Or(a, b),
                                                 _ => Node::Other,
                                             };
                                             nodes.push(node);
@@ -1453,16 +1470,8 @@ fn scan_dxil_info(
                             }
                             None
                         }
-                        // Recognize the translated raw dword load and 32-byte resource-heap
-                        // index. Reject offsets that depend on lane values or additional data.
-                        let loaded_texture = |index| -> Option<StageTextureIndex> {
-                            let Node::LShr(address, shift) = node_of(index)? else { return None };
-                            let (shifted, add) = strip_adds(address, node_of, constant)?;
-                            let Node::Shl(word, up) = node_of(shifted)? else { return None };
-                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
-                                return None;
-                            }
-                            let Node::RawBits { index, offset } = node_of(word)? else { return None };
+                        // The raw table view a heap index names: (table slot, entry).
+                        let raw_view = |index: u32| -> Option<(u8, u32)> {
                             let Node::LShr(table_byte, table_shift) = node_of(skip_null_guard(index))? else {
                                 return None;
                             };
@@ -1475,23 +1484,92 @@ fn scan_dxil_info(
                             if !table_offset.is_multiple_of(32) || (table_offset as i32) < 0 {
                                 return None;
                             }
-                            let (base, byte_offset) = strip_adds(offset, node_of, constant)?;
+                            Some((table, table_offset >> 5))
+                        };
+                        // One raw dword load: its offset is a constant past a root constant or
+                        // past a dword at a fixed offset of another raw table view (#230).
+                        // Reject offsets that depend on lane values or additional data.
+                        let loaded_word = |word: u32, picked: bool| -> Option<StageTextureIndex> {
+                            let Node::RawBits { index, offset } = node_of(word)? else { return None };
+                            let (table, entry) = raw_view(index)?;
+                            // Constants, one base and at most one lane term `slot << k`, possibly
+                            // or-ed with a constant below `1 << k` (#230).
+                            let mut terms = vec![offset];
+                            let (mut base, mut byte_offset, mut stride) = (None, 0u32, 0u32);
+                            let lane = |v: u32| -> Option<u32> {
+                                let Node::Shl(x, k) = node_of(v)? else { return None };
+                                let k = constant(k)?;
+                                (constant(x).is_none() && (2..=8).contains(&k)).then_some(1 << k)
+                            };
+                            for _ in 0..32 {
+                                let Some(t) = terms.pop() else { break };
+                                if let Some(k) = constant(t) {
+                                    byte_offset = byte_offset.wrapping_add(k);
+                                    continue;
+                                }
+                                match node_of(t)? {
+                                    Node::Add(a, b) => terms.extend([a, b]),
+                                    _ if stride == 0 && lane(t).is_some() => stride = lane(t)?,
+                                    Node::Or(a, b) if stride == 0 => {
+                                        let (l, c) = if constant(a).is_some() { (b, a) } else { (a, b) };
+                                        let (l, c) = (lane(l)?, constant(c)?);
+                                        if c >= l {
+                                            return None;
+                                        }
+                                        stride = l;
+                                        byte_offset = byte_offset.wrapping_add(c);
+                                    }
+                                    _ if base.is_none() => base = Some(t),
+                                    _ => return None,
+                                }
+                            }
+                            if !terms.is_empty() {
+                                return None;
+                            }
+                            let base = base?;
                             let (base, mask) = match node_of(base)? {
                                 Node::And(a, b) if constant(b) == Some(!3) => (a, !3),
                                 Node::And(a, b) if constant(a) == Some(!3) => (b, !3),
-                                Node::UserDword(_) => (base, u32::MAX),
+                                _ => (base, u32::MAX),
+                            };
+                            let (constants, dword, base_view) = match node_of(base)? {
+                                Node::UserDword(ud_idx) => {
+                                    let data =
+                                        user_data.iter().find(|u| u.index == ud_idx && u.root == RootType::Constants)?;
+                                    (data.slot, data.dword, None)
+                                }
+                                Node::RawBits { index, offset } => {
+                                    let at = constant(offset)?;
+                                    if !at.is_multiple_of(4) {
+                                        return None;
+                                    }
+                                    (0, at / 4, Some(raw_view(index)?))
+                                }
                                 _ => return None,
                             };
-                            let Node::UserDword(ud_idx) = node_of(base)? else { return None };
-                            let data = user_data.iter().find(|u| u.index == ud_idx && u.root == RootType::Constants)?;
-                            Some(StageTextureIndex {
-                                table,
-                                entry: table_offset >> 5,
-                                constants: data.slot,
-                                dword: data.dword,
-                                mask,
-                                byte_offset,
-                            })
+                            let wide = picked || base_view.is_some() || stride != 0;
+                            Some(StageTextureIndex { table, entry, constants, dword, mask, byte_offset, base_view, stride, wide })
+                        };
+                        // Recognize the translated 32-byte resource-heap index of a loaded word,
+                        // or of each of the words a lane picks from (a material slot's, #230).
+                        let loaded_textures = |index, out: &mut Vec<StageTextureIndex>| {
+                            let Some(Node::LShr(address, shift)) = node_of(index) else { return };
+                            let Some((shifted, add)) = strip_adds(address, node_of, constant) else { return };
+                            let Some(Node::Shl(word, up)) = node_of(shifted) else { return };
+                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
+                                return;
+                            }
+                            let mut words = vec![(word, false)];
+                            for _ in 0..TEXTURE_INDEX_WORDS {
+                                let Some((w, picked)) = words.pop() else { return };
+                                match node_of(w) {
+                                    Some(Node::Select(t, f)) => words.extend([(t, true), (f, true)]),
+                                    Some(Node::Phi(start, len)) => words.extend(
+                                        phi_args.iter().skip(start as usize).take(usize::from(len)).map(|&a| (a, true)),
+                                    ),
+                                    _ => out.extend(loaded_word(w, picked)),
+                                }
+                            }
                         };
                         let mut visiting = Vec::new();
                         let mut seen = Vec::new();
@@ -1499,8 +1577,8 @@ fn scan_dxil_info(
                         for handle in heap_handles {
                             let writes = !handle.annotated || handle.writes;
                             let idx_id = skip_null_guard(handle.index);
-                            if handle.sampled && !writes && let Some(source) = loaded_texture(idx_id) {
-                                texture_indices.push(source);
+                            if handle.sampled && !writes {
+                                loaded_textures(idx_id, &mut texture_indices);
                             }
                             visiting.clear();
                             seen.clear();

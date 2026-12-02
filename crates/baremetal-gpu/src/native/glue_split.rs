@@ -262,7 +262,7 @@ mod tests {
         FORCE.with(|f| f.set(false));
         let key = split as usize;
         let (done, recorded) = std::sync::mpsc::channel();
-        let held = lock();
+        let held = lock(Metric::HoldOther);
         let worker = std::thread::spawn(move || {
             FORCE.with(|f| f.set(true));
             let this = key as This;

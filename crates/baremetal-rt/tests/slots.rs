@@ -26,7 +26,7 @@ fn a_method_slot_gets_stack_arguments_past_the_eighth() {
     unsafe { baremetal_rt::attach_image(image.base() as *mut u8, image.len()).unwrap() };
     arm64::install();
     // No signature recorded for it, as for a method table's slot: the default applies.
-    let thunk = arm64::stub_for(twelve as usize).expect("thunk");
+    let thunk = arm64::stub_for(twelve as *const () as usize).expect("thunk");
     // SAFETY: an export taking one function pointer.
     let got = unsafe { arm64::call_win64(image.export("probe_call12").unwrap(), &[thunk as u64]) };
     assert_eq!(got, (1..=12u64).map(|n| n * n).sum::<u64>());

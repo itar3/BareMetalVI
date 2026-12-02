@@ -7,6 +7,12 @@
 
 static const char *roundedIconAttribute = "org.baremetalvi.rounded-icon";
 
+static BOOL seriesXUnavailable(void) {
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    return process.physicalMemory < (24ULL << 30) &&
+        ![process.environment[@"BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY"] isEqualToString:@"1"];
+}
+
 static BOOL isRoundedIcon(NSURL *url) {
     char version = 0;
     return getxattr(url.fileSystemRepresentation, roundedIconAttribute, &version, 1, 0, 0) == 1 &&
@@ -841,7 +847,11 @@ static int pendingSilentMode = -1;
     self.gameFolder.stringValue = path.length ? path : @"No game path saved";
     self.gameFolder.toolTip = path;
     self.forgetFolderButton.enabled = path.length > 0;
-    NSInteger console = [self.consoleMenu indexOfItemWithRepresentedObject:[self readPreference:@"Console"]];
+    NSString *savedConsole = [self readPreference:@"Console"];
+    if ([savedConsole isEqualToString:@"series-x"] && seriesXUnavailable()) {
+        savedConsole = @"series-s";
+    }
+    NSInteger console = [self.consoleMenu indexOfItemWithRepresentedObject:savedConsole];
     [self.consoleMenu selectItemAtIndex:MAX(console, 0)];
     NSInteger windowMode = [self.windowModeMenu indexOfItemWithRepresentedObject:[self readPreference:@"WindowMode"]];
     [self.windowModeMenu selectItemAtIndex:MAX(windowMode, 0)];
@@ -923,6 +933,14 @@ static int pendingSilentMode = -1;
     self.consoleMenu.target = self;
     self.consoleMenu.action = @selector(changeConsole:);
     [self.consoleMenu setAccessibilityLabel:@"Console profile"];
+    NSView *consoleField = self.consoleMenu;
+    if (seriesXUnavailable()) {
+        self.consoleMenu.autoenablesItems = NO;
+        [self.consoleMenu itemAtIndex:2].enabled = NO;
+        consoleField = verticalStack(@[
+            self.consoleMenu, detailLabel(@"Series X needs at least 24 GB of RAM."),
+        ], 4);
+    }
     self.windowModeMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [self.windowModeMenu addItemsWithTitles:@[@"Windowed", @"Full Screen"]];
     [self.windowModeMenu itemAtIndex:0].representedObject = @"windowed";
@@ -936,7 +954,7 @@ static int pendingSilentMode = -1;
     return settingsSection(@[
         settingsRow(@"Game location", verticalStack(@[self.gameFolder, folderActions], 6)),
         settingsSeparator(),
-        settingsRow(@"Console profile", self.consoleMenu),
+        settingsRow(@"Console profile", consoleField),
         settingsSeparator(),
         settingsRow(@"Open game in", verticalStack(@[
             self.windowModeMenu, self.rememberWindowFrameCheckbox,

@@ -24,6 +24,8 @@ mod bvh_tests;
 mod cube_tests;
 #[path = "f16_round_tests.rs"]
 mod f16_round_tests;
+#[path = "f16_fma_tests.rs"]
+mod f16_fma_tests;
 #[path = "half_load_tests.rs"]
 mod half_load_tests;
 #[path = "heap_tests.rs"]

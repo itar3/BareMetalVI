@@ -153,7 +153,7 @@ pub fn set_unhandled_filter(handler: Option<Handler>) -> Option<Handler> {
 /// frame address tells when the dispatch has been unwound past.
 struct Active {
     ctx: *mut Context,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg(target_arch = "x86_64")]
     frame_addr: usize,
 }
 
@@ -524,9 +524,15 @@ pub unsafe fn raise_record_continuable(ctx: *mut Context, rec: *mut ExceptionRec
 
 /// Runs on the host's GS base, entered from `baremetal_exception_entry`.
 extern "C-unwind" fn dispatch_exception(ctx: *mut Context, rec: *mut ExceptionRecord, _teb: usize) -> ! {
+    #[cfg(target_arch = "x86_64")]
     let marker = 0u8;
-    let frame_addr = std::ptr::from_ref(&marker) as usize;
-    ACTIVE.with(|a| a.borrow_mut().push(Active { ctx, frame_addr }));
+    ACTIVE.with(|a| {
+        a.borrow_mut().push(Active {
+            ctx,
+            #[cfg(target_arch = "x86_64")]
+            frame_addr: std::ptr::from_ref(&marker) as usize,
+        });
+    });
     // SAFETY: a context and record the entry stub was given.
     unsafe { dispatch(ctx, rec) }
 }

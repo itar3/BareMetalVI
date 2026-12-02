@@ -18,6 +18,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::thread::ThreadId;
 
 use baremetal_loader::native;
 
@@ -63,7 +64,8 @@ struct Callbacks {
     engines: Vec<Arc<Callback>>,
     voices: BTreeMap<VoiceId, (Arc<Callback>, usize)>,
     running: bool,
-    in_pass: bool,
+    /// The thread running a processing pass.
+    in_pass: Option<ThreadId>,
     device_invalidated: bool,
 }
 
@@ -87,7 +89,8 @@ struct Voice {
 // Callbacks into the title.
 
 /// A snapshot keeps this gate alive. Cancellation prevents new calls and
-/// waits for any caller already using the title's callback object.
+/// waits for any caller already using the title's callback object, except
+/// the cancelling thread's own (#528).
 struct Callback {
     ptr: usize,
     state: Mutex<CallbackState>,
@@ -97,7 +100,21 @@ struct Callback {
 #[derive(Default)]
 struct CallbackState {
     cancelled: bool,
-    in_flight: usize,
+    /// The threads calling the title's object, once per call.
+    in_flight: Vec<ThreadId>,
+}
+
+/// Ends a call to the title's callback object, even if it unwinds.
+struct InFlight<'a>(&'a Callback, ThreadId);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        if let Some(i) = state.in_flight.iter().position(|&t| t == self.1) {
+            state.in_flight.swap_remove(i);
+        }
+        self.0.idle.notify_all();
+    }
 }
 
 impl Callback {
@@ -109,22 +126,34 @@ impl Callback {
         })
     }
 
+    /// A title can cancel from inside the callback itself (DestroyVoice from
+    /// OnBufferEnd): that call is not waited for, or it would wait on itself.
+    /// guess: XAudio2's public docs call DestroyVoice, UnregisterForCallbacks
+    /// and StopEngine invalid from a callback, all return nothing, and what
+    /// then happens is unknown; we finish them without waiting (#528).
     fn cancel(&self) {
+        let me = std::thread::current().id();
         let mut state = lock(&self.state);
         state.cancelled = true;
-        drop(self.idle.wait_while(state, |state| state.in_flight != 0));
+        drop(
+            self.idle
+                .wait_while(state, |state| state.in_flight.iter().any(|&t| t != me)),
+        );
     }
 
     fn call(&self, slot: usize, arg: Option<usize>) {
+        let me = std::thread::current().id();
         {
             let mut state = lock(&self.state);
             if state.cancelled {
                 return;
             }
-            state.in_flight += 1;
+            state.in_flight.push(me);
         }
+        let _in_flight = InFlight(self, me);
         // SAFETY: the title's callback object is valid until it is unregistered
-        // or its voice is destroyed. Both wait for active calls before returning.
+        // or its voice is destroyed. Both wait for active calls on other threads
+        // before returning; one on this thread is the title's own (#528).
         unsafe {
             let table = (self.ptr as *const *const usize).read();
             let method = table.add(slot).read();
@@ -141,11 +170,16 @@ impl Callback {
                 None => std::mem::transmute::<usize, extern "efiapi" fn(usize)>(method)(self.ptr),
             }
         }
-        let mut state = lock(&self.state);
-        state.in_flight -= 1;
-        if state.in_flight == 0 {
-            self.idle.notify_all();
-        }
+    }
+}
+
+/// Ends a processing pass, even if it unwinds.
+struct InPass<'a>(&'a Inner);
+
+impl Drop for InPass<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.callbacks).in_pass = None;
+        self.0.pass_done.notify_all();
     }
 }
 
@@ -184,9 +218,10 @@ impl Inner {
                 out.fill(0.0);
                 return;
             }
-            callbacks.in_pass = true;
+            callbacks.in_pass = Some(std::thread::current().id());
             callbacks.engines.clone()
         };
+        let _in_pass = InPass(self);
         for callback in &engines {
             callback.call(0, None); // OnProcessingPassStart
         }
@@ -216,8 +251,6 @@ impl Inner {
         for callback in &engines {
             callback.call(1, None); // OnProcessingPassEnd
         }
-        lock(&self.callbacks).in_pass = false;
-        self.pass_done.notify_all();
     }
 
     fn output_failed(&self, error: std::io::Error) {
@@ -328,7 +361,7 @@ fn new_engine(opener: Opener) -> *mut Engine {
             engines: Vec::new(),
             voices: BTreeMap::new(),
             running: true,
-            in_pass: false,
+            in_pass: None,
             device_invalidated: false,
         }),
         pass_done: Condvar::new(),
@@ -463,16 +496,17 @@ extern "efiapi" fn start_engine(this: *mut Engine) -> HRESULT {
     S_OK
 }
 
+/// From a callback during a pass, the pass it is part of is not waited for
+/// (see `Callback::cancel`, #528).
 extern "efiapi" fn stop_engine(this: *mut Engine) {
     // SAFETY: the title's object.
     let inner = &unsafe { &*this }.inner;
+    let me = std::thread::current().id();
     let mut callbacks = lock(&inner.callbacks);
     callbacks.running = false;
-    drop(
-        inner
-            .pass_done
-            .wait_while(callbacks, |callbacks| callbacks.in_pass),
-    );
+    drop(inner.pass_done.wait_while(callbacks, |callbacks| {
+        callbacks.in_pass.is_some_and(|t| t != me)
+    }));
 }
 
 extern "efiapi" fn commit_changes(_this: *mut Engine, _operation_set: u32) -> HRESULT {
@@ -1492,6 +1526,305 @@ mod tests {
         resume.send(()).unwrap();
         destroyer.join().unwrap();
         assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(engine_release(engine), 0);
+    }
+
+    /// Runs one output pass on another thread. `false` when it has not
+    /// finished after 5 s: it is then left hung with the output, so a
+    /// deadlock fails the test instead of stopping the suite.
+    fn pass_finishes() -> bool {
+        let mut render = lock(&PULL).take().expect("an open output");
+        let (done, finished) = channel();
+        std::thread::spawn(move || {
+            render(Ok(&mut [0.0; 960][..]));
+            let _ = done.send(render);
+        });
+        match finished.recv_timeout(Duration::from_secs(5)) {
+            Ok(render) => {
+                *lock(&PULL) = Some(render);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn mastering_voice(engine: *mut Engine) -> *mut Voice {
+        let mut master = std::ptr::null_mut();
+        assert_eq!(
+            create_mastering_voice(
+                engine,
+                &mut master,
+                2,
+                48_000,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0
+            ),
+            S_OK
+        );
+        master
+    }
+
+    /// The engine the engine callbacks below act on.
+    static ENGINE: AtomicPtr<Engine> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// Two output passes of a new engine with one engine callback (id 1)
+    /// whose OnProcessingPassStart is `pass_start`: what it logged in each.
+    /// `None` when a pass hung; the engine and the callback are then leaked.
+    fn passes_with_engine_callback(pass_start: usize) -> Option<[Vec<Observed>; 2]> {
+        let engine = new_engine(open_held);
+        ENGINE.store(engine, Ordering::Relaxed);
+        let log = Box::leak(Box::new(Mutex::new(Vec::new())));
+        let table = Box::leak(Box::new([
+            pass_start,
+            crate::fn_addr!(engine_pass_end),
+            crate::fn_addr!(critical_error),
+        ]));
+        let callback = Box::leak(Box::new(TestCallback::new(table, log, 1)));
+        let master = mastering_voice(engine);
+        assert_eq!(engine_register(engine, callback.ptr()), S_OK);
+        let mut passes = [Vec::new(), Vec::new()];
+        for pass in &mut passes {
+            if !pass_finishes() {
+                return None;
+            }
+            *pass = std::mem::take(&mut *lock(log));
+        }
+        destroy_voice(master);
+        engine_unregister(engine, callback.ptr());
+        assert_eq!(engine_release(engine), 0);
+        Some(passes)
+    }
+
+    #[test]
+    fn an_engine_callback_can_unregister_itself() {
+        extern "efiapi" fn unregistering_pass_start(this: usize) {
+            engine_pass_start(this);
+            engine_unregister(ENGINE.load(Ordering::Relaxed), this as *mut c_void);
+        }
+
+        let _turn = lock(&TURN);
+        let passes = passes_with_engine_callback(crate::fn_addr!(unregistering_pass_start))
+            .expect("UnregisterForCallbacks from its own callback waited for that callback");
+        assert_eq!(passes, [vec![Observed::EngineStart(1)], vec![]]);
+    }
+
+    #[test]
+    fn an_engine_callback_can_stop_the_engine() {
+        extern "efiapi" fn stopping_pass_start(this: usize) {
+            engine_pass_start(this);
+            stop_engine(ENGINE.load(Ordering::Relaxed));
+        }
+
+        let _turn = lock(&TURN);
+        let passes = passes_with_engine_callback(crate::fn_addr!(stopping_pass_start))
+            .expect("StopEngine from a callback waited for the pass that called it");
+        use Observed::*;
+        assert_eq!(passes, [vec![EngineStart(1), EngineEnd(1)], vec![]]);
+    }
+
+    /// Where `destroy_own_voice` reports the callback's id once done.
+    static DESTROYED: Mutex<Option<Sender<usize>>> = Mutex::new(None);
+
+    fn destroy_own_voice(this: usize) {
+        let cb = TestCallback::from_ptr(this);
+        destroy_voice(cb.voice.swap(std::ptr::null_mut(), Ordering::Relaxed));
+        if let Some(destroyed) = lock(&DESTROYED).as_ref() {
+            let _ = destroyed.send(cb.id);
+        }
+    }
+
+    /// A new engine with an open output and one source voice whose callback
+    /// object (id 1, leaked) has `table`; and what `destroy_own_voice` sends.
+    fn engine_with_voice(
+        table: [usize; 7],
+    ) -> (
+        *mut Engine,
+        *mut Voice,
+        &'static TestCallback<'static>,
+        Receiver<usize>,
+    ) {
+        let (destroyed, done) = channel();
+        *lock(&DESTROYED) = Some(destroyed);
+        let engine = new_engine(open_held);
+        let master = mastering_voice(engine);
+        let table = Box::leak(Box::new(table));
+        let log = Box::leak(Box::new(Mutex::new(Vec::new())));
+        let callback = Box::leak(Box::new(TestCallback::new(table, log, 1)));
+        let wave = wave(1, 48_000, 16, 1);
+        let mut voice = std::ptr::null_mut();
+        assert_eq!(
+            create_source_voice(
+                engine,
+                &mut voice,
+                wave.as_ptr(),
+                0,
+                2.0,
+                callback.ptr(),
+                std::ptr::null(),
+                std::ptr::null()
+            ),
+            S_OK
+        );
+        callback.voice.store(voice, Ordering::Relaxed);
+        (engine, master, callback, done)
+    }
+
+    /// Ends the voice's one queued buffer: OnBufferEnd on the callback thread.
+    fn flush_one_buffer(voice: *mut Voice) {
+        assert_eq!(
+            source_submit(voice, [0; 44].as_ptr(), std::ptr::null()),
+            S_OK
+        );
+        assert_eq!(source_flush(voice), S_OK);
+    }
+
+    #[test]
+    fn a_voice_callback_can_destroy_its_voice_from_a_buffer_notice() {
+        extern "efiapi" fn destroying_buffer_end(this: usize, context: usize) {
+            buffer_end(this, context);
+            destroy_own_voice(this);
+        }
+
+        let _turn = lock(&TURN);
+        let mut table = voice_callback_table();
+        table[4] = crate::fn_addr!(destroying_buffer_end);
+        let (engine, master, callback, destroyed) = engine_with_voice(table);
+        flush_one_buffer(callback.voice.load(Ordering::Relaxed));
+        assert_eq!(
+            destroyed.recv_timeout(Duration::from_secs(5)),
+            Ok(1),
+            "DestroyVoice from its own OnBufferEnd waited for that callback"
+        );
+        assert_eq!(
+            *lock(callback.log),
+            [Observed::Notice(Notice::BufferEnd, 0)]
+        );
+
+        destroy_voice(master);
+        assert_eq!(engine_release(engine), 0);
+    }
+
+    #[test]
+    fn a_voice_callback_can_destroy_its_voice_from_a_processing_pass() {
+        extern "efiapi" fn destroying_pass_start(this: usize, bytes: usize) {
+            let cb = TestCallback::from_ptr(this);
+            lock(cb.log).push(Observed::VoiceStart(cb.id, bytes));
+            destroy_own_voice(this);
+        }
+
+        let _turn = lock(&TURN);
+        let mut table = voice_callback_table();
+        table[0] = crate::fn_addr!(destroying_pass_start);
+        let (engine, master, callback, destroyed) = engine_with_voice(table);
+        assert!(
+            pass_finishes(),
+            "DestroyVoice from its own OnVoiceProcessingPassStart waited for that callback"
+        );
+        assert_eq!(destroyed.try_recv(), Ok(1));
+        let log = std::mem::take(&mut *lock(callback.log));
+        assert!(matches!(log[..], [Observed::VoiceStart(1, _)]));
+        assert!(pass_finishes());
+        assert!(lock(callback.log).is_empty());
+
+        destroy_voice(master);
+        assert_eq!(engine_release(engine), 0);
+    }
+
+    #[test]
+    fn a_voice_callback_destroying_its_voice_waits_for_its_call_on_another_thread() {
+        static BLOCK: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
+
+        extern "efiapi" fn blocked_buffer_end(_this: usize, _context: usize) {
+            if let Some((entered, resume)) = lock(&BLOCK).take() {
+                let _ = entered.send(());
+                let _ = resume.recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        extern "efiapi" fn destroying_pass_start(this: usize, _bytes: usize) {
+            if let Some(destroying) = lock(&DESTROYED).as_ref() {
+                let _ = destroying.send(0);
+            }
+            destroy_own_voice(this);
+        }
+
+        let _turn = lock(&TURN);
+        let mut table = voice_callback_table();
+        table[0] = crate::fn_addr!(destroying_pass_start);
+        table[4] = crate::fn_addr!(blocked_buffer_end);
+        let (engine, master, callback, destroyed) = engine_with_voice(table);
+        let (entered, began) = channel();
+        let (resume, wait) = channel();
+        *lock(&BLOCK) = Some((entered, wait));
+        flush_one_buffer(callback.voice.load(Ordering::Relaxed));
+        began.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // OnBufferEnd is still running on the callback thread when the
+        // pass's OnVoiceProcessingPassStart destroys the voice.
+        let mut render = lock(&PULL).take().unwrap();
+        let pass = std::thread::spawn(move || {
+            render(Ok(&mut [0.0; 960][..]));
+            render
+        });
+        assert_eq!(destroyed.recv_timeout(Duration::from_secs(2)), Ok(0));
+        let early = destroyed.recv_timeout(Duration::from_millis(50));
+        resume.send(()).unwrap();
+        assert_eq!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "DestroyVoice from a callback did not wait for that callback on another thread"
+        );
+        assert_eq!(destroyed.recv_timeout(Duration::from_secs(5)), Ok(1));
+        *lock(&PULL) = Some(pass.join().unwrap());
+
+        destroy_voice(master);
+        assert_eq!(engine_release(engine), 0);
+    }
+
+    #[test]
+    fn stopping_the_engine_waits_for_a_pass_on_another_thread() {
+        static BLOCK: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
+
+        extern "efiapi" fn blocked_pass_start(_this: usize) {
+            let (entered, resume) = lock(&BLOCK).take().unwrap();
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+
+        let _turn = lock(&TURN);
+        let engine = new_engine(open_held);
+        let master = mastering_voice(engine);
+        let log = Mutex::new(Vec::new());
+        let table = methods![blocked_pass_start, engine_pass_end, critical_error];
+        let callback = TestCallback::new(&table, &log, 1);
+        assert_eq!(engine_register(engine, callback.ptr()), S_OK);
+        let (entered, began) = channel();
+        let (resume, wait) = channel();
+        *lock(&BLOCK) = Some((entered, wait));
+        let mut render = lock(&PULL).take().unwrap();
+        let pass = std::thread::spawn(move || {
+            render(Ok(&mut [0.0; 960][..]));
+            render
+        });
+        began.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (stopped, done) = channel();
+        let ptr = engine as usize;
+        let stopper = std::thread::spawn(move || {
+            stop_engine(ptr as *mut Engine);
+            stopped.send(()).unwrap();
+        });
+        let early = done.recv_timeout(Duration::from_millis(50));
+        resume.send(()).unwrap();
+        *lock(&PULL) = Some(pass.join().unwrap());
+        stopper.join().unwrap();
+        assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(*lock(&log), [Observed::EngineEnd(1)]);
+
+        destroy_voice(master);
+        engine_unregister(engine, callback.ptr());
         assert_eq!(engine_release(engine), 0);
     }
 

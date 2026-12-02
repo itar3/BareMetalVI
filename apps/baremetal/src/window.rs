@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 // No binding crate links AppKit or GameController, so their classes would not be registered
 // without this.
 #[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
 #[link(name = "GameController", kind = "framework")]
 unsafe extern "C" {}
 
@@ -781,16 +783,16 @@ impl FrameStats {
 /// Keep this layout in sync with BMHostStats in stats_hud.m.
 #[repr(C)]
 struct HostStats {
-    ram_gb: f64,
-    vram_gb: f64,
+    footprint_gb: f64,
+    gpu_memory_gb: f64,
     cpu_percent: f64,
     gpu_percent: f64,
 }
 
 impl HostStats {
     const UNAVAILABLE: Self = Self {
-        ram_gb: f64::NAN,
-        vram_gb: f64::NAN,
+        footprint_gb: f64::NAN,
+        gpu_memory_gb: f64::NAN,
         cpu_percent: f64::NAN,
         gpu_percent: f64::NAN,
     };
@@ -836,16 +838,16 @@ fn title_text_for(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{} fps", metric(fps, 1, "")));
     let branch_suffix = if branch == "main" { String::new() } else { format!(" ({branch})") };
-    let vram = if prewarm.is_some() {
+    let gpu_memory = if prewarm.is_some() {
         String::new()
     } else {
-        format!(" / VRAM {}", metric(host.vram_gb, 1, " GB"))
+        format!(" (GPU {})", metric(host.gpu_memory_gb, 1, ""))
     };
     format!(
-        "{name} | {commit}{branch_suffix} | {model} | {activity} | {} avg / {} worst | RAM {}{vram} | CPU {} / GPU {}",
+        "{name} | {commit}{branch_suffix} | {model} | {activity} | {} avg / {} worst | Mem {}{gpu_memory} | CPU {} / GPU {}",
         metric(avg_ms, 1, " ms"),
         metric(worst_ms, 1, " ms"),
-        metric(host.ram_gb, 1, " GB"),
+        metric(host.footprint_gb, 1, " GB"),
         metric(host.cpu_percent, 0, "%"),
         metric(host.gpu_percent, 0, "%"),
     )
@@ -1306,21 +1308,24 @@ mod tests {
     fn title_shows_build_console_and_live_stats() {
         use baremetal_hle::console::Console;
         let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
-        let host = HostStats { ram_gb: 12.3, vram_gb: 4.6, cpu_percent: 31.0, gpu_percent: 72.0 };
+        let host = HostStats { footprint_gb: 12.3, gpu_memory_gb: 4.6, cpu_percent: 31.0, gpu_percent: 72.0 };
         let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, Some(&frame), &host, None);
         assert_eq!(title.split(" | ").nth(1), Some("41d6563"));
         assert_eq!(
             title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame), &host, None),
-            "baremetal | 41d6563 (feat/hud) | Series S | 30.0 fps | 33.3 ms avg / 50.0 ms worst | RAM 12.3 GB / VRAM 4.6 GB | CPU 31% / GPU 72%"
+            "baremetal | 41d6563 (feat/hud) | Series S | 30.0 fps | 33.3 ms avg / 50.0 ms worst | Mem 12.3 GB (GPU 4.6) | CPU 31% / GPU 72%"
         );
         assert_eq!(
             title_text_for("baremetal", "unknown", "detached", Console::SeriesX, None, &HostStats::UNAVAILABLE, None),
-            "baremetal | unknown (detached) | Series X | — fps | — avg / — worst | RAM — / VRAM — | CPU — / GPU —"
+            "baremetal | unknown (detached) | Series X | — fps | — avg / — worst | Mem — (GPU —) | CPU — / GPU —"
         );
+        let missing_gpu = HostStats { footprint_gb: 12.3, ..HostStats::UNAVAILABLE };
+        let title = title_text_for("baremetal", "41d6563", "main", Console::SeriesS, None, &missing_gpu, None);
+        assert_eq!(title.split(" | ").nth(5), Some("Mem 12.3 GB (GPU —)"));
         let stalled = FrameSample { fps: Some(0.0), worst_ms: 0.0 };
         assert_eq!(
             title_text_for("baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&stalled), &host, None),
-            "baremetal | 41d6563 (feat/hud) | Series S | 0.0 fps | — avg / — worst | RAM 12.3 GB / VRAM 4.6 GB | CPU 31% / GPU 72%"
+            "baremetal | 41d6563 (feat/hud) | Series S | 0.0 fps | — avg / — worst | Mem 12.3 GB (GPU 4.6) | CPU 31% / GPU 72%"
         );
     }
 
@@ -1328,7 +1333,7 @@ mod tests {
     fn title_replaces_fps_with_prewarm_progress() {
         use baremetal_hle::console::Console;
         let frame = FrameSample { fps: Some(30.0), worst_ms: 50.0 };
-        let host = HostStats { ram_gb: 12.3, vram_gb: 4.6, ..HostStats::UNAVAILABLE };
+        let host = HostStats { footprint_gb: 12.3, gpu_memory_gb: 4.6, ..HostStats::UNAVAILABLE };
         for progress in ["Preparing shaders: 1 / 4", "Compiling compute pipelines: 1 / 2"] {
             let title = title_text_for(
                 "baremetal", "41d6563", "feat/hud", Console::SeriesS, Some(&frame),
@@ -1336,8 +1341,7 @@ mod tests {
             );
             assert_eq!(title.split(" | ").nth(3), Some(progress));
             assert!(title.contains("33.3 ms avg / 50.0 ms worst"));
-            assert_eq!(title.split(" | ").nth(5), Some("RAM 12.3 GB"));
-            assert!(!title.contains("VRAM"));
+            assert_eq!(title.split(" | ").nth(5), Some("Mem 12.3 GB"));
         }
     }
 

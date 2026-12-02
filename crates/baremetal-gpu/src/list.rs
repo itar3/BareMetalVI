@@ -713,7 +713,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let elide = *ELIDE.get_or_init(|| baremetal_core::switches::BARRIER_LEGACY_READ_ONLY.on());
         // SAFETY: the title passes `count` barriers.
         let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        if slice.iter().any(|b| native_barrier_orders(b, elide)) {
+        let kept = slice.iter().any(|b| native_barrier_orders(b, elide));
+        if crate::native::pass_on() {
+            crate::native::glue::pass_note_barrier(this, &describe_barriers(slice, kept));
+        }
+        if kept {
             crate::native::glue::barrier(this);
         }
     }
@@ -752,6 +756,25 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
     }
     0
+}
+
+/// `ResourceBarrier` as the pass trace writes it: each barrier's kind (`t` transition with its
+/// states, `alias`, `uav`), flags and resource (0 for all), and whether the host orders on it.
+#[cfg(target_os = "macos")]
+fn describe_barriers(barriers: &[Barrier], kept: bool) -> String {
+    let each: Vec<String> = barriers
+        .iter()
+        .map(|b| {
+            let what = match b.kind {
+                0 => format!("t{:#x}>{:#x}", b.second >> 32, b.last as u32),
+                1 => "alias".into(),
+                2 => "uav".into(),
+                k => format!("k{k}"),
+            };
+            format!("{what}:f{}:{:#x}", b.flags, b.first as usize)
+        })
+        .collect();
+    format!("api=ResourceBarrier kept={kept} b=[{}]", each.join(" "))
 }
 
 /// Moves a title texture's host copy to `state` in the list, if needed.
@@ -1542,6 +1565,10 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// compute dispatches in a pass run concurrently up to a barrier) they record
 /// a barrier.
 extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(target_os = "macos")]
+    if crate::native::pass_on() {
+        crate::native::glue::pass_note_barrier(this, &format!("api=Sync kept=true flags={_flags:#x} control={_control:#x}"));
+    }
     #[cfg(target_os = "macos")]
     crate::native::glue::barrier(this);
     #[cfg(not(target_os = "macos"))]
@@ -2370,6 +2397,46 @@ const _: () = assert!(size_of::<BarrierGroup>() == 16);
 #[cfg(target_os = "macos")]
 const _: () = assert!(size_of::<TextureBarrier>() == 64);
 
+/// `Barrier` as the pass trace writes it: each group's kind (`global`, `texture`, `buffer`) and
+/// each barrier's sync and access before and after (texture: layouts too) and resource, and
+/// whether the host orders on it.
+#[cfg(target_os = "macos")]
+fn describe_groups(groups: &[BarrierGroup], orders: bool) -> String {
+    let mut out = format!("api=Barrier kept={orders} g=[");
+    for g in groups {
+        let (name, stride) = match g.kind {
+            0 => ("global", 16),
+            1 => ("texture", 64),
+            2 => ("buffer", 40),
+            _ => ("other", 0),
+        };
+        out.push_str(&format!("{name}:{}{{", g.count));
+        for i in 0..if stride == 0 || g.barriers.is_null() { 0 } else { g.count as usize } {
+            // SAFETY: the title passes `g.count` barriers of the group's size; each starts with
+            // four u32 (sync and access before and after), a texture's layouts follow them, and
+            // a buffer's or texture's resource is at 16 or 24.
+            let (w, layouts, res) = unsafe {
+                let b = g.barriers.add(i * stride);
+                let w: [u32; 4] = std::ptr::read_unaligned(b.cast());
+                let (layouts, res) = match g.kind {
+                    1 => (Some(std::ptr::read_unaligned(b.add(16).cast::<[u32; 2]>())), std::ptr::read_unaligned(b.add(24).cast::<usize>())),
+                    2 => (None, std::ptr::read_unaligned(b.add(16).cast::<usize>())),
+                    _ => (None, 0),
+                };
+                (w, layouts, res)
+            };
+            out.push_str(&format!("s{:#x}>{:#x} a{:#x}>{:#x}", w[0], w[1], w[2], w[3]));
+            if let Some([before, after]) = layouts {
+                out.push_str(&format!(" l{before:#x}>{after:#x}"));
+            }
+            out.push_str(&format!(" {res:#x};"));
+        }
+        out.push_str("} ");
+    }
+    out.push(']');
+    out
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -2409,6 +2476,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                 }
                 _ => orders = true,
             }
+        }
+        if crate::native::pass_on() {
+            crate::native::glue::pass_note_barrier(this, &describe_groups(groups, orders));
         }
         if orders {
             crate::native::glue::barrier(this);
@@ -3192,5 +3262,30 @@ mod tests {
         if let Some(msg) = failure {
             panic!("{msg}");
         }
+    }
+
+    /// The pass trace's `kind=title-barrier` line says which title barrier was called, on what,
+    /// and whether the host kept it (#329: is there a barrier between two dispatches?).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_pass_trace_describes_each_title_barrier_and_whether_it_is_kept() {
+        let uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
+        let begin = Barrier { kind: 0, flags: 1, first: 0x1000 as This, second: 0x8 << 32, last: 0x800 };
+        assert_eq!(
+            describe_barriers(&[uav, begin], true),
+            "api=ResourceBarrier kept=true b=[uav:f0:0x0 t0x8>0x800:f1:0x1000]"
+        );
+        let mut buffer = [0u8; 40];
+        buffer[..16].copy_from_slice(&[0x10u32, 0x10, 0x8, 0x8].map(u32::to_le_bytes).concat());
+        buffer[16..24].copy_from_slice(&0x2000usize.to_le_bytes());
+        let global = [0u32, 0x10, 0, 0x8];
+        let groups = [
+            BarrierGroup { kind: 2, count: 1, barriers: buffer.as_ptr() },
+            BarrierGroup { kind: 0, count: 1, barriers: global.as_ptr().cast() },
+        ];
+        assert_eq!(
+            describe_groups(&groups, true),
+            "api=Barrier kept=true g=[buffer:1{s0x10>0x10 a0x8>0x8 0x2000;} global:1{s0x0>0x10 a0x0>0x8 0x0;} ]"
+        );
     }
 }

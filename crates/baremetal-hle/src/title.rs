@@ -6,9 +6,8 @@
 //! * [`expose`]: an object (first word = method table) is being handed to
 //!   the title. On macOS x86-64 its table word is replaced by a bridged copy
 //!   (every slot a bridge stub). `this` stays the object's address, so our
-//!   methods find their state as before; the cost is that Rust code must
-//!   not call the object's methods through the table word afterwards (ours
-//!   never does outside tests, which never expose).
+//!   methods find their state as before. Rust unit tests that call methods
+//!   directly through their tables run without a mapped title.
 //! * [`call`]: calls a callback pointer the title gave us. If it points into
 //!   a mapped title image it goes through `call_win64`; a function of ours
 //!   (a Rust callback, as tests and internal completions use) is called
@@ -23,17 +22,11 @@
 /// slots, a table the title can call. Idempotent.
 ///
 /// # Safety
-/// `this` is a live object of ours, writable, with such a first word.
+/// `this` is a live object of ours whose first word is such a table pointer, kept in an
+/// `AtomicPtr` (or inside an `UnsafeCell`): the store goes through a shared pointer and may race
+/// other threads' reads.
 #[inline]
 pub unsafe fn expose<T>(this: *const T, len: usize, area: &'static str) -> *const T {
-    // Unit tests call our methods straight through the object's table. One test maps an image
-    // (`kernel::tests::native_module_paths_main_exports_dbghelp_and_callers`), and while it is
-    // mapped the objects that tests running beside it make would get a bridged table, whose
-    // stubs crash when a test calls them directly (#148).
-    if cfg!(test) {
-        let _ = (len, area);
-        return this;
-    }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     // SAFETY: forwarded.
     unsafe {
@@ -638,9 +631,9 @@ pub mod arm64 {
         if !baremetal_rt::is_loaded() {
             return;
         }
-        // SAFETY: the caller's word, an `AtomicPtr` by contract. The GPU crate's `Object` and
-        // `xgameruntime::Object` keep it so; GameInput's objects, XG's computer and the ACP do not
-        // yet (a `&'static` table: #657).
+        // SAFETY: the caller's word is an `AtomicPtr<*const ()>` by contract (all exposed objects:
+        // `baremetal_gpu::object::Object`, `xgameruntime::Object`, GameInput's `Object`/`Device`/
+        // `Reading`, `xg::Computer` and `audio::Acp`).
         let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
         let raw = word.load(Ordering::Acquire).cast_const();
         if is_bridged(raw) {
@@ -762,29 +755,27 @@ pub mod arm64 {
 
 #[cfg(test)]
 mod tests {
-    /// An object keeps its own table while another test has an image mapped: unit tests call
-    /// methods straight through it, and a bridge stub called that way crashes (#148).
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    /// Before loading a title, an object keeps the host table that Rust callers use directly.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn objects_keep_their_table_while_a_test_maps_an_image() {
-        use baremetal_loader::native::seh::unwind;
+    fn objects_keep_their_table_without_a_loaded_title() {
+        use std::sync::atomic::{AtomicPtr, Ordering};
+
         type Method = extern "system" fn(*const Object) -> u32;
         #[repr(C)]
         struct Object {
-            table: *const [Method; 1],
+            table: AtomicPtr<[Method; 1]>,
         }
         extern "system" fn answer(_: *const Object) -> u32 {
             42
         }
         static TABLE: [Method; 1] = [answer];
-        let image = vec![0u8; 0x1000];
-        unwind::add_image(image.as_ptr() as usize, image.len(), None);
-        let mut object = Object { table: &TABLE };
-        // SAFETY: a live, writable object whose first word is a one-slot table.
-        unsafe { super::expose((&raw mut object).cast_const(), 1, "test object") };
-        unwind::remove_image(image.as_ptr() as usize);
-        assert!(std::ptr::eq(object.table, &TABLE), "the table was swapped for a bridged copy");
-        // SAFETY: the table's one method, called as a test calls it.
-        assert_eq!(unsafe { (*object.table)[0] }(&object), 42);
+        let object = Object { table: AtomicPtr::new(std::ptr::from_ref(&TABLE).cast_mut()) };
+        // SAFETY: the live object starts with an AtomicPtr to the one-slot method table.
+        unsafe { super::expose(&raw const object, 1, "test object") };
+        let table = object.table.load(Ordering::Acquire);
+        assert!(std::ptr::eq(table, &TABLE), "the host table must be kept before loading a title");
+        // SAFETY: the pointer matches the live one-slot host table.
+        assert_eq!(unsafe { (*table)[0] }(&object), 42);
     }
 }

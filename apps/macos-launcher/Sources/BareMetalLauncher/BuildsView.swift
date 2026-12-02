@@ -17,44 +17,67 @@ struct BuildsView: View {
         @Bindable var settings = model.settings
         let store = model.builds
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Card(title: "Source") {
-                    PathRow(title: "Repository", symbol: "folder.badge.gearshape", path: settings.repository.path,
-                            placeholder: "", choose: {
-                                if let url = Panels.chooseFolder(message: "Choose your clone of the repository.") {
-                                    settings.data.repository = url.path
-                                    Task { await model.refreshBuilds() }
-                                }
-                            })
-                    PathRow(title: "New worktrees go to", symbol: "square.stack.3d.down.right", path: settings.worktreeRoot.path,
-                            placeholder: "", choose: {
-                                if let url = Panels.chooseFolder(message: "Choose where branch and pull request worktrees are made.") {
-                                    settings.data.worktreeRoot = url.path
-                                }
-                            })
+            VStack(alignment: .leading, spacing: 20) {
+                SettingsSection("Source") {
+                    PathRow(
+                        title: "Repository",
+                        symbol: "folder.badge.gearshape",
+                        path: settings.repository.path,
+                        placeholder: "",
+                        choose: {
+                            if let url = Panels.chooseFolder(message: "Choose your clone of the repository.") {
+                                settings.data.repository = url.path
+                                Task { await model.refreshBuilds() }
+                            }
+                        }
+                    )
+                    Hairline()
+                    PathRow(
+                        title: "New worktrees go to",
+                        symbol: "square.stack.3d.down.right",
+                        path: settings.worktreeRoot.path,
+                        placeholder: "",
+                        choose: {
+                            if let url = Panels.chooseFolder(message: "Choose where branch and pull request worktrees are made.") {
+                                settings.data.worktreeRoot = url.path
+                            }
+                        }
+                    )
                     if let message = store.message {
-                        Label(message, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                        Hairline()
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
                 }
 
-                Card(title: "Build something") {
-                    HStack {
+                SettingsSection("Build a checkout") {
+                    HStack(spacing: 10) {
                         Picker("Source", selection: $sourceKind) {
                             ForEach(SourceKind.allCases) { Text($0.rawValue).tag($0) }
                         }
-                        .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 380)
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .fixedSize()
                         Spacer()
                         Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload(force: true) } }
                             .disabled(store.loading)
                     }
-                    TextField("Search", text: $query).textFieldStyle(.roundedBorder)
-                    sourceList.scrollContentBackground(.hidden).frame(height: 160)
+
+                    TextField("Filter by name, number, or author", text: $query)
+                        .textFieldStyle(.roundedBorder)
+
+                    sourceList
+                        .scrollContentBackground(.hidden)
+                        .frame(height: 172)
+
                     HStack(spacing: 12) {
                         Picker("Build for", selection: $runtime) {
                             ForEach(Runtime.allCases) { Text($0.title).tag($0) }
                         }
-                        .frame(maxWidth: 320)
+                        .fixedSize()
                         Stepper("Jobs: \(settings.data.buildJobs)", value: $settings.data.buildJobs, in: 1...12)
+                            .monospacedDigit()
                             .help("cargo -j; builds run under nice -n 15")
                         Spacer()
                         if store.job != nil {
@@ -64,19 +87,29 @@ struct BuildsView: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(store.job != nil || currentSource == nil)
                     }
+
                     if runtime == .arm64 {
                         Text("arm64 first lifts the title from your game folder into the launcher's own folder (about 40 minutes the first time, then incremental), then builds the native host.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    if store.job != nil || !store.jobLog.isEmpty { progress }
+
+                    if store.job != nil || !store.jobLog.isEmpty {
+                        Hairline()
+                        progress
+                    }
                 }
 
-                Card(title: "Builds on this Mac") {
-                    Toggle("Also show worktrees with nothing built", isOn: $showAllWorktrees).font(.caption)
+                SettingsSection("Builds on this Mac", padding: 0) {
+                    Toggle("Also show unbuilt worktrees", isOn: $showAllWorktrees)
+                        .font(.caption)
+                        .toggleStyle(.checkbox)
+                } content: {
                     buildTable
                 }
             }
-            .padding(18)
+            .padding(22)
         }
         .task { await reload() }
         .onChange(of: sourceKind) { selection = nil; Task { await reload() } }
@@ -103,8 +136,14 @@ struct BuildsView: View {
     private func startBuild() {
         guard let source = currentSource else { return }
         let settings = model.settings
-        model.builds.build(source, runtime: runtime, repository: settings.repository, worktreeRoot: settings.worktreeRoot,
-                           gameFolder: settings.gameFolder, jobs: settings.data.buildJobs) {
+        model.builds.build(
+            source,
+            runtime: runtime,
+            repository: settings.repository,
+            worktreeRoot: settings.worktreeRoot,
+            gameFolder: settings.gameFolder,
+            jobs: settings.data.buildJobs
+        ) {
             model.loadSwitches()
         }
     }
@@ -114,35 +153,56 @@ struct BuildsView: View {
         let store = model.builds
         switch sourceKind {
         case .branch:
-            ThemedList(items: store.branches.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.subject.localizedCaseInsensitiveContains(query) },
-                       selection: $selection) { branch in
+            ThemedList(
+                items: store.branches.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.subject.localizedCaseInsensitiveContains(query) },
+                selection: $selection,
+                bordered: true
+            ) { branch in
                 SourceRow(title: branch.name, detail: branch.subject, trailing: branch.date)
             }
-            .overlay { if store.loading && store.branches.isEmpty { ProgressView() } }
+            .overlay { if store.loading && store.branches.isEmpty { ProgressView().controlSize(.small) } }
         case .pullRequest:
-            ThemedList(items: store.pullRequests.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || "\($0.number)".contains(query) || $0.author.login.localizedCaseInsensitiveContains(query) },
-                       selection: Binding(get: { selection.flatMap(Int.init) }, set: { selection = $0.map(String.init) })) { pr in
-                SourceRow(title: "#\(pr.number) \(pr.title)", detail: "\(pr.author.login) · \(pr.headRefName)\(pr.isDraft ? " · draft" : "")",
-                          trailing: String(pr.updatedAt.prefix(10)))
+            ThemedList(
+                items: store.pullRequests.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || "\($0.number)".contains(query) || $0.author.login.localizedCaseInsensitiveContains(query) },
+                selection: Binding(get: { selection.flatMap(Int.init) }, set: { selection = $0.map(String.init) }),
+                bordered: true
+            ) { pr in
+                SourceRow(
+                    title: "#\(pr.number) \(pr.title)",
+                    detail: "\(pr.author.login)   \(pr.headRefName)",
+                    badge: pr.isDraft ? "Draft" : nil,
+                    trailing: String(pr.updatedAt.prefix(10))
+                )
             }
-            .overlay { if store.loading && store.pullRequests.isEmpty { ProgressView() } }
+            .overlay { if store.loading && store.pullRequests.isEmpty { ProgressView().controlSize(.small) } }
         case .worktree:
-            ThemedList(items: store.builds.filter { query.isEmpty || $0.label.localizedCaseInsensitiveContains(query) || $0.subject.localizedCaseInsensitiveContains(query) },
-                       selection: $selection) { build in
-                SourceRow(title: build.label, detail: "\(build.commit) \(build.subject)", trailing: build.isBuilt ? "built" : "")
+            ThemedList(
+                items: store.builds.filter { query.isEmpty || $0.label.localizedCaseInsensitiveContains(query) || $0.subject.localizedCaseInsensitiveContains(query) },
+                selection: $selection,
+                bordered: true
+            ) { build in
+                SourceRow(
+                    title: build.label,
+                    detail: build.subject,
+                    badge: build.commit,
+                    trailing: build.isBuilt ? "Built" : ""
+                )
             }
         }
     }
 
     private var progress: some View {
         let store = model.builds
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 if store.job != nil { ProgressView().controlSize(.small) }
-                Text(store.job ?? store.jobStep).font(.callout.weight(.medium))
+                Text(store.job ?? store.jobStep).font(.system(size: 13, weight: .medium))
                 Spacer()
                 if store.compiled > 0 {
-                    Text("\(store.compiled) crates compiled").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    Text("\(store.compiled) crates compiled")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
             }
             if store.job != nil {
@@ -152,7 +212,7 @@ struct BuildsView: View {
                         .help("Approximate: crates compiled against the crates in Cargo.lock")
                 }
             } else if store.jobFailed {
-                Label(store.jobStep, systemImage: "xmark.octagon").foregroundStyle(.red).font(.caption)
+                Label(store.jobStep, systemImage: "xmark.octagon.fill").foregroundStyle(.red).font(.caption)
             }
             LogView(lines: store.jobLog, minHeight: 160)
         }
@@ -162,53 +222,74 @@ struct BuildsView: View {
         let rows = showAllWorktrees ? model.builds.builds : model.builds.builtBuilds
         return Table(rows) {
             TableColumn("Checkout") { build in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(build.label).lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(build.label).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
                     Text(build.subject).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             .width(min: 220, ideal: 320)
             TableColumn("Commit") { build in
-                Text(build.commit).font(.caption.monospaced())
+                MonoBadge(text: build.commit)
             }
-            .width(70)
+            .width(82)
             TableColumn("Built") { build in
-                Text(build.lastBuilt?.shortText ?? "–").font(.caption).monospacedDigit()
+                Text(build.lastBuilt?.shortText ?? "–").font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
             .width(min: 110, ideal: 130)
             TableColumn("Runtimes") { build in RuntimeBadges(build: build) }
-                .width(min: 110, ideal: 120)
+                .width(min: 112, ideal: 124)
             TableColumn("") { build in
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Button("Use", systemImage: "checkmark.circle") {
                         model.settings.data.selectedBuild = build.id
                         model.settingsPage = nil
                     }
-                    .labelStyle(.iconOnly).help("Use this build").disabled(!build.isBuilt)
+                    .labelStyle(.iconOnly)
+                    .help("Use this build")
+                    .disabled(!build.isBuilt)
                     Button("Show", systemImage: "folder") { Panels.reveal(build.path) }
-                        .labelStyle(.iconOnly).help("Show in Finder")
+                        .labelStyle(.iconOnly)
+                        .help("Show in Finder")
                 }
                 .buttonStyle(.borderless)
             }
             .width(56)
         }
+        .scrollContentBackground(.hidden)
         .frame(minHeight: 220)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
 struct SourceRow: View {
     var title: String
     var detail: String
+    var badge: String? = nil
     var trailing: String
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).lineLimit(1)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                    if let badge {
+                        MonoBadge(text: badge)
+                    }
+                }
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Spacer()
-            Text(trailing).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            Spacer(minLength: 8)
+            if !trailing.isEmpty {
+                Text(trailing)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
         }
     }
 }

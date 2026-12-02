@@ -1,33 +1,128 @@
 import AppKit
 import Foundation
 
-/// The home screen's art and title, read at run time from the tester's own game folder: the
-/// title's package config names its splash image, square logos and display name. Nothing of it is
-/// copied anywhere; the repository holds none of it.
+/// The home screen's title metadata and backdrop artwork, read at run time from the tester's own
+/// game folder or custom background picture. Nothing of the game is copied anywhere; the
+/// repository holds none of it.
 struct GameArt: Equatable {
     var background: NSImage?
+    var customBackgroundFailed = false
     var logo: NSImage?
     var displayName: String?
     var backgroundColor: NSColor?
 
     static let empty = GameArt()
 
-    /// Reads `MicrosoftGame.config` (any case) for its ShellVisuals entry. Runs off the main
-    /// thread: a game folder in Downloads waits on macOS's permission prompt the first time.
-    static func load(gameFolder: URL?, fallbackImage: URL?) async -> GameArt {
-        await Task.detached(priority: .userInitiated) {
-            var art = GameArt()
+    private struct RawArt {
+        var backgroundData: Data?
+        var customBackgroundRequested = false
+        var logoData: Data?
+        var displayName: String?
+        var backgroundColorHex: String?
+    }
+
+    /// Reads `MicrosoftGame.config` (any case) for display name and logo, and loads the backdrop
+    /// selected by `style`:
+    /// - `.gameSplash`: `xbs_splash.png` in the game folder (else `SplashScreenImage` from config),
+    ///   falling back to the theme gradient when unavailable.
+    /// - `.gradient`: `background` stays `nil` so the stage draws the theme's top-to-bottom gradient.
+    /// - `.custom`: loads `customImage` (setting `customBackgroundFailed` if unreadable).
+    /// All disk I/O runs off the main thread so protected folders never block the UI.
+    @MainActor
+    static func load(gameFolder: URL?, style: BackdropStyle, customImage: URL?) async -> GameArt {
+        let raw = await Task.detached(priority: .userInitiated) { () -> RawArt in
+            var result = RawArt()
+            var configSplash: String?
             if let gameFolder, let visuals = shellVisuals(in: gameFolder) {
-                art.displayName = visuals["DefaultDisplayName"]
-                if let file = visuals["SplashScreenImage"] { art.background = image(gameFolder, file) }
-                for key in ["Square480x480Logo", "Square150x150Logo", "StoreLogo"] where art.logo == nil {
-                    if let file = visuals[key] { art.logo = image(gameFolder, file) }
+                result.displayName = visuals["DefaultDisplayName"]
+                configSplash = visuals["SplashScreenImage"]
+                for key in ["Square480x480Logo", "Square150x150Logo", "StoreLogo"] where result.logoData == nil {
+                    if let file = visuals[key] {
+                        result.logoData = imageData(gameFolder, file)
+                    }
                 }
-                art.backgroundColor = visuals["BackgroundColor"].flatMap(color)
+                result.backgroundColorHex = visuals["BackgroundColor"]
             }
-            if art.background == nil, let fallbackImage { art.background = NSImage(contentsOf: fallbackImage) }
-            return art
+
+            switch style {
+            case .gameSplash:
+                if let gameFolder {
+                    result.backgroundData = findGameSplash(in: gameFolder, configSplash: configSplash)
+                }
+            case .gradient:
+                break
+            case .custom:
+                if let customImage {
+                    result.customBackgroundRequested = true
+                    result.backgroundData = try? Data(contentsOf: customImage)
+                }
+            }
+            return result
         }.value
+
+        var art = GameArt()
+        art.displayName = raw.displayName
+        art.logo = raw.logoData.flatMap(decodeImage)
+        art.backgroundColor = raw.backgroundColorHex.flatMap(color)
+
+        if let decoded = raw.backgroundData.flatMap(decodeImage) {
+            art.background = decoded
+        } else if raw.customBackgroundRequested {
+            art.customBackgroundFailed = true
+        }
+        return art
+    }
+
+    private static func decodeImage(_ data: Data) -> NSImage? {
+        guard let image = NSImage(data: data),
+              image.isValid,
+              image.size.width > 0,
+              image.size.height > 0 else { return nil }
+        return image
+    }
+
+    /// Finds `xbs_splash.png` (case-insensitive) in the game folder root, immediate subfolders, or
+    /// the folder of `SplashScreenImage`; falls back to `SplashScreenImage` from config.
+    private static func findGameSplash(in folder: URL, configSplash: String?) -> Data? {
+        let rootPath = folder.standardizedFileURL.path
+        var candidateDirs = [folder]
+        if let configSplash {
+            let configDir = folder
+                .appendingPathComponent(configSplash.replacingOccurrences(of: "\\", with: "/"))
+                .standardizedFileURL
+                .deletingLastPathComponent()
+            if configDir.path == rootPath || configDir.path.hasPrefix(rootPath + "/") {
+                candidateDirs.append(configDir)
+            }
+        }
+        if let topEntries = try? FileManager.default.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in topEntries {
+                if entry.lastPathComponent.lowercased() == "xbs_splash.png",
+                   let data = try? Data(contentsOf: entry) {
+                    return data
+                }
+                if (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    candidateDirs.append(entry)
+                }
+            }
+        }
+        var seen: Set<String> = []
+        for dir in candidateDirs where seen.insert(dir.standardizedFileURL.path).inserted {
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path),
+                  let match = names.first(where: { $0.lowercased() == "xbs_splash.png" }) else { continue }
+            let url = dir.appendingPathComponent(match).standardizedFileURL
+            if url.path.hasPrefix(rootPath + "/"), let data = try? Data(contentsOf: url) {
+                return data
+            }
+        }
+        if let configSplash, let data = imageData(folder, configSplash) {
+            return data
+        }
+        return nil
     }
 
     private static func shellVisuals(in folder: URL) -> [String: String]? {
@@ -46,11 +141,11 @@ struct GameArt: Equatable {
         return attributes
     }
 
-    /// An image the config names, only from inside the game folder.
-    private static func image(_ folder: URL, _ relative: String) -> NSImage? {
+    /// Reads an image named by the config, strictly from inside the game folder.
+    private static func imageData(_ folder: URL, _ relative: String) -> Data? {
         let url = folder.appendingPathComponent(relative.replacingOccurrences(of: "\\", with: "/")).standardizedFileURL
         guard url.path.hasPrefix(folder.standardizedFileURL.path + "/") else { return nil }
-        return NSImage(contentsOf: url)
+        return try? Data(contentsOf: url)
     }
 
     private static func color(_ hex: String) -> NSColor? {

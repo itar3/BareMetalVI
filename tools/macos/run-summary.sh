@@ -35,6 +35,7 @@ function kvnum(s, k,   p) {
 }
 BEGIN {
   ab_terms = split("wall lock_held lock_wait timer_pump sync_probe sync_prepare safe_read mirror prep execute build enc_compute enc_render present gpu_span", ab_keys)
+  ab_unions = split("union_wall cpu_union gpu_union cpu_gpu_overlap", ab_union_keys)
 }
 function ab_value(line, key,   re) {
   re = " " key "=[0-9]+([.][0-9]+)?"
@@ -53,7 +54,16 @@ function ab_sort(a, lo, hi,   i, j, pivot, tmp) {
   if (lo < j) ab_sort(a, lo, j)
   if (i < hi) ab_sort(a, i, hi)
 }
-function ab_report(   p, i, j, n, key, a, median, p5, k) {
+function ab_values(p, key, a,   j, n) {
+  n = ab_n[p, key]
+  for (j = 1; j <= n; j++) a[j] = ab_data[p, key, j]
+  if (n > 1) ab_sort(a, 1, n)
+  return n
+}
+function ab_median(a, n) {
+  return (a[int((n + 1) / 2)] + a[int(n / 2) + 1]) / 2
+}
+function ab_report(   p, i, n, key, a, median, p5, k, windows) {
   if (!ab_phases) return
   print "-- A/B phases (first 5s excluded from each phase)"
   for (i = 1; i <= ab_phases; i++) {
@@ -63,21 +73,29 @@ function ab_report(   p, i, j, n, key, a, median, p5, k) {
     if (!n) { print "    no settled frames"; continue }
     for (k = 1; k <= ab_terms; k++) {
       key = ab_keys[k]
-      n = ab_n[p, key]
+      n = ab_values(p, key, a)
       if (!n) continue
-      for (j = 1; j <= n; j++) a[j] = ab_data[p, key, j]
-      if (n > 1) ab_sort(a, 1, n)
-      median = (a[int((n + 1) / 2)] + a[int(n / 2) + 1]) / 2
+      median = ab_median(a, n)
       if (key == "wall") {
         # Nearest-rank fifth percentile of per-frame FPS, the inverse of sorted wall times.
         p5 = 1000 / a[n - int((n + 19) / 20) + 1]
-        printf "    %d frames, measured wall %.3fs, median frame %.2fms, median FPS %.2f, p5 FPS %.2f\n", n, ab_wall[p] / 1000, median, 1000 / median, p5
+        printf "    %d frames, measured wall %.3fs, median frame %.2fms, median FPS %.2f, p5 FPS %.2f, presents/s %.2f\n", n, ab_wall[p] / 1000, median, 1000 / median, p5, 1000 * n / ab_wall[p]
         printf "    median terms (ms):"
       } else {
         printf " %s=%.2f", key, median
       }
     }
     print ""
+    if (ab_union_seen[p]) {
+      windows = ab_n[p, "union_wall"] + 0
+      printf "    complete clock windows %d / %d settled frames (%d incomplete):", windows, ab_n[p, "wall"], ab_union_seen[p] - windows
+      for (k = 1; k <= ab_unions; k++) {
+        key = ab_union_keys[k]
+        n = ab_values(p, key, a)
+        if (n) printf " %s=%.2f", key, ab_median(a, n)
+      }
+      print ""
+    }
   }
   print ""
 }
@@ -100,6 +118,20 @@ function ab_report(   p, i, j, n, key, a, median, p5, k) {
         abkey = ab_keys[abk]
         abv = ab_value(line, abkey)
         if (abv != "") ab_data[abp, abkey, ++ab_n[abp, abkey]] = abv
+      }
+    }
+  }
+  if (mode != "kv" && line ~ /frame time: wall=.* union_settled=1( |$)/) {
+    # Clock fields belong to the earlier window, which can be in a different phase.
+    abp = kvnum(line, "union_phase")
+    if (abp > 0) {
+      ab_union_seen[abp]++
+      if (kvnum(line, "gpu_union_complete") == 1) {
+        for (abk = 1; abk <= ab_unions; abk++) {
+          abkey = ab_union_keys[abk]
+          abv = ab_value(line, abkey)
+          if (abv != "") ab_data[abp, abkey, ++ab_n[abp, abkey]] = abv
+        }
       }
     }
   }
@@ -584,9 +616,9 @@ baremetal_metal::frame_time: frame time: wall=800.0 ab_phase=1 ab_settled=0 prep
 baremetal_metal::frame_time: frame time: wall=50.0 ab_phase=1 ab_settled=1 prep=2.0
 baremetal_metal::frame_time: frame time: wall=20.0 ab_phase=1 ab_settled=1 prep=0.0
 baremetal_gpu::native::ab: ab phase 2: BAREMETAL_PLAIN_READS=1
-baremetal_metal::frame_time: frame time: wall=100.0 ab_phase=2 ab_settled=1 prep=4.0
+baremetal_metal::frame_time: frame time: wall=100.0 ab_phase=2 ab_settled=1 prep=4.0 union_lag=2 union_wall=50.0 cpu_union=32.0 gpu_union=24.0 cpu_gpu_overlap=9.0 gpu_union_complete=1 union_phase=1 union_settled=1
 baremetal_gpu::native::ab: ab phase 3: BAREMETAL_PLAIN_READS=0
-baremetal_metal::frame_time: frame time: wall=900.0 ab_phase=3 ab_settled=0 prep=900.0
+baremetal_metal::frame_time: frame time: wall=900.0 ab_phase=3 ab_settled=0 prep=900.0 union_lag=2 union_wall=20.0 cpu_union=9.0 gpu_union=1.0 cpu_gpu_overlap=0.0 gpu_union_complete=0 union_phase=1 union_settled=1
 LOG
   out=$(summarise "$f")
   sed "s/@ESC@/${esc}/g" > "$f2" <<'LOG2'
@@ -601,6 +633,8 @@ LOG2
   chk() { printf '%s\n' "$out" | grep -q -- "$1" || { echo "self-test FAIL: missing '$1'"; ok=0; }; }
   chk 'translate before title: 180s (21544 containers: 12607 cached, 8552 translated, 385 refused, 0 damaged)'
   printf '%s\n' "$warm_out" | grep -q 'cached shader results:  20959 translated, 200 refused' || { echo "self-test FAIL: cached shader results"; ok=0; }
+  chk 'complete clock windows 1 / 2 settled frames (1 incomplete): union_wall=50.00 cpu_union=32.00 gpu_union=24.00 cpu_gpu_overlap=9.00'
+  chk 'presents/s 28.57'
   chk 'compute before title:   131s (871 shaders: 864 made, 7 failed; conversions 800 hit / 64 miss, archive 790 hit / 74 miss)'
   chk 'warm-up total:          311s'
   chk 'first world frame:      +2.5s (frame 120)'

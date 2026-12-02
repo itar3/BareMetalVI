@@ -30,8 +30,14 @@ use crate::native::{
 };
 
 /// The part a graphics piece pair is carried in: `"FSPG"`, u32 stage (0 vertex, 1 pixel), u32
-/// code size, u32 metadata size, then the code and the metadata.
+/// code size, u32 metadata size, then the code and the metadata. Words may follow
+/// ([`container_with_inputs`]), and then the pipeline's root signature ([`container_with_root`]).
 pub const MAGIC: &[u8] = b"FSPG";
+
+/// The tag that ends an `FSPG` part carrying the pipeline's root signature: the input words
+/// (both, 0 for none), the blob, its size in bytes, then this tag. Ours, not the console's. A
+/// reader that does not know it reads the input words and stops there, as before.
+const ROOT_TAG: &[u8; 4] = b"RTS0";
 
 pub(super) fn is_guessed(c: &dxbc::Container<'_>) -> bool {
     c.part(FourCC::DXIL)
@@ -77,20 +83,41 @@ pub fn container_with_inputs(
     ps_input: Option<u32>,
     user_sgprs: Option<u8>,
 ) -> Result<Vec<u8>, ShaderError> {
+    container_with_root(stage, code, meta, ps_input, user_sgprs, None)
+}
+
+/// [`container_with_inputs`], with the blob of the root signature the title created the pipeline
+/// with (`RTS0`, bare or in a DXBC container), when it has one: its flags and parameters place
+/// the heaps the program may index (`native::graphics_heaps`, #11). The part carries it after the
+/// input words (both written, 0 for none), followed by its size and [`ROOT_TAG`].
+pub fn container_with_root(
+    stage: HwStage,
+    code: &[u8],
+    meta: &[u8],
+    ps_input: Option<u32>,
+    user_sgprs: Option<u8>,
+    root: Option<&[u8]>,
+) -> Result<Vec<u8>, ShaderError> {
     let ps_input = ps_input.filter(|_| stage == HwStage::Ps);
     let user_sgprs = user_sgprs.filter(|_| stage == HwStage::Ps);
-    let (program, sigs) = infer_with(stage, code, meta, ps_input, user_sgprs)?;
+    let (program, sigs) = infer_with(stage, code, meta, ps_input, user_sgprs, root)?;
     let mut part = MAGIC.to_vec();
     for w in [u32::from(program.stage == HwStage::Ps), code.len() as u32, meta.len() as u32] {
         part.extend(w.to_le_bytes());
     }
     part.extend(code);
     part.extend(meta);
-    if ps_input.is_some() || user_sgprs.is_some() {
+    if ps_input.is_some() || user_sgprs.is_some() || root.is_some() {
         part.extend(ps_input.unwrap_or(0).to_le_bytes());
     }
-    if let Some(n) = user_sgprs {
-        part.extend(u32::from(n).to_le_bytes());
+    if user_sgprs.is_some() || root.is_some() {
+        part.extend(u32::from(user_sgprs.unwrap_or(0)).to_le_bytes());
+    }
+    if let Some(root) = root {
+        let size = u32::try_from(root.len()).map_err(|_| Malformed("FSPG root signature too large"))?;
+        part.extend(root);
+        part.extend(size.to_le_bytes());
+        part.extend(ROOT_TAG);
     }
     let mut parts: Vec<(FourCC, Vec<u8>)> = vec![(FourCC::ACCC, part)];
     parts.push((FourCC::ISG1, signature(&sigs.0, true)));
@@ -115,7 +142,19 @@ pub fn program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         .ok()
         .filter(|&n| stage == HwStage::Ps && (1..=32).contains(&n))
         .map(|n| n as u8);
-    Ok(infer_with(stage, code, meta, ps_input, user_sgprs)?.0)
+    let root = root_of(part, 24 + code_len + meta_len);
+    Ok(infer_with(stage, code, meta, ps_input, user_sgprs, root)?.0)
+}
+
+/// The root signature blob an `FSPG` part ends with ([`container_with_root`]): the part ends with
+/// [`ROOT_TAG`] after the blob's size, and the blob starts at `at`, right after the input words.
+fn root_of(part: &[u8], at: usize) -> Option<&[u8]> {
+    let end = part.len().checked_sub(8)?;
+    if &part[end + 4..] != ROOT_TAG {
+        return None;
+    }
+    let size = u32_at(part, end).ok()? as usize;
+    (end.checked_sub(size)? == at).then(|| &part[at..end])
 }
 
 /// A pixel program's input enables in a 0x1c8 description slot's register image (pair 0):
@@ -172,7 +211,7 @@ fn element(name: &str, index: u32, kind: u8, row: u32, mask: u8) -> SigElement {
 
 #[cfg(test)]
 fn infer(stage: HwStage, code: &[u8], meta: &[u8]) -> Result<(NativeProgram, Signatures), ShaderError> {
-    infer_with(stage, code, meta, None, None)
+    infer_with(stage, code, meta, None, None, None)
 }
 
 fn infer_with(
@@ -181,6 +220,7 @@ fn infer_with(
     meta: &[u8],
     ps_input: Option<u32>,
     user_sgprs: Option<u8>,
+    root: Option<&[u8]>,
 ) -> Result<(NativeProgram, Signatures), ShaderError> {
     if !matches!(stage, HwStage::Vs | HwStage::Ps) {
         return Err(ShaderError::Unsupported {
@@ -241,8 +281,16 @@ fn infer_with(
     };
     // shortcut: SM 6.6 ResourceHeap / SamplerHeap SGPRs are inferred from 32-bit descriptor loads
     // (`hi == 0`) feeding resource/sampler instructions; upgrade when the register image or root
-    // signature blob is decoded.
-    let inferred_roots = crate::resource::infer_roots(&p, &layout, stage)?;
+    // signature blob is decoded. The heaps the root signature's flags place
+    // (`native::graphics_heaps`, a guess) may also be found through a waterfall's carry; without a
+    // root signature, none.
+    let flagged: Vec<(u8, RootType)> = root
+        .map(|r| crate::native::graphics_heaps(r, &layout, user_sgprs))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(user_data, kind)| (stage.user_sgpr(user_data), kind))
+        .collect();
+    let inferred_roots = crate::resource::infer_roots_placed(&p, &layout, stage, &flagged)?;
     // The tracer names SGPRs; a mesh program's user data starts at s8 (`HwStage::user_sgpr`).
     let user_data_of = |sgpr: u8| sgpr.checked_sub(stage.user_sgpr(0));
     for (user_data, root) in inferred_roots.heaps {
@@ -1529,7 +1577,7 @@ mod tests {
         // Reads v1 only: the guess takes it as the second barycentric VGPR.
         let code = words(&[0xF800_180F, 0x0101_0101, ENDPGM]); // exp mrt0 v1, v1, v1, v1 done vm
         let meta = [0u8; 0x10];
-        let (p, (ins, _)) = infer_with(HwStage::Ps, &code, &meta, Some(0x8080), None).unwrap();
+        let (p, (ins, _)) = infer_with(HwStage::Ps, &code, &meta, Some(0x8080), None, None).unwrap();
         let StageIo::Ps { input_addr, .. } = p.io else {
             panic!("not PS");
         };
@@ -1673,6 +1721,31 @@ mod tests {
         let options = super::super::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
         let h = super::super::translate_with(&c, options).unwrap();
         assert_eq!(h.stage, HwStage::Ms);
+    }
+
+    /// The program of a container's `FSPG` part.
+    fn part_program(c: &[u8]) -> NativeProgram {
+        let c = dxbc::Container::parse(c).unwrap();
+        crate::native_programs(c.part(FourCC::ACCC).unwrap().data).unwrap().remove(0)
+    }
+
+    /// A pixel part with a root signature but no input words writes them as 0, which reads as
+    /// none: the inputs and root parameters are guessed as without it, and the root signature is
+    /// found after them. A part without one is as before (no tag).
+    #[test]
+    fn a_pixel_part_with_a_root_signature_and_no_input_words_reads_as_none() {
+        let meta = meta_with(&[rec(2, 0, 0, 0)]);
+        let root = crate::native::tests::rts0(&[(1, 1)]);
+        let with = container_with_root(HwStage::Ps, &pixel_code(), &meta, None, None, Some(&root)).unwrap();
+        let without = container(HwStage::Ps, &pixel_code(), &meta).unwrap();
+        let (a, b) = (part_program(&with), part_program(&without));
+        assert_eq!((a.io, a.layout), (b.io, b.layout));
+        let c = dxbc::Container::parse(&with).unwrap();
+        let part = c.part(FourCC::ACCC).unwrap().data;
+        let after_meta = 16 + u32_at(part, 8).unwrap() as usize + u32_at(part, 12).unwrap() as usize;
+        assert_eq!(root_of(part, after_meta + 8), Some(&root[..]));
+        assert!(!without.ends_with(ROOT_TAG));
+        assert_eq!(without, container_with_root(HwStage::Ps, &pixel_code(), &meta, None, None, None).unwrap());
     }
 
     /// The vertex buffer table (s0/s1) is no root argument: where root views are title memory

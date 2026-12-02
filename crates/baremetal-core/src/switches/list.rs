@@ -31,6 +31,8 @@ super::switches! {
         "QoS class of the pipeline-compile threads (#605): utility, or default for the OS default";
 
     // App
+    ALLOW_SERIES_X_LOW_MEMORY: Bool = "off", App, Stable, OnlyOne,
+        "Allows an explicit Series X request on Macs with less than 24 GB of physical memory when set to 1 (#8)";
     CRASH_SAVE: List = "unset", App, Deprecated, Value,
         "On a crash, saves title ranges <rva>:<len>,... (hex) to crash-<rva>.bin in the cache dir (Windows host only)";
     EMIT_DUMP: String = "unset", App, Deprecated, Value,
@@ -61,8 +63,6 @@ super::switches! {
         "Skips the AVX2 check before the title runs, for CPU emulators (Windows host only)";
     STATS_HUD: Bool = "off", App, Stable, Number,
         "Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window";
-    WATCH: List = "unset", App, Deprecated, Value,
-        "<rva>,... (hex): logs the u32 at each title address whenever it changes, polled every 5 ms (Windows host only)";
 
     // Loader
     CRASH_BREAKPOINTS: Bool = "off", Loader, Deprecated, Number,
@@ -235,8 +235,6 @@ super::switches! {
         "Enables the D3D12 debug layer at device creation (Windows host only)";
     D3D12_DRED: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Turns on device-removed breadcrumbs and page-fault data and names objects for it (Windows host only)";
-    D3D12_GBV: Bool = "off", Gpu, Deprecated, SetNotZero,
-        "Turns on GPU-based validation in the D3D12 debug layer (Windows host only)", requires D3D12_DEBUG;
     D3D12_WARP: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Creates the device on the WARP software adapter, so a wild shader access crashes here (Windows host only)";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
@@ -252,7 +250,7 @@ super::switches! {
     DENSE_ENTRIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
     DESCRIPTOR_BATCH_SYNC: Enum = "off", Gpu, Experimental, Value,
-        "1 batches bound table sync once per submission, parallelizing raw Metal entry writes. check compares against per-draw sync (#537, expires 2026-12-15)";
+        "1 batches raw descriptor writes per submission. check compares ordered sync (#537, expires 2026-12-15)";
     DEPTH_TWIN_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -325,6 +323,8 @@ super::switches! {
         "0 restores the old names-path test that counts every covered copy, heap-read or not";
     NARROW_WAVES: Enum = "auto", Gpu, Deprecated, Value,
         "`0` or `1` turns 32-lane runs of wave64 programs off or on; else on only under Wine (Windows host only)";
+    NATIVE_F16: Bool = "off", Gpu, Experimental, Number,
+        "1: 16-bit float multiply-adds as one native half operation (#708, expires 14 days after merge); in the shader cache key";
     NO_COMM_WAVES: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the communicating multi-wave fallback of the translator; part of the shader cache key";
     NO_CPU_WARN: Bool = "off", Gpu, Stable, SetNotEmptyNotZero,
@@ -399,6 +399,8 @@ super::switches! {
         "0: texture probe reads run under the title lock again instead of off the lock";
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
+    TABLE_TEXTURE_INDICES_FROM_VIEWS: Bool = "off", Gpu, Experimental, Number,
+        "1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16)", requires TABLE_TEXTURE_INDICES;
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
@@ -416,7 +418,7 @@ super::switches! {
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
     TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
-        "Skips empty timer pumps, yields one periodic refresh to an imminent submit, limits stall scans, and leaves short polls on their timer when completion wakes are enabled (#23, expires 14 days after merge)";
+        "Coalesces empty pumps and defers one periodic refresh to a submit (#23, expires 14 days after merge)";
     TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
         "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -494,7 +496,7 @@ super::switches! {
     TRACE_RECTS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs the first 3 rect-list draws per pipeline with vertices, and the first 16 dropped indexed rect lists";
     TRACE_ROOT_MEMORY: List = "unset", Gpu, Diagnostic, Value,
-        "Comma list of 16-hex shader hashes: logs root view memory and arguments of the first 400 matching draws";
+        "16-hex shader hashes: logs root memory and arguments of the first 400 matching draws and direct dispatches (#745)";
     TRACE_ROOT_SIGNATURES: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs each distinct root signature the title creates, once, with every parameter and table range";
     TRACE_ROOT_SPAN: Int = "unset", Gpu, Diagnostic, Value,
@@ -556,9 +558,11 @@ super::switches! {
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
-        "Residency mode: 0 useResource per encoder; heap a set per heap; any other value also adds pool sets on queues";
+        "0 per encoder; heap: heap sets; other: +pool sets. Unset: heap 32 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
+    MSC_TARGET: Enum = "off", Metal, Experimental, Value,
+        "1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15)";
     MSC_UNALIGNED_TYPED: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path)";
     NO_PIPELINE_ARCHIVE: Bool = "off", Metal, KillSwitch, Number,
@@ -569,6 +573,8 @@ super::switches! {
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
+        "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,

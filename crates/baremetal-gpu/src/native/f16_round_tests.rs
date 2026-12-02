@@ -260,8 +260,9 @@ fn chain_program(f16: bool, iters: u32) -> Vec<u32> {
     w
 }
 
+/// `BAREMETAL_REQUIRE_GPU=1 cargo test -p baremetal-gpu f16_fma_chain_cost -- --ignored --nocapture`
 #[test]
-#[ignore]
+#[ignore = "manual Metal timing of dependent f16 and f32 multiply-add chains (#607)"]
 fn f16_fma_chain_cost() {
     let Some(mut t) = title() else { return };
     let pool = Pool::new(&t);

@@ -795,7 +795,7 @@ pub extern "system" fn _dupenv_s(buf: *mut *mut u8, len: *mut usize, name: *cons
             }
             return 0;
         };
-        let p = libc::malloc(v.len() + 1).cast::<u8>();
+        let p = super::heap::malloc(v.len() + 1).cast::<u8>();
         if p.is_null() {
             return super::fail(super::ENOMEM);
         }

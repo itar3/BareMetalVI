@@ -6,12 +6,14 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`switch`]: on/off `BAREMETAL_*` environment switches (`env_on!`).
 //! * [`switches`]: the registry of every `BAREMETAL_*` switch (`docs/switches.md`).
+//! * [`trace_counters`]: counters one crate keeps for another's trace.
 
 pub mod config;
 pub mod logging;
 pub mod policy;
 pub mod switch;
 pub mod switches;
+pub mod trace_counters;
 
 /// `BAREMETAL_HOST_QOS=1` (#609): puts the calling host thread (one of those that drive a frame: native
 /// submit and host, probes, texture scan, drawables) in the user-interactive QoS class on macOS. The

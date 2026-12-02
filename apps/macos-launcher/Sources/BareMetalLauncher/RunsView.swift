@@ -10,29 +10,68 @@ struct RunsView: View {
     var body: some View {
         let history = model.settings.history
         HSplitView {
-            ThemedList(items: history, selection: $selection) { run in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text(run.started.shortText).font(.callout.weight(.medium))
-                        Spacer()
-                        if run.exitCode != nil {
-                            Image(systemName: run.endedWell ? "checkmark.circle" : "exclamationmark.octagon")
-                                .foregroundStyle(run.endedWell ? Color.green : Color.orange)
-                        }
+            VStack(spacing: 0) {
+                HStack {
+                    Text("History")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if !history.isEmpty {
+                        Text("\(history.count)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.tertiary)
                     }
-                    Text("\(run.buildName) · \(run.commit)").font(.caption).lineLimit(1)
-                    Text("\(run.runtime.shortTitle) · \(run.preset)\(run.ended.map { " · " + GeneralView.elapsed(from: run.started, to: $0) } ?? "")")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
-                .padding(.vertical, 2)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+
+                Hairline()
+
+                ThemedList(items: history, selection: $selection) { run in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            if run.exitCode != nil {
+                                Circle()
+                                    .fill(run.endedWell ? Color(hex: 0x45C47A) : Color(hex: 0xE89B42))
+                                    .frame(width: 6.5, height: 6.5)
+                            }
+                            Text(run.started.shortText)
+                                .font(.system(size: 12.5, weight: .medium))
+                            Spacer()
+                            if let ended = run.ended {
+                                Text(GeneralView.elapsed(from: run.started, to: ended))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            Text(run.buildName)
+                                .font(.caption)
+                                .foregroundStyle(.primary.opacity(0.85))
+                                .lineLimit(1)
+                            MonoBadge(text: run.commit)
+                        }
+                        HStack(spacing: 10) {
+                            Text(run.runtime.shortTitle)
+                            Text(run.preset)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 3)
+                }
             }
-            .frame(minWidth: 260, idealWidth: 300, maxWidth: 380)
+            .frame(minWidth: 260, idealWidth: 296, maxWidth: 360)
             .overlay {
                 if history.isEmpty {
-                    ContentUnavailableView("No runs yet", systemImage: "clock",
-                                           description: Text("Runs started from Play are listed here with their summary."))
+                    ContentUnavailableView(
+                        "No runs yet",
+                        systemImage: "clock",
+                        description: Text("Runs started from Play are listed here with their summary.")
+                    )
                 }
             }
+
             detail.frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
         }
         .task(id: selection) { await load() }
@@ -45,24 +84,57 @@ struct RunsView: View {
     private var detail: some View {
         if let run {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Card {
-                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-                            GridRow { Text("Build").foregroundStyle(.secondary); Text("\(run.buildName) at \(run.commit)").textSelection(.enabled) }
-                            GridRow { Text("Runtime").foregroundStyle(.secondary); Text(run.runtime.title) }
-                            GridRow { Text("Switches").foregroundStyle(.secondary)
-                                Text(run.switches.isEmpty ? "none (\(run.preset))" : run.switches.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
-                                    .font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 20) {
+                    SettingsSection("Run details") {
+                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                            GridRow {
+                                Text("Build")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                                    .gridColumnAlignment(.trailing)
+                                HStack(spacing: 7) {
+                                    Text(run.buildName).textSelection(.enabled)
+                                    MonoBadge(text: run.commit)
+                                }
                             }
-                            GridRow { Text("Exit").foregroundStyle(.secondary)
-                                Text(run.exitCode.map { run.stopped == true && $0 == 130 ? "130 (stopped from the launcher)" : "\($0)" } ?? "unknown") }
+                            GridRow {
+                                Text("Runtime")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                                Text(run.runtime.title)
+                            }
+                            GridRow {
+                                Text("Switches")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                                    .gridCellAnchor(.topTrailing)
+                                Text(run.switches.isEmpty
+                                    ? "None (\(run.preset))"
+                                    : run.switches.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            }
+                            GridRow {
+                                Text("Exit")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                                Text(run.exitCode.map { run.stopped == true && $0 == 130 ? "130 (stopped from the launcher)" : "\($0)" } ?? "Unknown")
+                            }
                         }
-                        HStack {
+
+                        Hairline()
+
+                        HStack(spacing: 10) {
                             if let log = run.logPath.map({ URL(fileURLWithPath: $0) }) {
                                 Button("Show log", systemImage: "doc.text.magnifyingglass") { Panels.reveal(log) }
                                 Button("Copy tester report", systemImage: "doc.on.clipboard") {
                                     Task {
-                                        await model.runner.copyTesterReport(log: log, checkout: URL(fileURLWithPath: run.buildPath), switches: run.switches)
+                                        await model.runner.copyTesterReport(
+                                            log: log,
+                                            checkout: URL(fileURLWithPath: run.buildPath),
+                                            switches: run.switches
+                                        )
                                         report = model.runner.reportMessage
                                     }
                                 }
@@ -73,16 +145,35 @@ struct RunsView: View {
                                 selection = model.settings.history.first?.id
                             }
                         }
-                        if let report { Text(report).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+
+                        if let report {
+                            Text(report)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
                     }
-                    if !images.isEmpty { Card(title: "Screenshots") { ScreenshotStrip(urls: images) } }
-                    Card(title: "run-summary.sh") {
-                        if summary.isEmpty { ProgressView().controlSize(.small) } else {
+
+                    if !images.isEmpty {
+                        SettingsSection("Screenshots") {
+                            ScreenshotStrip(urls: images)
+                        }
+                    }
+
+                    SettingsSection("Summary (run-summary.sh)") {
+                        if summary.isEmpty {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Generating summary…").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 8)
+                        } else {
                             LogView(lines: summary.components(separatedBy: "\n"), minHeight: 260)
                         }
                     }
                 }
-                .padding(18)
+                .padding(22)
             }
         } else {
             ContentUnavailableView("Choose a run", systemImage: "list.bullet.rectangle")

@@ -442,8 +442,17 @@ written).
 That keeps all of title memory (about 6.7 GB on a Series S profile) resident for the whole process:
 on an M3 Pro with 18 GB, command buffers began to time out after the world load
 (`kIOGPUCommandBufferCallbackErrorTimeout`, and `...OutOfMemory` with the host's texture copies). So
-by default pool buffers are still named by the encoders that use them (`Dispatch::resources`, a
+below 48 GiB pool buffers are still named by the encoders that use them (`Dispatch::resources`, a
 handful per pass).
+
+From 48 GiB the queue set is the default (#530). Named per encoder, the pool's no-copy buffers can be
+trimmed by the system (around the world's first scene change) and are then wired again for every
+command buffer: on a 48 GB M5 Pro, 8 of 17 default runs stayed in that slow mode (a 70pct world at
+360-540 ms a frame instead of about 270, Metal's kernel time 280-780 ms above GPU time), against 0 of 7
+with the pool set, at the same GPU memory in use. `BAREMETAL_TRACE_FRAME_TIME=1` shows it as `kernel`
+far above `gpu`. Guess: 32 to 47 GiB Macs keep the encoders' naming (a 32 GB Mac ran the world slower
+with the set, #530). `BAREMETAL_METAL_RESIDENCY_SETS=heap` goes back to the previous default on any
+Mac. Full diagnosis on #530.
 
 With a heap's set, Metal's hazard tracking no longer sees what a pass reaches through the heap, so the
 host orders the queue's work itself (the queue event and the fence under **Residency** below).

@@ -20,10 +20,17 @@
 //! submission uploads its texels before encoding the draw. Named textures count as read
 //! ([`Title::heap_read`]) for [`super::HEAP_READ_KEEP`] submissions so neither covered-clear nor
 //! the texture budget gives them up meanwhile.
+//!
+//! Compute dispatches whose shader indexes the heap are scanned the same way from their compute
+//! root parameters (#696): with `BAREMETAL_COLD_HEAP_EVICT` the budget clears entries that only a
+//! dispatch may read. Their indices are made after the draws', so [`BAKE_DISPATCH`] counts the
+//! entries no draw named.
 
 use crate::descriptor::View;
 use crate::native::host::DescriptorBackend;
-use crate::native::list::{Binding, Cmd, NativeHeap, NativeList, Root, StageHeapElem, StageTextureIndex};
+use crate::native::list::{
+    Binding, Cmd, NativeHeap, NativeList, Root, StageHeapElem, StageTextureIndex, TEXTURE_INDEX_SLOTS,
+};
 use crate::native::memory::PoolTable;
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
@@ -63,6 +70,26 @@ type FxBuild = std::hash::BuildHasherDefault<Fx>;
 /// stale at the submission, not yet uploaded before the submission sync, made/mirrored again, and
 /// still null after the attempt.
 pub(crate) static BAKE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`BAKE`] for heap-indexing compute dispatches: the entries their words name that no draw of
+/// the same submission named first.
+pub(crate) static BAKE_DISPATCH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The heap-indexing work a scan's indices came from, for its counters and logs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Work {
+    Draws,
+    Dispatches,
+}
+
+impl Work {
+    fn counters(self) -> &'static [AtomicU64; 6] {
+        match self {
+            Work::Draws => &BAKE,
+            Work::Dispatches => &BAKE_DISPATCH,
+        }
+    }
+}
 
 /// Nanoseconds spent scanning and reviving heap-indexed draw sources.
 pub(crate) static BAKE_NS: AtomicU64 = AtomicU64::new(0);
@@ -179,32 +206,84 @@ fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
 
 fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
     host: &crate::native::host::NativeHost<B>,
+    memory: &PoolTable,
     source: StageTextureIndex,
     roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
     deps: Option<&mut HeldDeps<B>>,
 ) -> Option<u64> {
+    if source.wide && !super::switch::on(super::switch::TABLE_TEXTURE_INDICES_FROM_VIEWS) {
+        return None;
+    }
     let root = |slot| roots.clone().find_map(|(i, r)| (i == usize::from(slot)).then_some(r));
-    let Root::Constants(words) = root(source.constants)? else { return None };
-    let Root::Table(table, start) = root(source.table)? else { return None };
-    if table.kind != HeapKind::Resource {
-        return None;
-    }
-    let entry = start.checked_add(source.entry as usize)?;
-    let record = host.entry_record(table, entry);
-    if let Some(d) = deps {
-        d.records.push((table.clone(), entry, entry + 1, hash_records(std::iter::once(&record))));
-    }
-    let view = crate::descriptor::view_record(record)?;
-    if !matches!(view, View::Shader(..) | View::Placed(false, ..)) {
-        return None;
-    }
-    let (address, size) = host.view_buffer(&view)?;
-    let base = *words.get(source.dword as usize)? & source.mask;
+    // A bound table's buffer view (a constant buffer one only when `constant`, as a stage may
+    // read one as raw words): its title address and size. Its record goes in `deps`.
+    let raw_view = |slot: u8, entry: u32, constant: bool, deps: &mut Option<&mut HeldDeps<B>>| {
+        let Root::Table(table, start) = root(slot)? else { return None };
+        if table.kind != HeapKind::Resource {
+            return None;
+        }
+        let entry = start.checked_add(entry as usize)?;
+        let record = host.entry_record(table, entry);
+        if let Some(d) = deps.as_deref_mut() {
+            d.records.push((table.clone(), entry, entry + 1, hash_records(std::iter::once(&record))));
+        }
+        match crate::descriptor::view_record(record)? {
+            View::Constant(address, size) if constant && address != 0 && size != 0 => Some((address, size)),
+            view @ (View::Shader(..) | View::Placed(false, ..)) => host.view_buffer(&view),
+            _ => None,
+        }
+    };
+    let mut deps = deps;
+    let base = match source.base_view {
+        None => {
+            let Root::Constants(words) = root(source.constants)? else { return None };
+            *words.get(source.dword as usize)?
+        }
+        // A dword of another raw view, in title memory (a character's per-figure block, #230).
+        Some((slot, entry)) => {
+            let (address, size) = raw_view(slot, entry, true, &mut deps)?;
+            let at = source.dword.checked_mul(4)?;
+            if at.checked_add(4)? > size {
+                return None;
+            }
+            let address = address.checked_add(u64::from(at))?;
+            let mut word = [0; 4];
+            let read = read_title_bytes(memory, address, &mut word);
+            if let Some(d) = deps.as_deref_mut() {
+                d.words.push((address, read.then_some(word)));
+            }
+            if !read {
+                return None;
+            }
+            u32::from_le_bytes(word)
+        }
+    } & source.mask;
+    let (address, size) = raw_view(source.table, source.entry, false, &mut deps)?;
     let offset = base.wrapping_add(source.byte_offset);
     if offset.checked_add(4)? > size {
         return None;
     }
     address.checked_add(u64::from(offset))
+}
+
+/// The title addresses of the index dwords `source` names for a draw: one, or one per material
+/// slot inside the view when its offset adds a slot stride (#230).
+fn texture_index_addresses<'a, B: PresentBackend + DescriptorBackend + 'a>(
+    host: &crate::native::host::NativeHost<B>,
+    memory: &PoolTable,
+    source: StageTextureIndex,
+    roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+    mut deps: Option<&mut HeldDeps<B>>,
+) -> Vec<u64> {
+    let slots = if source.stride == 0 { 1 } else { TEXTURE_INDEX_SLOTS };
+    let mut out = Vec::new();
+    for slot in 0..slots {
+        let byte_offset = source.byte_offset.wrapping_add(slot * source.stride);
+        let source = StageTextureIndex { byte_offset, ..source };
+        let Some(address) = texture_index_address(host, memory, source, roots.clone(), deps.as_deref_mut()) else { break };
+        out.push(address);
+    }
+    out
 }
 
 fn texture_index(word: [u8; 4]) -> usize {
@@ -349,6 +428,27 @@ enum TableSource {
 
 /// What a scan found for each heap: the heap, its candidate indices, the pipeline name, the draws.
 pub(crate) type HeapFound<B> = Vec<(Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64)>;
+/// What one kind of heap-indexing work named in a scan: the buffers, words, tables and indices
+/// seen, and the candidate indices by heap (its first entry's address).
+struct ScanPart<B: PresentBackend + DescriptorBackend> {
+    seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
+    seen_texture_words: HashSet<(u64, u64), FxBuild>,
+    seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
+    seen_indices: HashSet<(u64, usize), FxBuild>,
+    by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64), FxBuild>,
+}
+
+impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
+    fn default() -> Self {
+        Self {
+            seen_buffers: HashSet::default(),
+            seen_texture_words: HashSet::default(),
+            seen_tables: HashSet::default(),
+            seen_indices: HashSet::default(),
+            by_heap: HashMap::default(),
+        }
+    }
+}
 
 pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     memory: std::sync::Arc<PoolTable>,
@@ -356,11 +456,10 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// Scratch of a bound table's span: its records and the buffers they name.
     records: Vec<[u8; 12]>,
     found: Vec<TableSource>,
-    seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
-    seen_texture_words: HashSet<(u64, u64), FxBuild>,
-    seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
-    seen_indices: HashSet<(u64, usize), FxBuild>,
-    by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64), FxBuild>,
+    draws: ScanPart<B>,
+    /// Heap-indexing compute dispatches, kept apart so that the entries only they name are
+    /// counted on their own ([`BAKE_DISPATCH`]); made after the draws' (`finish_heap_draw_scan`).
+    dispatches: ScanPart<B>,
     /// Hash of every table record and buffer byte the scan read; with `probe_only` the buffers'
     /// words are hashed instead of searched for indices (`BAREMETAL_BAKE_RESCAN_AGE`).
     fp: std::cell::Cell<u64>,
@@ -391,11 +490,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             buf: Vec::new(),
             records: Vec::new(),
             found: Vec::new(),
-            seen_buffers: HashSet::default(),
-            seen_texture_words: HashSet::default(),
-            seen_tables: HashSet::default(),
-            seen_indices: HashSet::default(),
-            by_heap: HashMap::default(),
+            draws: ScanPart::default(),
+            dispatches: ScanPart::default(),
             fp: std::cell::Cell::new(0),
             probe_only: false,
             bufs: None,
@@ -414,6 +510,35 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     ) where
         B: 'a,
     {
+        self.visit(title, b, heap, roots, draw_record, Work::Draws);
+    }
+
+    /// [`Self::visit_draw`] for a compute dispatch: `b` is its pipeline's binding and `roots`
+    /// its compute root parameters.
+    pub(crate) fn visit_dispatch<'a>(
+        &mut self,
+        title: &Title<B>,
+        b: &Binding,
+        heap: &Rc<NativeHeap<B>>,
+        roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+        record: Option<u64>,
+    ) where
+        B: 'a,
+    {
+        self.visit(title, b, heap, roots, record, Work::Dispatches);
+    }
+
+    fn visit<'a>(
+        &mut self,
+        title: &Title<B>,
+        b: &Binding,
+        heap: &Rc<NativeHeap<B>>,
+        roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
+        draw_record: Option<u64>,
+        work: Work,
+    ) where
+        B: 'a,
+    {
         if !is_heap_draw(b) {
             return;
         }
@@ -421,23 +546,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             self.since = Some(std::time::Instant::now());
             title.host.begin_mirror_scope();
         }
-        let Self {
-            memory,
-            buf,
-            records,
-            found,
-            seen_buffers,
-            seen_texture_words,
-            seen_tables,
-            seen_indices,
-            by_heap,
-            fp,
-            probe_only,
-            bufs,
-            deps,
-            ..
-        } = self;
+        let Self { memory, buf, records, found, draws, dispatches, fp, probe_only, bufs, deps, .. } = self;
         let probe_only = *probe_only;
+        let ScanPart { seen_buffers, seen_texture_words, seen_tables, seen_indices, by_heap } =
+            if work == Work::Draws { draws } else { dispatches };
         let entry = by_heap
             .entry(heap.start)
             .or_insert_with(|| (heap.clone(), Vec::new(), b.name.clone(), 0));
@@ -450,24 +562,19 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let prepare = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
         if prepare || trace {
             for source in texture_index_sources(b) {
-                let Some(address) = texture_index_address(&title.host, source.1, roots.clone(), deps.as_mut()) else {
-                    continue;
-                };
-                if !seen_texture_words.insert((heap_start, address)) {
-                    continue;
-                }
-                let mut word = [0; 4];
-                let read = read_title_bytes(memory, address, &mut word);
-                if let Some(d) = deps.as_mut() {
-                    d.words.push((address, read.then_some(word)));
-                }
-                if read {
-                    let index = texture_index(word);
-                    if trace {
-                        title.trace_table_texture_index("before_sync", b, heap, source, (address, index), draw_record);
+                for address in texture_index_addresses(&title.host, memory, source.1, roots.clone(), deps.as_mut()) {
+                    if !seen_texture_words.insert((heap_start, address)) {
+                        continue;
                     }
-                    if prepare && index < count && seen_indices.insert((heap_start, index)) {
-                        entry.1.push(index);
+                    let mut word = [0; 4];
+                    if read_title_bytes(memory, address, &mut word) {
+                        let index = texture_index(word);
+                        if trace {
+                            title.trace_table_texture_index("before_sync", b, heap, source, (address, index), draw_record);
+                        }
+                        if prepare && index < count && seen_indices.insert((heap_start, index)) {
+                            entry.1.push(index);
+                        }
                     }
                 }
             }
@@ -577,10 +684,15 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     /// bytes asked for), sorted.
     #[cfg(test)]
     pub(crate) fn found(&self) -> (Vec<usize>, Vec<(u64, usize)>) {
-        let mut indices: Vec<usize> = self.by_heap.values().flat_map(|e| e.1.iter().copied()).collect();
+        let parts = [&self.draws, &self.dispatches];
+        let mut indices: Vec<usize> =
+            parts.iter().flat_map(|p| p.by_heap.values()).flat_map(|e| e.1.iter().copied()).collect();
         indices.sort_unstable();
-        let mut buffers: Vec<(u64, usize)> = self.seen_buffers.iter().map(|&(_, a, n)| (a, n)).collect();
+        indices.dedup();
+        let mut buffers: Vec<(u64, usize)> =
+            parts.iter().flat_map(|p| &p.seen_buffers).map(|&(_, a, n)| (a, n)).collect();
         buffers.sort_unstable();
+        buffers.dedup();
         (indices, buffers)
     }
 
@@ -594,13 +706,15 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             title.host.begin_mirror_scope();
         }
         for (heap, indices, name, draws) in found {
+            // A held segment's memo keeps draws and dispatches together: both made as draws'.
             let entry = self
+                .draws
                 .by_heap
                 .entry(heap.start)
                 .or_insert_with(|| (heap.clone(), Vec::new(), name.clone(), 0));
             entry.3 += draws;
             for &i in indices {
-                if self.seen_indices.insert((heap.start, i)) {
+                if self.draws.seen_indices.insert((heap.start, i)) {
                     entry.1.push(i);
                 }
             }
@@ -609,14 +723,27 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         for cmd in &list.cmds {
-            if let Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } = cmd {
-                self.visit_draw(
-                    title,
-                    b,
-                    heap,
-                    root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?))),
-                    *indirect,
-                );
+            match cmd {
+                Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
+                    self.visit_draw(
+                        title,
+                        b,
+                        heap,
+                        root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?))),
+                        *indirect,
+                    );
+                }
+                Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
+                    let Some(b) = &pso.binding else { continue };
+                    self.visit_dispatch(
+                        title,
+                        b,
+                        heap,
+                        root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?))),
+                        *indirect,
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -625,9 +752,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn finish_heap_draw_scan(&mut self, scan: HeapDrawScan<B>) {
         let Some(since) = scan.since else { return };
-        for (_, (heap, mut indices, pipeline, draws)) in scan.by_heap {
-            indices.sort_unstable();
-            self.ensure_heap_draw_sources(&heap, &indices, &pipeline, draws);
+        // Draws first: an entry a draw named too is shown by the time the dispatches' turn comes.
+        for (part, work) in [(scan.draws, Work::Draws), (scan.dispatches, Work::Dispatches)] {
+            for (_, (heap, mut indices, pipeline, draws)) in part.by_heap {
+                indices.sort_unstable();
+                self.ensure_heap_draw_sources(&heap, &indices, &pipeline, draws, work);
+            }
         }
         BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
     }
@@ -723,7 +853,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     for (heap, indices, ..) in &fresh {
                         for &i in indices {
                             let known = found.iter().any(|f| f.0.start == heap.start && f.1.contains(&i));
-                            seg_missed += u64::from(!known && !scan.seen_indices.contains(&(heap.start, i)));
+                            let seen = |p: &ScanPart<B>| p.seen_indices.contains(&(heap.start, i));
+                            seg_missed += u64::from(!known && !seen(&scan.draws) && !seen(&scan.dispatches));
                         }
                     }
                     if seg_missed != 0 {
@@ -771,7 +902,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         sub.visit_native_list(self, list);
         let fp = sub.fp.get();
         let deps = sub.deps.take().expect("set above");
-        (sub.by_heap.into_values().collect(), fp, sub.bufs.take().unwrap_or_default(), deps)
+        let mut found: HeapFound<B> = std::mem::take(&mut sub.draws.by_heap).into_values().collect();
+        found.extend(std::mem::take(&mut sub.dispatches.by_heap).into_values());
+        (found, fp, sub.bufs.take().unwrap_or_default(), deps)
     }
 
     /// Whether everything a segment's scan read still reads the same: its buffers' bytes (hashed
@@ -881,7 +1014,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         indices: &[usize],
         pipeline: &str,
     ) -> Sources {
-        self.ensure_sources_in(heap, indices, pipeline, 1, None)
+        self.ensure_sources_in(heap, indices, pipeline, 1, Work::Draws, None)
     }
 
     fn ensure_heap_draw_sources(
@@ -890,8 +1023,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         indices: &[usize],
         pipeline: &str,
         draws: u64,
+        work: Work,
     ) -> Sources {
-        self.ensure_sources_in(heap, indices, pipeline, draws, ensure_memo_mode())
+        self.ensure_sources_in(heap, indices, pipeline, draws, work, ensure_memo_mode())
     }
 
     /// [`Self::ensure_heap_draw_sources`] with the memo mode (`BAREMETAL_ENSURE_MEMO`).
@@ -901,10 +1035,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         indices: &[usize],
         pipeline: &str,
         draws: u64,
+        work: Work,
         memo: Option<bool>,
     ) -> Sources {
         let mut found = Sources::default();
-        let before = BAKE[0].fetch_add(draws.max(1), Relaxed);
+        let bake = work.counters();
+        let before = bake[0].fetch_add(draws.max(1), Relaxed);
         let after = before + draws.max(1);
         let mut memo_missed = 0u64;
         if self.ensure_memo.len() > 1 << 16 {
@@ -956,8 +1092,21 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
                 found.made += usize::from(now);
                 found.still_null += usize::from(!now);
-                let n = BAKE[2].fetch_add(1, Relaxed);
-                if n < 64 || n.is_power_of_two() {
+                let n = bake[2].fetch_add(1, Relaxed);
+                if work == Work::Dispatches && (n < 64 || n.is_power_of_two()) {
+                    tracing::warn!(
+                        pipeline,
+                        index,
+                        key = format!("{key:#x}"),
+                        placed = placed.is_some(),
+                        covered,
+                        evicted,
+                        mir,
+                        shown_now = now,
+                        null_sources = n + 1,
+                        "a heap-indexed dispatch names a texture its entry did not show: made again before the dispatch"
+                    );
+                } else if n < 64 || n.is_power_of_two() {
                     tracing::warn!(
                         pipeline,
                         index,
@@ -985,7 +1134,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
                     queue_upload = true;
                     found.not_uploaded += 1;
-                    let n = BAKE[3].fetch_add(1, Relaxed);
+                    let n = bake[3].fetch_add(1, Relaxed);
                     if n < 64 || n.is_power_of_two() {
                         tracing::warn!(
                             pipeline,
@@ -1028,15 +1177,28 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if memo_missed != 0 {
             tracing::warn!(memo_missed, pipeline, "BAREMETAL_ENSURE_MEMO: a memoed entry would have been changed");
         }
-        BAKE[1].fetch_add(found.textures as u64, Relaxed);
-        BAKE[4].fetch_add(found.made as u64, Relaxed);
-        BAKE[5].fetch_add(found.still_null as u64, Relaxed);
+        bake[1].fetch_add(found.textures as u64, Relaxed);
+        bake[4].fetch_add(found.made as u64, Relaxed);
+        bake[5].fetch_add(found.still_null as u64, Relaxed);
         // Log when `BAKE[0]` crosses a power-of-two threshold >= 64.
         let crossed = after >= 64
             && (before < 64 || before.leading_zeros() != after.leading_zeros());
         if crossed {
-            let [d, t, n, u, m, s] = std::array::from_fn::<u64, 6, _>(|i| BAKE[i].load(Relaxed));
+            let [d, t, n, u, m, s] = std::array::from_fn::<u64, 6, _>(|i| bake[i].load(Relaxed));
             let ms = BAKE_NS.load(Relaxed) / 1_000_000;
+            if work == Work::Dispatches {
+                tracing::info!(
+                    dispatches = d,
+                    textures = t,
+                    null = n,
+                    not_uploaded = u,
+                    made_again = m,
+                    still_null = s,
+                    ms,
+                    "heap-indexed dispatches and the textures their constants name that no draw named first"
+                );
+                return found;
+            }
             tracing::info!(
                 draws = d,
                 textures = t,
@@ -1156,7 +1318,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     if named && frame.is_multiple_of(17) {
                         let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?)));
                         for source in texture_index_sources(b) {
-                            if let Some(address) = texture_index_address(&self.host, source.1, roots.clone(), None) {
+                            for address in texture_index_addresses(&self.host, &memory, source.1, roots.clone(), None) {
                                 let mut word = [0; 4];
                                 if read_title_bytes(&memory, address, &mut word) {
                                     self.trace_table_texture_index(

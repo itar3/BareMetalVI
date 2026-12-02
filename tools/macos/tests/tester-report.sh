@@ -26,9 +26,9 @@ stub sw_vers 'case $1 in -productName) echo macOS ;; -productVersion) echo 99.1 
 log="$root/baremetal.log"
 sed -e "s/@ESC@/$(printf '\033')/g" -e "s|@HOME@|$home|g" -e "s/@HOST@/$host/g" \
   -e "s/@COMPUTER@/$computer/g" -e "s/@LOCAL@/$local_host/g" -e "s/@USER@/$user/g" > "$log" <<'LOG'
-# macOS 99.1, Apple M9 Test, 16 GB, console=series-s
+# macOS 99.1, Apple M9 Test, 16 GB, console=series-x
 # commit 0000000
-console        Series S
+console        Xbox Series S
 @ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::run: image path=@HOME@/Games/title.exe user=@USER@
 @ESC@[2m2026-01-01T00:00:00.100000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_metal::msc: metal: shader converter 3.0.4 (from BAREMETAL_MSC_DYLIB)
 @ESC@[2m2026-01-01T00:00:00.100100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal_metal::msc: metal: the shader converter is not /usr/local/lib/libmetalirconverter.dylib; a copy other than Apple's package may convert shaders differently
@@ -65,7 +65,7 @@ labels=$(sed -n 's/^ *label: *//p' "$repo/.github/ISSUE_TEMPLATE/tester-report.y
 while IFS= read -r label; do
   grep -Fx "### $label" "$root/body" >/dev/null || fail "body lacks section: $label"
 done <<< "$labels"
-for want in 'Apple M9 Test, 16 GB, macOS 99.1' 'Console: series-s' 'Shader converter: 3.0.4 (from BAREMETAL_MSC_DYLIB) (warned' \
+for want in 'Apple M9 Test, 16 GB, macOS 99.1' 'Console: Xbox Series S' 'Shader converter: 3.0.4 (from BAREMETAL_MSC_DYLIB) (warned' \
   'BAREMETAL_MSC_DYLIB=<home>/lib/libmetalirconverter.dylib' '<pick one: Setup or build failed / ' \
   'last frame reached: 128' "$(basename "$gz") (sha256 $sha)" '0000000 (from the log; the checkout is now at'; do
   grep -F -- "$want" "$root/body" >/dev/null || fail "body lacks: $want"
