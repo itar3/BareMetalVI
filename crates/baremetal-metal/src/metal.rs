@@ -424,6 +424,10 @@ pub struct Buffer {
     /// Long-lived title pools can join the queue residency set. Host tables
     /// stay encoder-named so each command buffer retains their allocation.
     pub(crate) pool: bool,
+    /// A no-copy wrapper of title memory (a pool, a window, an alias, a stitched span or a
+    /// tracked wrap): other wrappers may name the same pages, so passes order on it as title
+    /// memory (`BAREMETAL_NATIVE_DEPENDENCY_SYNC`), whichever residency it has.
+    pub(crate) title: bool,
     /// `buf.gpuAddress()`, asked once (0: not yet): fixed for the buffer's life, and a message
     /// send per heap entry otherwise.
     pub(crate) gpu: std::cell::Cell<u64>,
@@ -1015,6 +1019,7 @@ impl ComputeBackend for Metal {
             buf,
             base: ptr,
             pool: true,
+            title: true,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1052,6 +1057,7 @@ impl ComputeBackend for Metal {
             // so each command buffer retains the allocation directly and `Buffer::drop` never
             // mutates `pool_set` while prior work is still in flight.
             pool: false,
+            title: true,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1088,6 +1094,7 @@ impl ComputeBackend for Metal {
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
                 // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
                 pool: false,
+                title: true,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
@@ -1115,6 +1122,7 @@ impl ComputeBackend for Metal {
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
             // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
             pool: false,
+            title: true,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1131,6 +1139,7 @@ impl ComputeBackend for Metal {
             buf,
             base,
             pool: false,
+            title: false,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),

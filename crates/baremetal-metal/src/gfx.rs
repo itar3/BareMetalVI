@@ -350,8 +350,9 @@ fn buffer_key(buffer: &ProtocolObject<dyn MTLBuffer>) -> Resource {
 }
 
 fn buffer_access(buffer: &Buffer) -> Resource {
-    // Separate no-copy wrappers of title memory may alias the same pages.
-    if buffer.pool { Resource::TitleMemory } else { buffer_key(&buffer.buf) }
+    // Separate no-copy wrappers of title memory may alias the same pages: a pool or window
+    // buffer and a stitched span or alias over the same bytes order as one resource.
+    if buffer.title { Resource::TitleMemory } else { buffer_key(&buffer.buf) }
 }
 
 fn texture_access(access: &mut Accesses, texture: &Texture, write: bool) {
@@ -8702,6 +8703,43 @@ mod heap_set_tests {
         drop(alias);
         // SAFETY: both Metal buffers have dropped and no command buffer used them.
         unsafe { std::alloc::dealloc(mem, layout) };
+    }
+
+    /// A pool (or window) buffer and an alias, a stitched span or a tracked wrap of the same title
+    /// pages are one resource for pass ordering: a write through one orders a read through
+    /// another (`BAREMETAL_NATIVE_DEPENDENCY_SYNC`). Before, only pool buffers were title memory,
+    /// and a span written while a window buffer was read raced (torn video frames).
+    #[test]
+    fn title_wrappers_of_any_residency_order_as_title_memory() {
+        use crate::dependencies::Accesses;
+        let m = Metal::new().unwrap().with_residency_sets(true);
+        let layout = std::alloc::Layout::from_size_align(65536, 65536).unwrap();
+        // SAFETY: non-zero 64 KiB page-aligned allocation; freed only once every wrapper let go.
+        let mem = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!mem.is_null());
+        let pool = m.wrap_title_memory(mem, layout.size()).unwrap();
+        let alias = m.wrap_title_alias(mem, layout.size()).unwrap();
+        let (span, _) = m.wrap_title_span(layout.size(), &[(0, mem, layout.size())]).unwrap();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tracked = m.wrap_title_memory_tracked(mem, layout.size(), released.clone()).unwrap();
+        let (host, _) = m.host_buffer(1024).unwrap();
+        for other in [&alias, &span, &tracked] {
+            let (mut write, mut read) = (Accesses::default(), Accesses::default());
+            write.write(buffer_access(other));
+            read.read(buffer_access(&pool));
+            assert!(read.conflicts(&write), "a read through the pool buffer waits for a write through another wrapper");
+            assert!(write.conflicts(&read), "and the other way round");
+        }
+        assert_eq!(buffer_access(&host), buffer_key(&host.buf), "host buffers keep their own identity");
+        drop((pool, alias, span, tracked, host));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !released.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if released.load(std::sync::atomic::Ordering::Acquire) {
+            // SAFETY: every Metal buffer over `mem` has dropped and no command buffer used them.
+            unsafe { std::alloc::dealloc(mem, layout) };
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ fn untracked_buffer(metal: &Metal) -> Buffer {
         base: buf.contents().as_ptr().cast(),
         buf,
         pool: false,
+        title: false,
         gpu: Default::default(),
         resident: Default::default(),
         views: Default::default(),
