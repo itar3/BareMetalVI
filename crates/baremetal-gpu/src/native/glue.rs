@@ -802,6 +802,17 @@ mod host_thread;
 mod split;
 pub(crate) use host_thread::drain as drain_host;
 
+/// Runs `op` on the host thread in order with the submissions posted before it, returning at once;
+/// or now, after them, when there is no host thread (or the caller is it).
+pub(crate) fn post_or_run(op: impl FnOnce() + Send + 'static) {
+    if host_thread::posting() {
+        host_thread::post(op);
+    } else {
+        host_thread::drain();
+        op();
+    }
+}
+
 /// The bake's heap-draw scan of a submission that takes no census: of `lists`, or of the segments
 /// the host thread was handed (`copied`).
 fn keep_heap_draw_sources(

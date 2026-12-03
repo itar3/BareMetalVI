@@ -190,6 +190,12 @@ impl SubmitStarted {
     }
 }
 
+/// Whether work posted now runs on the host thread after what was posted before (the switch on and
+/// the caller not the host thread itself).
+pub(super) fn posting() -> bool {
+    on() && !on_host_thread()
+}
+
 /// A queue signal or wait with the host thread: posted in order with the submissions. False
 /// when the caller runs it now (the switch off, or on the host thread already).
 pub(super) fn post_queue_op(op: impl FnOnce() + Send + 'static) -> bool {

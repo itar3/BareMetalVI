@@ -845,6 +845,37 @@ const PAGE: u64 = 64 << 10;
 ///
 /// shortcut: done ahead of work the queue still holds (counted in the frame
 /// line); queue it as an item like Signal if that count is not 0.
+/// `BAREMETAL_PAGE_MAPPINGS_ASYNC` (on unless 0): [`copy_page_mappings`] in the queue's order.
+#[cfg(target_os = "macos")]
+fn page_mappings_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_PAGE_MAPPINGS_ASYNC").as_deref() != Ok("0"))
+}
+
+/// Maps the owned batches (destination, ranges as (kind, start, count)) of a
+/// [`copy_page_mappings`] call; false if any range failed.
+#[cfg(target_os = "macos")]
+fn apply_page_mappings(map: crate::resource::PageMapper, batches: &[(u64, Vec<(u32, u32, u32)>)], pool: u64, pool_pages: u32) -> bool {
+    let mut ok = true;
+    for (destination, ranges) in batches {
+        let mut at = *destination;
+        for &(kind, start, count) in ranges {
+            let len = u64::from(count) * PAGE;
+            let inside = |pages: u32| start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+            let source = pool + u64::from(start) * PAGE;
+            ok &= match kind {
+                0 if inside(count) => map(at, source, len),
+                1 if inside(1) => (0..u64::from(count)).all(|k| map(at + k * PAGE, source, PAGE)),
+                2 => map(at, 0, len),
+                3 => true,
+                _ => false,
+            };
+            at += len;
+        }
+    }
+    ok
+}
+
 extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
@@ -853,16 +884,45 @@ extern "system" fn copy_page_mappings(
     pool_pages: u32,
     _flags: u32,
 ) -> HRESULT {
-    // Pages are remapped now, on the CPU: submissions still waiting on the native host thread
-    // run first (`BAREMETAL_NATIVE_HOST_THREAD`).
-    #[cfg(target_os = "macos")]
-    crate::native::glue::drain_host();
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
+    // `BAREMETAL_PAGE_MAPPINGS_ASYNC` (on unless 0): a queue's page mappings take effect in the
+    // queue's order, as the console's do (the call returns at once): posted to the native host
+    // thread behind the submissions before it, so they see the old mapping and the ones after the
+    // new, and a fence signalled after the mapping is reached only once it is applied. The title's
+    // page-mapping thread waited for the host thread to drain everything at every call before
+    // (98% of its time in the intro), which held its streaming to the host's frame rate.
+    #[cfg(target_os = "macos")]
+    if page_mappings_async() {
+        let owned: Vec<(u64, Vec<(u32, u32, u32)>)> = (count > 0)
+            .then(|| {
+                // SAFETY: the title passes `count` batches, each with `count` ranges.
+                unsafe { std::slice::from_raw_parts(batches, count as usize) }
+                    .iter()
+                    .filter(|b| !b.ranges.is_null())
+                    .map(|b| {
+                        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+                        (b.destination, ranges.iter().map(|r| (r.kind, r.start, r.count)).collect())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::native::glue::post_or_run(move || {
+            if !apply_page_mappings(map, &owned, pool, pool_pages) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+            }
+        });
+        return S_OK;
+    }
+    // Pages are remapped now, on the CPU: submissions still waiting on the native host thread
+    // run first (`BAREMETAL_NATIVE_HOST_THREAD`).
+    #[cfg(target_os = "macos")]
+    crate::native::glue::drain_host();
     #[cfg(windows)]
     if held().holds_work(this as usize) {
         account().mappings += 1;
