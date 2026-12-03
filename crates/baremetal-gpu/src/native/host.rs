@@ -1826,10 +1826,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(sig) = self.alias_signature(base, end - base) else {
             // A real gap: the title maps nothing at part of the view. It stays the null view.
             static GAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            // The first 64, then the 128th, 256th...: how many there are later in a run too.
+            // The first 64, then the 128th, 256th...: how many there are later in a run too. Whether
+            // the range is readable in this process (memory the title can use that the pool table
+            // does not hold) or not (nothing there yet), and how much of it the pool table holds.
+            static READABLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let readable = super::readable(addr, len);
+            let r = READABLE.fetch_add(u32::from(readable), std::sync::atomic::Ordering::Relaxed) + u32::from(readable);
             let n = GAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 64 || n.is_power_of_two() {
-                tracing::info!(addr = format!("{addr:#x}"), len, n, "a buffer view over title memory with a gap stays the null view");
+                let pooled = self.memory.mapped_len(addr as usize, len as usize);
+                tracing::info!(addr = format!("{addr:#x}"), len, n, readable, readable_so_far = r, pooled, "a buffer view over title memory with a gap stays the null view");
             }
             return None;
         };

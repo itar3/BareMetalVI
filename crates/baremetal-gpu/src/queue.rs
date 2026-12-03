@@ -687,6 +687,7 @@ extern "system" fn present(
     #[cfg(target_os = "macos")]
     if frame % 64 == 0 {
         crate::native::glue::log_draw_counts(frame);
+        crate::native::glue::tex_upgrades(frame);
     }
     #[cfg(windows)]
     account_frame(frame);

@@ -3661,6 +3661,85 @@ pub(crate) fn draw_counts() -> (u64, u64, u64, u64) {
 }
 
 
+/// The title's `maxTexUpgradesPerFrame` setting: texture upgrades its streamer makes a frame, 5 on
+/// Series S. At a third of the console's frame rate that is a third as many a second, and a
+/// cutscene's new shot waits seconds for its textures (or moves on before they come).
+/// `BAREMETAL_TEX_UPGRADES_LIVE=<n>` (1 to 64) raises it. The settings object is on the title's heap
+/// (not at a fixed address; its parser default is not what the title uses): found at frame 128 in
+/// the first 4 GiB of the title's range by its neighbours in the settings file's order, the
+/// texLodScale run 2, 4, 8, 16, 32 then smallCullThreshold 1.0 and the 5 (seen in four copies
+/// 0x6f8 apart, some also mapped at a second address). Every copy holding exactly 5 gets n, and
+/// is looked at again every 64 frames. An experiment.
+pub(crate) fn tex_upgrades(frame: u64) {
+    static SITES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let Some(n) = *ASKED.get_or_init(|| {
+        std::env::var("BAREMETAL_TEX_UPGRADES_LIVE").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=64).contains(n))
+    }) else {
+        return;
+    };
+    let read = |a: usize| -> Option<u32> {
+        let mut b = [0u8; 4];
+        super::safe_read(a as *const u8, &mut b).then(|| u32::from_le_bytes(b))
+    };
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    if frame == 128 {
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn mach_vm_region(task: u32, address: *mut u64, size: *mut u64, flavor: i32, info: *mut i32, count: *mut u32, object_name: *mut u32) -> i32;
+        }
+        const RUN: [u32; 7] = [0x4000_0000, 0x4080_0000, 0x4100_0000, 0x4180_0000, 0x4200_0000, 0x3f80_0000, 5];
+        let t0 = std::time::Instant::now();
+        let (lo, hi) = (0x70_0000_0000u64, 0x71_0000_0000u64);
+        let mut chunk = vec![0u32; 1 << 18];
+        let mut next = lo;
+        while next < hi {
+            let (mut address, mut size, mut info, mut count, mut name) = (next, 0u64, [0i32; 16], 9u32, 0u32);
+            // SAFETY: out-parameters of the sizes the call writes.
+            let r = unsafe { mach_vm_region(mach_task_self_, &mut address, &mut size, 9, info.as_mut_ptr(), &mut count, &mut name) };
+            if r != 0 || size == 0 || address >= hi {
+                break;
+            }
+            next = address + size;
+            if info[0] & 1 == 0 {
+                continue;
+            }
+            let end = (address + size).min(hi);
+            let mut at = address;
+            while at < end {
+                let words = (((end - at) / 4) as usize).min(chunk.len());
+                // SAFETY: plain words, read through the safe path.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<u8>(), words * 4) };
+                if super::safe_read(at as *const u8, bytes) {
+                    for i in 0..words.saturating_sub(7) {
+                        if chunk[i] == RUN[0] && chunk[i + 6] == 5 && chunk[i..i + 7] == RUN {
+                            sites.push((at + 4 * (i as u64 + 6)) as usize);
+                        }
+                    }
+                }
+                at += ((words.max(8) - 7) * 4) as u64;
+            }
+        }
+        sites.dedup();
+        tracing::info!(n, found = sites.len(), ms = t0.elapsed().as_millis() as u64, at = ?sites.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(), "maxTexUpgradesPerFrame: copies found");
+    }
+    let mut written = 0;
+    for &a in sites.iter() {
+        if read(a) == Some(5) {
+            // SAFETY: a mapped, writable word of the title's heap that held the setting's 5.
+            unsafe { (a as *mut u32).write_volatile(n) };
+            written += 1;
+        }
+    }
+    if written > 0 {
+        static TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let t = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if t <= 10 || t.is_power_of_two() {
+            tracing::info!(frame, n, written, times = t, "maxTexUpgradesPerFrame raised");
+        }
+    }
+}
+
 /// The frame log's line of native draw counters, and the commands dropped by kind (kept out of
 /// `PresentX`, whose frame it would otherwise enlarge).
 #[inline(never)]
