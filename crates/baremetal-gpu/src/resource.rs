@@ -1640,6 +1640,19 @@ fn desc1_of(p: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> wi
     }
 }
 
+/// The title memory `[start, end)` resource `this`'s data occupies: its address and its console
+/// allocation size (`None` if either is unknown).
+pub(crate) fn memory_range(this: This) -> Option<(u64, u64)> {
+    // A view's key need not be a live resource object (tests name plain keys): checked first.
+    if !is_resource(this) {
+        return None;
+    }
+    let r = resource(this);
+    let start = r.data() as u64;
+    let size = footprint(&r.desc)?.size;
+    (size != 0).then_some((start, start + size))
+}
+
 /// A texture's console memory and description; `None` for buffers.
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {

@@ -259,6 +259,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
     trace_mirrors: bool,
     memory: Arc<PoolTable>,
+    /// [`Self::unchanged_since`]: the pool table's generation, and the ranges changed after each
+    /// earlier generation asked about (`None`: the change log no longer reaches back).
+    #[allow(clippy::type_complexity)]
+    changed_memo: RefCell<(u64, std::collections::HashMap<u64, Option<Rc<Vec<(usize, usize)>>>>)>,
     /// A buffer over each pool, made the first time the GPU needs it.
     buffers: RefCell<HashMap<usize, Rc<B::Buffer>>>,
     /// `BAREMETAL_POOL_WINDOWS`: the windows of each pool that GPU work named or the title wrote,
@@ -683,12 +687,36 @@ fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
     words(a) == words(b)
 }
 
+/// `BAREMETAL_TRACE_STALE_STAMPS=1`: why stamps were not current, every 5 s: the pool table's
+/// generation moved (a resource view / an address-only view), the resource's version moved, or the
+/// global epoch moved under an address-only view.
+fn note_stale(why: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_STALE_STAMPS").as_deref() == Ok("1")) {
+        return;
+    }
+    static N: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    N[why].fetch_add(1, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+        *last = Some(std::time::Instant::now());
+        let n: Vec<u64> = N.iter().map(|a| a.swap(0, Relaxed)).collect();
+        tracing::info!(memory_resource = n[0], memory_address = n[1], version_resource = n[2], epoch_address = n[3], "stale mirror stamps (last 5 s)");
+    }
+}
+
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorStamp {
     record: [u8; 12],
-    memory: u64,
+    memory: Cell<u64>,
+    /// `BAREMETAL_MIRROR_RANGES`: the title memory the decode depended on (`Some(None)`: none, as
+    /// a sampler's), so a pool-table generation that changed no mapping there leaves the stamp
+    /// current; `None`: unknown, any generation change makes it stale.
+    range: Option<Option<(u64, u64)>>,
     /// An address-only buffer record naming zero cannot change without a record rewrite.
     fixed_null: bool,
     /// The single key this view names and its version. None uses the global epoch instead
@@ -769,6 +797,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             trace_mirrors: frame_time::enabled(),
             memory,
+            changed_memo: RefCell::default(),
             buffers: RefCell::default(),
             windows: RefCell::default(),
             window_bufs: RefCell::default(),
@@ -2637,9 +2666,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // the record. Address-only views and samplers have no single resource key.
             _ => None,
         };
+        let range = match view {
+            View::Constant(address, size) => Some(Some((*address, address + u64::from(*size)))),
+            View::Shader(r, _) | View::Unordered(r, 0, _) => {
+                crate::resource::memory_range(*r as crate::object::This).map(Some)
+            }
+            View::Sampler(..) | View::ConsoleSampler(..) => Some(None),
+            _ => None,
+        };
         MirrorStamp {
             record,
-            memory,
+            memory: Cell::new(memory),
+            range,
             fixed_null: false,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
@@ -2658,12 +2696,44 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.stamp_current(stamp, memory, epoch)
     }
 
+    /// `BAREMETAL_MIRROR_RANGES` (on unless 0): whether no mapping of title memory `range` (none:
+    /// a view of no title memory) changed after pool-table generation `since`. The changes since
+    /// a generation are read once per generation and kept until the table moves on. Not with
+    /// pool windows whose liveness can change (it is not in the change log).
+    fn unchanged_since(&self, range: Option<(u64, u64)>, since: u64) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_RANGES").as_deref() != Ok("0")) {
+            return false;
+        }
+        if super::windows::on() && !super::windows::all_live() {
+            return false;
+        }
+        let Some((lo, hi)) = range else { return true };
+        let now = self.memory.generation();
+        let mut memo = self.changed_memo.borrow_mut();
+        if memo.0 != now {
+            *memo = (now, Default::default());
+        }
+        let changes = memo.1.entry(since).or_insert_with(|| self.memory.changed_since(since).map(Rc::new)).clone();
+        drop(memo);
+        let Some(changes) = changes else { return false };
+        // Merged and sorted: the first range ending after `lo` is the only one that can overlap.
+        let i = changes.partition_point(|&(_, end)| end as u64 <= lo);
+        changes.get(i).is_none_or(|&(start, _)| start as u64 >= hi)
+    }
+
     fn stamp_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> bool {
         if stamp.fixed_null {
             return true;
         }
-        if stamp.memory != memory {
-            return false;
+        if stamp.memory.get() != memory {
+            match stamp.range {
+                Some(range) if self.unchanged_since(range, stamp.memory.get()) => stamp.memory.set(memory),
+                _ => {
+                    note_stale(if stamp.resources.is_some() { 0 } else { 1 });
+                    return false;
+                }
+            }
         }
         if stamp.epoch.get() == epoch {
             return true;
@@ -2676,6 +2746,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.trace_mirrors { frame_time::count(Metric::StampRevalidated, 1); }
             return true;
         }
+        note_stale(if stamp.resources.is_some() { 2 } else { 3 });
         false
     }
 
@@ -3252,7 +3323,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.shows(index, None);
                 heap.mark_mirrored(index, MirrorStamp {
                     record,
-                    memory,
+                    memory: Cell::new(memory),
+                    // As [`Self::stamp_of`] notes it: a resource view's resource, a constant's bytes.
+                    range: match (key, constant) {
+                        (Some(r), _) => crate::resource::memory_range(r as crate::object::This).map(Some),
+                        (None, true) => Some(Some((addr, addr + u64::from(size)))),
+                        (None, false) => None,
+                    },
                     fixed_null: false,
                     resources: key.map(|key| (key, self.resource_version(key))),
                     epoch: Cell::new(epoch),
@@ -3438,7 +3515,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             index,
                             (
                                 stamp.record,
-                                stamp.memory,
+                                stamp.memory.get(),
                                 stamp.epoch.get(),
                             ),
                         );
@@ -3970,7 +4047,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mirrored = h.mirrored.borrow();
         let stamp = mirrored.get(&index).map(|s| Stamp {
             record: &s.record,
-            memory_moved: !s.fixed_null && s.memory != memory,
+            memory_moved: !s.fixed_null && s.memory.get() != memory,
             resource_moved: s.resources.map(|(key, version)| self.resource_version(key) != version),
             epoch_moved: s.epoch.get() != epoch,
         });
