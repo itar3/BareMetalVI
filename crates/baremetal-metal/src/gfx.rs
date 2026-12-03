@@ -840,6 +840,92 @@ fn transfer_fits_as(what: &str, format: Format, tex: &ProtocolObject<dyn MTLText
     false
 }
 
+/// `BAREMETAL_PRIVATE_TARGETS=<width>` (upstream #903, #745 C4.1): 2D colour render targets at least
+/// that wide are made with private storage. Apple GPUs compress only private textures (lossless:
+/// the picture is the same bits), so the passes that write and read them move less memory, as the
+/// console's colour compression does. Depth stays shared. The CPU never maps a private texture: its
+/// uploads and readbacks go through [`stage_private`].
+fn private_targets() -> usize {
+    static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| std::env::var("BAREMETAL_PRIVATE_TARGETS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+fn private_target(d: &TextureDesc) -> bool {
+    let at = private_targets();
+    at != 0
+        && d.render_target
+        && d.width >= at
+        && matches!(d.dim, TexDim::D2 | TexDim::D2Array)
+        && !d.format.is_depth()
+        && !is_depth(pixel_format(d.format))
+        && d.format.block().0 == 1
+}
+
+/// The direction of a CPU copy to or from a private texture ([`stage_private`]).
+pub(crate) enum Stage<'a> {
+    Upload(&'a [u8]),
+    Read(&'a mut [u8]),
+}
+
+/// Copies `[w, h]` texels at `origin` of one mip and slice of private texture `tex` between the CPU
+/// and a shared buffer of `h` rows of `row_pitch` bytes, by a blit on this thread's own queue, and
+/// waits: done when it returns, as `replaceRegion` and `getBytes` are.
+pub(crate) fn stage_private(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    (mip, slice): (usize, usize),
+    origin: [usize; 2],
+    [w, h]: [usize; 2],
+    row_pitch: usize,
+    stage: Stage<'_>,
+) {
+    thread_local! {
+        static QUEUE: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>> = const { std::cell::OnceCell::new() };
+    }
+    frame_time::count(Metric::PrivateStages, 1);
+    let dev = tex.device();
+    let bytes = row_pitch * h;
+    let buf = match &stage {
+        Stage::Upload(data) => {
+            let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return };
+            // SAFETY: `data` holds the bytes (the callers checked it with `transfer_fits`); copied now.
+            unsafe { dev.newBufferWithBytes_length_options(ptr, bytes.min(data.len()), MTLResourceOptions::StorageModeShared) }
+        }
+        Stage::Read(_) => dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared),
+    };
+    let Some(buf) = buf else {
+        tracing::warn!(bytes, "private texture copy skipped: no staging buffer");
+        return;
+    };
+    let cb = QUEUE.with(|q| q.get_or_init(|| dev.newCommandQueue()).as_ref().and_then(|q| q.commandBuffer()));
+    let Some(cb) = cb else {
+        tracing::warn!("private texture copy skipped: no command buffer");
+        return;
+    };
+    let Some(blit) = cb.blitCommandEncoder() else { return };
+    let at = MTLOrigin { x: origin[0], y: origin[1], z: 0 };
+    let region = MTLSize { width: w, height: h, depth: 1 };
+    // SAFETY: the buffer holds `h` rows of `row_pitch` bytes; the callers checked the region.
+    unsafe {
+        match stage {
+            Stage::Upload(_) => blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &buf, 0, row_pitch, bytes, region, tex, slice, mip, at,
+            ),
+            Stage::Read(_) => blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                tex, slice, mip, at, region, &buf, 0, row_pitch, bytes,
+            ),
+        }
+    }
+    blit.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    if let Stage::Read(out) = stage {
+        let n = bytes.min(out.len());
+        // SAFETY: a completed shared buffer of `bytes` bytes.
+        let src = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), n) };
+        out[..n].copy_from_slice(src);
+    }
+}
+
 /// `replaceRegion` of a whole mip of one slice: [`ResourceBackend::upload_texture`]'s transfer,
 /// also run through an [`UploadTarget`] without the backend.
 fn replace_region(
@@ -857,6 +943,10 @@ fn replace_region(
         (tex.depth() >> mip).max(1),
     );
     if !transfer_fits_as("upload_texture", format, tex, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
+        return;
+    }
+    if tex.storageMode() == MTLStorageMode::Private {
+        stage_private(tex, (mip, slice), [0, 0], [w, h], row_pitch, Stage::Upload(data));
         return;
     }
     let region = MTLRegion {
@@ -898,6 +988,10 @@ fn replace_rows(
         || (rows.end != height && !rows.end.is_multiple_of(block))
         || !transfer_fits_as("upload_texture_rows", format, tex, mip, [width, rows.len(), 1], row_pitch, data.len(), data.len())
     {
+        return;
+    }
+    if tex.storageMode() == MTLStorageMode::Private {
+        stage_private(tex, (mip, slice), [0, rows.start], [width, rows.len()], row_pitch, Stage::Upload(data));
         return;
     }
     let region = MTLRegion {
@@ -2439,7 +2533,7 @@ impl ResourceBackend for Metal {
             usage |= MTLTextureUsage::RenderTarget;
         }
         td.setUsage(usage);
-        td.setStorageMode(MTLStorageMode::Shared);
+        td.setStorageMode(if private_target(d) { MTLStorageMode::Private } else { MTLStorageMode::Shared });
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
@@ -2694,6 +2788,10 @@ impl ResourceBackend for Metal {
             (t.tex.depth() >> mip).max(1),
         );
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
+            return;
+        }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            stage_private(&t.tex, (mip, slice), [0, 0], [w, h], row_pitch, Stage::Read(out));
             return;
         }
         let region = MTLRegion {

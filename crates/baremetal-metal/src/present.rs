@@ -228,6 +228,10 @@ impl Surface {
                 depth: 1,
             },
         };
+        if t.storageMode() == objc2_metal::MTLStorageMode::Private {
+            crate::gfx::stage_private(&t, (0, 0), [0, 0], [w, h], w * 4, crate::gfx::Stage::Read(&mut out));
+            return Some((w, h, out));
+        }
         // SAFETY: `out` holds `h` rows of `w * 4` bytes, the region's size.
         unsafe {
             t.getBytes_bytesPerRow_fromRegion_mipmapLevel(

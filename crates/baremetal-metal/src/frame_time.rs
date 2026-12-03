@@ -70,6 +70,7 @@ metrics! {
     WaitResource => ("wait_resource", Ms),
     WaitTitle => ("wait_title", Ms),
     FencePollsBusy => ("fence_polls_busy", Count),
+    PrivateStages => ("private_stages", Count),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
