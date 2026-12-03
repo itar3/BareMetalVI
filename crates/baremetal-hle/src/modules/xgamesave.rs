@@ -501,6 +501,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
+            tracing::warn!(container = %self.name, written, limit = MAX_UPDATE, "game save refused: update too big");
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
@@ -512,7 +513,9 @@ impl Update {
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        let used = used_bytes(root);
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
+            tracing::warn!(container = %self.name, written, replaced, used, free, hr = format!("{:#x}", hr as u32), "game save refused: no room");
             return hr;
         }
         let display = self.display.as_deref();
@@ -726,7 +729,10 @@ extern "system" fn delete_async(
 ) -> HRESULT {
     let hr = match (get(provider), text(name)) {
         (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+        (Some(_), Some(name)) => {
+            tracing::warn!(container = %name, "game save refused: container name");
+            INVALID_CONTAINER_NAME
+        }
         _ => E_INVALIDARG,
     };
     xasync::finished(block, (&raw const DELETE).cast(), hr)
@@ -749,6 +755,7 @@ extern "system" fn container_info(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
+        tracing::warn!(container = %name, "game save refused: container name");
         return INVALID_CONTAINER_NAME;
     }
     report(&p.root, |n| n == name, context, callback);
@@ -779,6 +786,7 @@ extern "system" fn create_container(
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
+        tracing::warn!(container = %name, "game save refused: container name");
         return INVALID_CONTAINER_NAME;
     }
     put(out, give(p.container(&name)))
@@ -936,6 +944,7 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
+        tracing::warn!(blob = %name, size, limit = MAX_UPDATE, "game save refused: blob too big");
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
