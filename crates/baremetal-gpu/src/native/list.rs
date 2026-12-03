@@ -151,6 +151,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// The page table built for this heap (its view indices are the heap's own) and the pool-table
     /// generation it is current for.
     pub table: std::cell::RefCell<Option<(u64, Rc<super::addr::Pages<B>>)>>,
+    /// The words of [`Self::table`] and the pool table's own generation they were built at: what an
+    /// incremental rebuild starts from (`BAREMETAL_TABLE_INCREMENTAL`).
+    pub table_words: std::cell::RefCell<Option<(u64, Vec<u32>)>>,
     /// The view-stride table (the translator's root SRV `t255`: a dword an entry, see
     /// `NativeHost::view_strides`), made the first time a shader needs it and kept current by
     /// every mirrored write after that.

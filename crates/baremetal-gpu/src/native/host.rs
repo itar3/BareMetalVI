@@ -458,6 +458,23 @@ fn span_may_go(at: u64, mark: Option<u64>, now: u64, done: impl FnOnce(u64) -> b
 /// changes ([`NativeHost::refresh_spans`]).
 const UNMAPPED_ENTRIES: usize = 4096;
 
+/// `BAREMETAL_TABLE_INCREMENTAL`: how a page table is rebuilt ([`NativeHost::memory_table`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Incremental {
+    Off,
+    On,
+    Check,
+}
+
+pub(super) fn table_incremental() -> Incremental {
+    static MODE: std::sync::OnceLock<Incremental> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("BAREMETAL_TABLE_INCREMENTAL").as_deref() {
+        Ok("0") => Incremental::Off,
+        Ok("check") => Incremental::Check,
+        _ => Incremental::On,
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Heap entries [`NativeHost::refresh_spans`] mirrored again on this thread (tests: what a
@@ -2474,6 +2491,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             count,
             pairs: Default::default(),
             table: Default::default(),
+            table_words: Default::default(),
             strides: Default::default(),
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
@@ -4261,22 +4279,105 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(target_os = "macos")]
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
-        let (generation, maps) = self.mapping_list();
-        let generation = stamp(generation);
+        let first = heap.count as u32;
+        let unit = if super::windows::on() { super::windows::window() } else { addr::CHUNK };
+        // BAREMETAL_TABLE_INCREMENTAL (on unless 0; `check` also builds whole and compares): only
+        // the pages of the ranges changed since the last build are made again. Liveness of windows
+        // is not in the change log, so only with every window in the table.
+        let mode = table_incremental();
+        let incremental = mode != Incremental::Off && (!super::windows::on() || super::windows::all_live());
+        let previous = heap.table_words.borrow_mut().take();
         let mut c = self.contract.borrow_mut();
-        let words = if super::windows::on() {
-            let live = self.windows.borrow();
-            addr::build_in(&maps, &mut c.pairs, heap.count as u32, super::windows::window(), &|pool, w| {
-                super::windows::all_live() || live.is_live(pool, w)
-            })
-        } else {
-            addr::build(&maps, &mut c.pairs, heap.count as u32)
+        let delta = previous.filter(|_| incremental).and_then(|(since, words)| {
+            let (raw, ranges, maps) = self.memory.delta_since(since)?;
+            Some((raw, words, ranges, maps))
+        });
+        let (raw, words, differs) = match delta {
+            Some((raw, mut words, ranges, maps)) => {
+                let ranges: Vec<(u64, u64)> = ranges.iter().map(|&(a, b)| (a as u64, b as u64)).collect();
+                let maps: Vec<Mapping> = maps
+                    .iter()
+                    .map(|(at, len, pool, offset)| Mapping {
+                        at: *at as u64,
+                        len: *len as u64,
+                        pool: pool.id,
+                        base: pool.base,
+                        pool_len: pool.len as u64,
+                        offset: *offset as u64,
+                    })
+                    .collect();
+                let differs = addr::update_in(&mut words, &ranges, &maps, &mut c.pairs, first, unit, &|_, _| true);
+                if mode == Incremental::Check {
+                    drop(c);
+                    self.check_incremental_table(&words, first, unit);
+                    c = self.contract.borrow_mut();
+                }
+                (raw, words, differs)
+            }
+            None => {
+                let (raw, maps) = self.mapping_list();
+                let words = if super::windows::on() {
+                    let live = self.windows.borrow();
+                    addr::build_in(&maps, &mut c.pairs, first, unit, &|pool, w| {
+                        super::windows::all_live() || live.is_live(pool, w)
+                    })
+                } else {
+                    addr::build(&maps, &mut c.pairs, first)
+                };
+                (raw, words, true)
+            }
         };
+        drop(c);
+        let generation = stamp(raw);
+        // Words as they were (a range unmapped and mapped again, a mapping no view reaches): the
+        // current table is kept under the new generation instead of a new buffer (upstream #889).
+        if !differs
+            && let Some((g, current)) = &mut *heap.table.borrow_mut()
+        {
+            *g = generation;
+            let current = current.clone();
+            *heap.table_words.borrow_mut() = Some((raw, words));
+            return Ok(current);
+        }
         let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
         table.write(&words);
         // The table it replaces stays with the submissions that read it ([`Pages`]).
         *heap.table.borrow_mut() = Some((generation, table.clone()));
+        *heap.table_words.borrow_mut() = Some((raw, words));
         Ok(table)
+    }
+
+    /// `BAREMETAL_TABLE_INCREMENTAL=check`: every page an incremental table and a whole build of the
+    /// pool table as it is now would show; a difference is logged (the first 20).
+    fn check_incremental_table(&self, words: &[u32], first: u32, unit: u64) {
+        let (_, maps) = self.mapping_list();
+        let mut c = self.contract.borrow_mut();
+        let whole = addr::build_in(&maps, &mut c.pairs, first, unit, &|_, _| true);
+        drop(c);
+        static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static BAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut pages = std::collections::BTreeSet::new();
+        for m in maps.iter() {
+            let mut p = m.at & !(addr::PAGE - 1);
+            while p < m.at + m.len && p >> 40 == 0 {
+                pages.insert(p);
+                p += addr::PAGE;
+            }
+        }
+        let mut bad = 0u64;
+        for &p in &pages {
+            let (a, b) = (addr::page_entry(words, first, p), addr::page_entry(&whole, first, p));
+            if a != b {
+                bad += 1;
+                if BAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    tracing::warn!(page = format!("{p:#x}"), incremental = ?a, whole = ?b, "incremental page table differs");
+                }
+            }
+        }
+        let n = CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(checked = n, pages = pages.len(), bad, total_bad = BAD.load(std::sync::atomic::Ordering::Relaxed), "incremental page table checked");
+        }
     }
 
     /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the
@@ -4480,6 +4581,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             count: 0,
             pairs: Default::default(),
             table: Default::default(),
+            table_words: Default::default(),
             strides: Default::default(),
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),

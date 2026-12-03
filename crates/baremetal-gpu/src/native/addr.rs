@@ -242,6 +242,103 @@ pub fn build_in(maps: &[Mapping], pairs: &mut Pairs, first: u32, unit: u64, live
     words
 }
 
+/// [`build_in`] for only what changed: `words` (a table [`build_in`] or this made) is brought up to
+/// date for the title ranges `changed` (sorted, merged) given `maps`, the mappings that overlap
+/// them. Every page a range touches goes back to the null page, then the mappings' whole pages
+/// inside it are written again; pages outside the ranges keep their words (their mappings and
+/// pairs did not change: a released pool's mappings are changes too). New level-1 blocks go at the
+/// end, so the words can differ from a full build's while every page reads the same
+/// ([`page_entry`]). Whether any word changed.
+pub fn update_in(
+    words: &mut Vec<u32>,
+    changed: &[(u64, u64)],
+    maps: &[Mapping],
+    pairs: &mut Pairs,
+    first: u32,
+    unit: u64,
+    live: &dyn Fn(usize, u64) -> bool,
+) -> bool {
+    let null = pair_index(first, 0);
+    // A new block is a change; otherwise the words of the pages reset are compared at the end.
+    let mut differs = false;
+    let mut touched: Vec<(usize, u32, u32)> = Vec::new();
+    // Reset: the pages each range touches, where a block holds them.
+    for &(lo, hi) in changed {
+        let mut page = lo & !(PAGE - 1);
+        while page < hi && page >> 40 == 0 {
+            let l1 = (page >> 28) as usize;
+            if words[l1] == 0 {
+                // A block not made: none of its pages is mapped; skip to the next block.
+                page = ((page >> 28) + 1) << 28;
+                continue;
+            }
+            let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
+            touched.push((at, words[at], words[at + 1]));
+            words[at] = null;
+            words[at + 1] = 0;
+            page += PAGE;
+        }
+    }
+    let mut last: Option<(PairKey, Option<u32>)> = None;
+    for m in maps {
+        let from = m.at.next_multiple_of(PAGE);
+        let end = (m.at + m.len) & !(PAGE - 1);
+        // The ranges this mapping's whole pages meet; each widened to the pages it touches.
+        let first_range = changed.partition_point(|&(_, hi)| hi <= from);
+        for &(lo, hi) in &changed[first_range..] {
+            let (lo, hi) = (lo & !(PAGE - 1), hi.next_multiple_of(PAGE));
+            if lo >= end {
+                break;
+            }
+            let (a, b) = (from.max(lo), end.min(hi));
+            for page in (a..b).step_by(PAGE as usize) {
+                if page >> 40 != 0 {
+                    break;
+                }
+                let pool_at = m.offset + (page - m.at);
+                if pool_at + PAGE > m.pool_len {
+                    continue;
+                }
+                let key = PairKey { pool: m.pool, base: m.base, len: m.pool_len, chunk: pool_at / unit, unit };
+                if !live(key.pool, key.chunk) {
+                    continue;
+                }
+                let pair = match last {
+                    Some((k, pair)) if k == key => pair,
+                    _ => {
+                        let pair = pairs.pair(key);
+                        last = Some((key, pair));
+                        pair
+                    }
+                };
+                let Some(pair) = pair else { continue };
+                let l1 = (page >> 28) as usize;
+                if words[l1] == 0 {
+                    words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
+                    words.extend((0..BLOCK / 2).flat_map(|_| [null, 0]));
+                    differs = true;
+                }
+                let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
+                let in_view = pool_at - key.chunk * unit;
+                words[at] = pair_index(first, pair);
+                words[at + 1] = (page as u32).wrapping_sub(in_view as u32);
+            }
+        }
+    }
+    differs || touched.iter().any(|&(at, a, b)| words[at] != a || words[at + 1] != b)
+}
+
+/// What a table's words say for title page `page`: the view pair's SRV index and the page's start
+/// in the view (the null page when no block holds it).
+pub fn page_entry(words: &[u32], first: u32, page: u64) -> (u32, u32) {
+    let l1 = (page >> 28) as usize;
+    if page >> 40 != 0 || words[l1] == 0 {
+        return (pair_index(first, 0), 0);
+    }
+    let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
+    (words[at], words[at + 1])
+}
+
 /// A root SRV or UAV address as the translator's root views want it (`emit`, "Root SRVs and root
 /// UAVs"): the heap index of the view pair's SRV (the UAV is the next entry) and the byte offset of
 /// the address in the view. The first containing mapping wins. An unmapped address gets the null
@@ -365,6 +462,149 @@ impl<B: ComputeBackend> Pages<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tiny pool table for [`update_in`]: mappings by start, cut like the host's, with the ranges
+    /// each change touched.
+    #[derive(Default)]
+    struct Sim {
+        maps: std::collections::BTreeMap<u64, (u64, usize, u64)>,
+        pools: std::collections::HashMap<usize, u64>,
+        changes: Vec<(u64, u64)>,
+    }
+
+    impl Sim {
+        fn cut(&mut self, at: u64, len: u64) {
+            let end = at + len;
+            let hit: Vec<u64> = self.maps.iter().filter(|&(&a, m)| a < end && a + m.0 > at).map(|(&a, _)| a).collect();
+            for a in hit {
+                let (l, pool, off) = self.maps.remove(&a).unwrap();
+                if a < at {
+                    self.maps.insert(a, (at - a, pool, off));
+                }
+                if a + l > end {
+                    self.maps.insert(end, (a + l - end, pool, off + (end - a)));
+                }
+            }
+            self.changes.push((at, end));
+        }
+        fn map(&mut self, at: u64, len: u64, pool: usize, off: u64) {
+            self.cut(at, len);
+            self.maps.insert(at, (len, pool, off));
+        }
+        fn release(&mut self, pool: usize) {
+            let gone: Vec<(u64, u64)> = self.maps.iter().filter(|(_, m)| m.1 == pool).map(|(&a, m)| (a, a + m.0)).collect();
+            self.changes.extend(gone);
+            self.maps.retain(|_, m| m.1 != pool);
+        }
+        fn mapping(&self, a: u64, m: &(u64, usize, u64)) -> Mapping {
+            map(a, m.0, m.1, self.pools[&m.1], m.2)
+        }
+        fn all(&self) -> Vec<Mapping> {
+            self.maps.iter().map(|(&a, m)| self.mapping(a, m)).collect()
+        }
+        /// The changes since the last call, merged, and the mappings over them.
+        fn delta(&mut self) -> (Vec<(u64, u64)>, Vec<Mapping>) {
+            let mut r = std::mem::take(&mut self.changes);
+            r.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (a, b) in r {
+                match merged.last_mut() {
+                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                    _ => merged.push((a, b)),
+                }
+            }
+            let maps = self
+                .maps
+                .iter()
+                .filter(|&(&a, m)| merged.iter().any(|&(lo, hi)| a < hi && a + m.0 > lo))
+                .map(|(&a, m)| self.mapping(a, m))
+                .collect();
+            (merged, maps)
+        }
+    }
+
+    /// Random maps (4 KiB aligned too, so pages are partly covered), unmaps and pool releases: after
+    /// each step, every page reads the same in a table brought up to date by [`update_in`] as in a
+    /// whole [`build_in`] of the mappings (for the 2 GiB chunk and for a small window unit).
+    #[test]
+    fn an_incremental_table_reads_as_a_whole_build() {
+        for unit in [CHUNK, 4 * PAGE] {
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut rnd = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let base = 0x10_0000_0000u64;
+            // Three 256 MiB blocks' worth of title addresses, so blocks are made as it goes.
+            let space = 3 << 28;
+            let mut sim = Sim::default();
+            let mut pairs = Pairs::default();
+            let first = 5000;
+            let mut next_pool = 1;
+            let mut live_pools: Vec<usize> = Vec::new();
+            let mut words = build_in(&[], &mut pairs, first, unit, &|_, _| true);
+            for step in 0..400 {
+                match rnd(10) {
+                    0..=5 => {
+                        let pool = if live_pools.is_empty() || rnd(4) == 0 {
+                            let p = next_pool;
+                            next_pool += 1;
+                            sim.pools.insert(p, 64 * PAGE);
+                            live_pools.push(p);
+                            p
+                        } else {
+                            live_pools[rnd(live_pools.len() as u64) as usize]
+                        };
+                        let grain = if rnd(3) == 0 { 0x1000 } else { PAGE };
+                        let len = grain * (1 + rnd(24));
+                        let off = grain * rnd((64 * PAGE - len) / grain + 1);
+                        let at = base + grain * rnd((space - len) / grain);
+                        sim.map(at, len, pool, off);
+                    }
+                    6..=8 => {
+                        let len = 0x1000 * (1 + rnd(200));
+                        let at = base + 0x1000 * rnd((space - len) / 0x1000);
+                        sim.cut(at, len);
+                    }
+                    _ => {
+                        if let Some(i) = (!live_pools.is_empty()).then(|| rnd(live_pools.len() as u64) as usize) {
+                            let pool = live_pools.swap_remove(i);
+                            sim.release(pool);
+                            pairs.release(pool);
+                        }
+                    }
+                }
+                let (ranges, over) = sim.delta();
+                update_in(&mut words, &ranges, &over, &mut pairs, first, unit, &|_, _| true);
+                let whole = build_in(&sim.all(), &mut pairs, first, unit, &|_, _| true);
+                for page in (base..base + space).step_by(PAGE as usize) {
+                    assert_eq!(
+                        page_entry(&words, first, page),
+                        page_entry(&whole, first, page),
+                        "unit {unit:#x} step {step} page {page:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Nothing changed in the ranges given (a range unmapped and mapped again as it was): the words
+    /// say so, and stay as they were.
+    #[test]
+    fn an_update_that_restores_the_same_mapping_changes_no_word() {
+        let mut pairs = Pairs::default();
+        let maps = [map(0x10_0000_0000, 8 * PAGE, 3, 8 * PAGE, 0)];
+        let mut words = build(&maps, &mut pairs, 100);
+        let before = words.clone();
+        assert!(!update_in(&mut words, &[(0x10_0000_0000, 0x10_0000_0000 + 8 * PAGE)], &maps, &mut pairs, 100, CHUNK, &|_, _| true));
+        assert_eq!(words, before);
+        // Half of it gone: a change.
+        let half = [map(0x10_0000_0000, 4 * PAGE, 3, 8 * PAGE, 0)];
+        assert!(update_in(&mut words, &[(0x10_0000_0000, 0x10_0000_0000 + 8 * PAGE)], &half, &mut pairs, 100, CHUNK, &|_, _| true));
+        assert_eq!(page_entry(&words, 100, 0x10_0000_0000 + 5 * PAGE), (pair_index(100, 0), 0));
+    }
 
     #[test]
     fn a_root_view_is_a_pair_and_an_offset_in_it() {

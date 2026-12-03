@@ -437,6 +437,43 @@ impl PoolTable {
         (g.generation, maps)
     }
 
+    /// What changed after generation `since`, read at one moment: the generation now, the title
+    /// ranges whose mappings changed (merged, sorted), and the mappings that overlap those ranges
+    /// (in title-address order, as [`Self::mappings`] gives them). `None` when the change log no
+    /// longer reaches back to `since`. An incremental page-table build needs no more than this.
+    #[allow(clippy::type_complexity)]
+    pub fn delta_since(&self, since: u64) -> Option<(u64, Vec<(usize, usize)>, Vec<(usize, usize, PoolInfo, usize)>)> {
+        let g = self.lock();
+        if since < g.changes_floor {
+            return None;
+        }
+        let mut r: Vec<(usize, usize)> = g.changes.iter().filter(|c| c.0 > since).map(|c| (c.1, c.2)).collect();
+        r.sort_unstable();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(r.len());
+        for (a, b) in r {
+            match ranges.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => ranges.push((a, b)),
+            }
+        }
+        let mut maps = Vec::new();
+        // Ranges are sorted and mappings come in address order: one over two ranges is listed once.
+        let mut last_at: Option<usize> = None;
+        for &(lo, hi) in &ranges {
+            let before = g.maps.range(..lo).next_back().filter(|&(&a, m)| a + m.len > lo);
+            for (&at, m) in before.into_iter().chain(g.maps.range(lo..hi)) {
+                if last_at.is_some_and(|l| at <= l) {
+                    continue;
+                }
+                last_at = Some(at);
+                if let Some(pool) = g.pools.get(&m.pool) {
+                    maps.push((at, m.len, pool.clone(), m.offset));
+                }
+            }
+        }
+        Some((g.generation, ranges, maps))
+    }
+
     /// Whether a pool was released that [`Self::take_released`] has not handed out yet.
     pub fn released_pending(&self) -> bool {
         !self.lock().released.is_empty()
@@ -827,6 +864,39 @@ mod tests {
         t.mapped(0x40000, 0x1000, &pool, 0x2000);
         assert_eq!(t.changed_since(g), Some(vec![(0x20000, 0x21800), (0x40000, 0x41000)]));
         assert_eq!(t.changed_since(t.generation()), Some(vec![]));
+    }
+
+    /// What an incremental page table is given: the generation, the ranges changed after `since`,
+    /// and the mappings over them (one over two ranges listed once; a released pool's ranges are
+    /// changes with no mapping left).
+    #[test]
+    fn delta_since_gives_the_changed_ranges_and_the_mappings_over_them() {
+        let t = PoolTable::default();
+        let (a, b) = (pool(1), pool(2));
+        t.pool_created(&a);
+        t.pool_created(&b);
+        t.mapped(0x10000, 0x30000, &a, 0);
+        t.mapped(0x80000, 0x10000, &b, 0);
+        let g = t.generation();
+        // Two holes in the first mapping, a page of it mapped again, and a new mapping far away.
+        t.unmapped(0x18000, 0x1000);
+        t.unmapped(0x28000, 0x1000);
+        t.mapped(0x20000, 0x1000, &a, 0x20000);
+        t.mapped(0xa0000, 0x10000, &b, 0x10000);
+        let (now, ranges, maps) = t.delta_since(g).unwrap();
+        assert_eq!(now, t.generation());
+        assert_eq!(ranges, vec![(0x18000, 0x19000), (0x20000, 0x21000), (0x28000, 0x29000), (0xa0000, 0xb0000)]);
+        // Only mappings over a changed range: the pieces beside a hole do not reach into it.
+        let starts: Vec<usize> = maps.iter().map(|m| m.0).collect();
+        assert_eq!(starts, vec![0x20000, 0xa0000]);
+        // Released: its mappings' ranges are changes, and no mapping is left over them.
+        let g = t.generation();
+        t.pool_released(&b);
+        let (_, ranges, maps) = t.delta_since(g).unwrap();
+        assert_eq!(ranges, vec![(0x80000, 0x90000), (0xa0000, 0xb0000)]);
+        assert!(maps.is_empty());
+        // Nothing since now.
+        assert_eq!(t.delta_since(t.generation()).map(|d| d.1), Some(vec![]));
     }
 
     #[test]

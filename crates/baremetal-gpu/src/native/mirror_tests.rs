@@ -1611,8 +1611,10 @@ fn submitted_table_buffer_owns_memory_after_more_than_eight_remaps() {
     let submitted = first.buf.clone();
     let wrapper = Rc::downgrade(&first);
     drop(first);
-    for _ in 0..12 {
-        h.memory.unmapped(0x7000_0000, 65536);
+    // Each remap changes the words (an unchanged table is kept, as in the test below).
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+    for i in 0..12 {
+        h.memory.mapped(0x7000_0000 + i * 65536, 65536, &pool, i * 65536);
         h.memory_table(&heap).unwrap();
     }
     assert!(
@@ -1622,6 +1624,26 @@ fn submitted_table_buffer_owns_memory_after_more_than_eight_remaps() {
     assert!(submitted._memory.is_some());
     // SAFETY: the retained buffer owns the allocation at ptr.
     assert_eq!(unsafe { ptr.cast::<u32>().read() }, 0x1234abcd);
+}
+
+/// Upstream #889: a rebuild whose words are unchanged keeps the current table; a change makes a new
+/// one (work submitted before keeps the mapping it was submitted with).
+#[test]
+fn a_remap_that_leaves_the_table_words_unchanged_keeps_the_table() {
+    let h = NativeHost::new(Recording::default());
+    let heap = h.host_heap().unwrap();
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x2_0000, memory_entry: None };
+    h.memory.mapped(0x7000_0000, 65536, &pool, 0);
+    let first = h.memory_table(&heap).unwrap();
+    // Unmapped and mapped again as it was: two new generations, the same words.
+    h.memory.unmapped(0x7000_0000, 65536);
+    h.memory.mapped(0x7000_0000, 65536, &pool, 0);
+    let again = h.memory_table(&heap).unwrap();
+    assert!(Rc::ptr_eq(&first, &again), "an unchanged table is kept, not made again");
+    // A mapping that changes the words still makes a new table.
+    h.memory.mapped(0x7001_0000, 65536, &pool, 65536);
+    let changed = h.memory_table(&heap).unwrap();
+    assert!(!Rc::ptr_eq(&first, &changed), "a changed table is a new buffer");
 }
 
 #[test]
