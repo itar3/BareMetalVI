@@ -1494,6 +1494,17 @@ impl<B: ResourceBackend> Tracked<B> {
                 || (movie_whole() && awaits_first_write(&self.info)))
     }
 
+    /// `BAREMETAL_MOVIE_WHOLE`: a movie plane read whole once a frame for as long as it lives.
+    fn is_movie_plane(&self) -> bool {
+        movie_whole()
+            && awaits_first_write(&self.info)
+            && self.info.dimension == Dimension::Tex2d
+            && self.info.depth_or_layers == 1
+            && self.info.size <= PROBE_WHOLE
+            && !self.info.render_target()
+            && !self.kept_from_memory()
+    }
+
     /// Whether a blank texture is a single-mip `A8_UNORM` atlas waiting for its first glyph (#229:
     /// a first glyph packed near the top misses `probe_nonzero`'s middle sample).
     fn is_blank_glyph_cache(&self) -> bool {
@@ -1540,6 +1551,12 @@ impl<B: ResourceBackend> Tracked<B> {
 fn awaits_first_write(info: &TextureInfo) -> bool {
     let desc = &info.layout.desc;
     desc.mips == 1 && desc.element_bytes <= 2 && info.flags & UNORDERED_ACCESS == 0
+}
+
+/// `BAREMETAL_TRACE_MOVIE_PLANES=1`: logs uploads of movie-plane-shaped textures (the first 40000).
+fn trace_movie_planes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_MOVIE_PLANES").as_deref() == Ok("1"))
 }
 
 /// `BAREMETAL_MOVIE_WHOLE=1`: a movie plane (one mip of one or two bytes a texel that shaders do not
@@ -1839,6 +1856,13 @@ fn retain_glyph_keys<B: ResourceBackend>(
                 return false;
             }
             if t.is_blank_glyph_cache() {
+                return true;
+            }
+            // BAREMETAL_MOVIE_WHOLE: a movie's planes are kept for as long as they live, cold or
+            // not. The title reuses one set of frame buffers for every video (the intro's credit
+            // cards), idle between them; let go cold there, the next video's first frames waited
+            // for the scanner (seconds of old or blank planes: green, grey or missing art).
+            if t.is_movie_plane() {
                 return true;
             }
             if t.hot_until != 0 && t.hot_until < sync_serial && !t.stay_hot(sync_serial) {
@@ -4235,6 +4259,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 t.blank = r.blank;
             }
+            // BAREMETAL_TRACE_MOVIE_PLANES: each upload of a movie-plane-shaped texture (the first 40000).
+            if trace_movie_planes() && awaits_first_write(&t.info) && !t.info.render_target() {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40_000 {
+                    tracing::info!(key = format!("{key:#x}"), fmt = t.info.format, w = t.info.width, h = t.info.height, size = t.info.size, at = format!("{:#x}", t.info.memory as usize), uploads = t.uploads, blank = r.blank, hot = t.hot_until != 0, sampled_sees = t.sampled_sees_writes, "movie plane upload");
+                }
+            }
             // Pass trace: uploads from title memory into textures the GPU writes (targets, UAVs).
             if super::pass_on() && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0) {
                 eprintln!("PASSUPLOAD key={key:#x} fmt={} {}x{} at={:#x} rt={} uav={} uploads={} blank={} unreadable={}", t.info.format, t.info.width, t.info.height, t.info.memory as usize, t.info.render_target(), t.info.flags & UNORDERED_ACCESS != 0, t.uploads, r.blank, r.unreadable);
@@ -4263,7 +4294,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     tracing::warn!(texture = key, error = %e, "a title texture was not detiled");
                 }
             }
-            if (t.is_glyph_cache() || t.is_blank_glyph_cache()) && !glyph_keys.contains(&key) {
+            if (t.is_glyph_cache() || t.is_blank_glyph_cache() || t.is_movie_plane()) && !glyph_keys.contains(&key) {
                 glyph_keys.push(key);
             }
             if !t.kept_from_memory() {
