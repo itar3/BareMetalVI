@@ -122,6 +122,8 @@ pub struct Surface {
     last: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
     /// Frames presented.
     frames: std::cell::Cell<u64>,
+    /// [`capturing`]: the presents' copies of their drawables, oldest first.
+    captured: RefCell<std::collections::VecDeque<Captured>>,
     /// `BAREMETAL_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
     green: RefCell<GreenCount>,
 }
@@ -138,6 +140,28 @@ fn counting_green() -> bool {
 
 type Probe = (Retained<ProtocolObject<dyn MTLCommandBuffer>>, Retained<ProtocolObject<dyn MTLBuffer>>, bool);
 
+/// Whether presents copy their frames for [`Surface::read_last`]: with `BAREMETAL_FRAME_VIDEO` or
+/// `BAREMETAL_FRAME_DUMP` set. Reading the drawable itself raced the GPU: a read before the present's
+/// copy ran could find the drawable not drawn yet.
+fn capturing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| ["BAREMETAL_FRAME_VIDEO", "BAREMETAL_FRAME_DUMP"].iter().any(|v| std::env::var_os(v).is_some()))
+}
+
+/// A present's copy of its drawable: the command buffer that makes it, the copy, width and height.
+type Captured = (Retained<ProtocolObject<dyn MTLCommandBuffer>>, Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize);
+
+/// Copies kept at most: the GPU finishes a present a frame or two after it is committed.
+const CAPTURED_KEPT: usize = 6;
+
+/// The newest of `captured` whose command buffer `done` says completed, the older ones dropped;
+/// `None` while none has.
+fn newest_done<T>(captured: &mut std::collections::VecDeque<T>, done: impl Fn(&T) -> bool) -> Option<&T> {
+    let newest = captured.iter().rposition(done)?;
+    captured.drain(..newest);
+    captured.front()
+}
+
 #[derive(Default)]
 struct GreenCount {
     probes: std::collections::VecDeque<Probe>,
@@ -149,7 +173,17 @@ struct GreenCount {
     green: u32,
     partly: u32,
     total: u64,
+    /// Black frames (all nine pixels zero) in a row since the last lit one, and whether the frame
+    /// before them was lit (three or more pixels above 8).
+    black_run: u32,
+    after_lit: bool,
+    /// Runs of at most [`BLACK_RUN_MAX`] black frames between lit ones: this second, and so far.
+    black: u32,
+    black_total: u64,
 }
+
+/// A black run this long or shorter between lit frames counts as a flash (a fade is longer).
+const BLACK_RUN_MAX: u32 = 6;
 
 /// Whether nine probed pixels (`r, g, b, a` or `b, g, r, a`) are a green frame (five or more pure
 /// green), and how many of them are.
@@ -189,16 +223,41 @@ impl GreenCount {
                     (false, n) if n > 0 => self.partly += 1,
                     _ => {}
                 }
+                let black = px.iter().enumerate().all(|(i, &v)| i % 4 == 3 || v == 0);
+                let lit = px.as_chunks::<4>().0.iter().filter(|p| p[0].max(p[1]).max(p[2]) > 8).count() >= 3;
+                if black {
+                    self.black_run += 1;
+                } else {
+                    if lit && self.after_lit && (1..=BLACK_RUN_MAX).contains(&self.black_run) {
+                        self.black += 1;
+                        self.black_total += 1;
+                        eprintln!("black frame flash: {} presents between lit frames, ended at t={:.2}", self.black_run, (now - start).as_secs_f64());
+                    }
+                    if self.black_run == 0 || lit {
+                        self.after_lit = lit;
+                    }
+                    self.black_run = 0;
+                }
             }
         }
         let second = (now - start).as_secs();
         if second != self.second {
             self.total += u64::from(self.green);
             eprintln!(
-                "present pacing t={} presents={} longest_ms={:.1} green={} partly_green={} green_total={}",
-                self.second, self.presents, self.longest.as_secs_f64() * 1e3, self.green, self.partly, self.total
+                "present pacing t={} presents={} longest_ms={:.1} green={} partly_green={} green_total={} black_flashes={} black_flashes_total={}",
+                self.second, self.presents, self.longest.as_secs_f64() * 1e3, self.green, self.partly, self.total, self.black, self.black_total
             );
-            *self = GreenCount { probes: std::mem::take(&mut self.probes), start: self.start, second, last: self.last, total: self.total, ..Default::default() };
+            *self = GreenCount {
+                probes: std::mem::take(&mut self.probes),
+                start: self.start,
+                second,
+                last: self.last,
+                total: self.total,
+                black_run: self.black_run,
+                after_lit: self.after_lit,
+                black_total: self.black_total,
+                ..Default::default()
+            };
         }
     }
 }
@@ -212,6 +271,13 @@ impl Surface {
     /// texture: complete once the GPU has drawn the frame (a fence signalled after the present).
     /// HDR drawables return None; this diagnostic has no HDR-to-SDR tone mapper.
     pub fn read_last(&self) -> Option<(usize, usize, Vec<u8>)> {
+        if capturing() {
+            let mut captured = self.captured.borrow_mut();
+            let (_, buf, w, h) = newest_done(&mut captured, |(cb, ..)| cb.status() == MTLCommandBufferStatus::Completed)?;
+            // SAFETY: the shared buffer holds `h` rows of `w * 4` bytes, written by a completed copy.
+            let bytes = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), w * h * 4) };
+            return Some((*w, *h, bytes.to_vec()));
+        }
         let t = self.last.borrow().clone()?;
         // This diagnostic promises SDR BGRA8. HDR needs a tone-mapped readback,
         // not packed 10-bit words misreported as 8-bit pixels.
@@ -360,6 +426,7 @@ impl PresentBackend for Metal {
             pipelines: RefCell::default(),
             last: RefCell::default(),
             frames: Default::default(),
+            captured: Default::default(),
             green: Default::default(),
         })
     }
@@ -446,6 +513,7 @@ impl PresentBackend for Metal {
             }
             e.end();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
+            let capture = if capturing() && target.pixelFormat() == MTLPixelFormat::BGRA8Unorm { copy_frame(self, &cb, &target) } else { None };
             let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
             if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
                 let presented = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
@@ -476,11 +544,40 @@ impl PresentBackend for Metal {
                 }
                 g.presented();
             }
+            if let Some((buf, w, h)) = capture {
+                let mut captured = surface.captured.borrow_mut();
+                captured.push_back((cb.clone(), buf, w, h));
+                while captured.len() > CAPTURED_KEPT {
+                    captured.pop_front();
+                }
+            }
             *surface.last.borrow_mut() = Some(target);
             surface.frames.set(surface.frames.get() + 1);
             Ok(true)
         })
     }
+}
+
+/// Copies all of `target` (BGRA8, just drawn in `cb`) into a new shared buffer, in `cb`.
+fn copy_frame(
+    m: &Metal,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    target: &ProtocolObject<dyn MTLTexture>,
+) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize)> {
+    let (w, h) = (target.width(), target.height());
+    let buf = m.dev.newBufferWithLength_options(w * h * 4, MTLResourceOptions::StorageModeShared)?;
+    let blit = cb.blitCommandEncoder()?;
+    // SAFETY: the whole texture into a buffer of exactly its rows.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+            target, 0, 0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+            MTLSize { width: w, height: h, depth: 1 },
+            &buf, 0, w * 4, w * h * 4,
+        )
+    };
+    blit.endEncoding();
+    Some((buf, w, h))
 }
 
 /// Copies the nine probe pixels of `src` (8-bit RGBA or BGRA) into a new shared buffer, in `cb`.
@@ -517,6 +614,23 @@ mod tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::resources::{Format, ResourceBackend, TextureDesc};
+
+    /// A recording reads the newest frame copy the GPU has finished, never one still being drawn
+    /// (that read an untouched, all-zero drawable), and keeps it until a newer one finishes.
+    #[test]
+    fn recordings_read_the_newest_finished_frame_copy() {
+        // (frame, finished)
+        let mut q: std::collections::VecDeque<(u32, bool)> = [(1, true), (2, true), (3, false)].into();
+        assert_eq!(newest_done(&mut q, |c| c.1), Some(&(2, true)), "not frame 3, still drawing");
+        assert_eq!(q.len(), 2, "frame 1 dropped");
+        q.push_back((4, false));
+        assert_eq!(newest_done(&mut q, |c| c.1), Some(&(2, true)), "frame 2 again until a newer one finishes");
+        q[1].1 = true;
+        q[2].1 = true;
+        assert_eq!(newest_done(&mut q, |c| c.1), Some(&(4, true)));
+        let mut none: std::collections::VecDeque<(u32, bool)> = [(5, false)].into();
+        assert_eq!(newest_done(&mut none, |c| c.1), None, "nothing finished yet");
+    }
 
     #[test]
     fn hdr_requires_opt_in_and_a_ten_bit_source() {
