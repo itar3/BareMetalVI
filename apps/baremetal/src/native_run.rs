@@ -518,6 +518,17 @@ pub fn run(
             }
         });
     }
+    // Debugging aid: BAREMETAL_FRAME_VIDEO=<file.mp4>,<from s>,<to s>[,<fps>] records the presented
+    // frames between those times (fps default 10) as H.264 through ffmpeg's standard input
+    // (BAREMETAL_FFMPEG, default /opt/homebrew/bin/ffmpeg): no frame files on disk. No sound.
+    if let Ok(spec) = std::env::var("BAREMETAL_FRAME_VIDEO") {
+        let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+        let num = |i: usize, default: f64| parts.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(default);
+        if let Some(&path) = parts.first().filter(|p| !p.is_empty()) {
+            let (path, from, to, fps) = (path.to_owned(), num(1, 0.0), num(2, f64::MAX), num(3, 10.0).clamp(1.0, 60.0));
+            std::thread::spawn(move || record_video(&path, from, to, fps));
+        }
+    }
     let engagement_menu = known
         .and_then(|build| build.engagement_menu)
         .map(|menu| (image.base(), menu));
@@ -611,4 +622,59 @@ mod tests {
             ["bink2scarlett.dll", "msvcp140.dll"]
         );
     }
+}
+
+/// `BAREMETAL_FRAME_VIDEO`: from `from` to `to` seconds after launch, `fps` times a second, the
+/// last presented frame goes to ffmpeg's standard input, which encodes `path` as H.264 at an input
+/// rate of `fps`, so it plays back in real time.
+fn record_video(path: &str, from: f64, to: f64, fps: f64) {
+    use std::io::Write;
+    let start = std::time::Instant::now();
+    let wait = |secs: f64| {
+        let at = std::time::Duration::from_secs_f64(secs);
+        if let Some(left) = at.checked_sub(start.elapsed()) {
+            std::thread::sleep(left);
+        }
+    };
+    wait(from);
+    let ffmpeg = std::env::var("BAREMETAL_FFMPEG").unwrap_or_else(|_| "/opt/homebrew/bin/ffmpeg".to_owned());
+    let mut child: Option<(std::process::Child, usize, usize)> = None;
+    let step = 1.0 / fps;
+    let mut n = 0u64;
+    let mut written = 0u64;
+    loop {
+        let at = from + n as f64 * step;
+        if at > to {
+            break;
+        }
+        wait(at);
+        n += 1;
+        let Some((w, h, bgra)) = baremetal_gpu::native::last_frame() else { continue };
+        if child.is_none() {
+            let spawned = std::process::Command::new(&ffmpeg)
+                .args(["-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{w}x{h}"), "-r", &format!("{fps}"), "-i", "-"])
+                .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path])
+                .stdin(std::process::Stdio::piped())
+                .spawn();
+            match spawned {
+                Ok(c) => child = Some((c, w, h)),
+                Err(error) => {
+                    tracing::warn!(%error, ffmpeg, "frame video: ffmpeg did not start");
+                    return;
+                }
+            }
+        }
+        let Some((c, cw, ch)) = child.as_mut() else { return };
+        if (w, h) != (*cw, *ch) {
+            continue;
+        }
+        if c.stdin.as_mut().is_some_and(|s| s.write_all(&bgra).is_ok()) {
+            written += 1;
+        }
+    }
+    if let Some((mut c, ..)) = child {
+        drop(c.stdin.take());
+        let _ = c.wait();
+    }
+    tracing::warn!(path, frames = written, "frame video saved");
 }
