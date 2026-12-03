@@ -3764,7 +3764,7 @@ pub(crate) fn tex_upgrades(frame: u64) {
     static SITES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let Some(n) = *ASKED.get_or_init(|| {
-        std::env::var("BAREMETAL_TEX_UPGRADES_LIVE").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=64).contains(n))
+        std::env::var("BAREMETAL_TEX_UPGRADES_LIVE").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=1024).contains(n))
     }) else {
         return;
     };
