@@ -592,6 +592,30 @@ fn inline_cbv(address: u64, size: u32) -> Option<[u32; 3]> {
         .then(|| [CBV_TAG, address as u32 | (size / 256 - 1), (address >> 32) as u32])
 }
 
+/// A constant buffer view [`inline_cbv`] cannot hold (an address or size off D3D12's 256-byte
+/// steps, which the console allows; ~1 M a run in the intro, each a new view table entry under its
+/// write lock): the tag, the address's low 32 bits, then its bits 32-39 and the size (below
+/// 16 MiB) above them. Title addresses are 40 bits.
+const CBV_WIDE_TAG: u32 = u32::from_le_bytes(*b"vCBW");
+
+/// Whether [`CBV_WIDE_TAG`] records are made (with `BAREMETAL_CBV_INLINE=1`, unless
+/// `BAREMETAL_CBV_WIDE=0`).
+fn cbv_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CBV_WIDE").as_deref() != Ok("0"))
+}
+
+/// The record words of constant buffer view (`address`, `size`) in the wide form, where it fits.
+fn inline_cbv_wide(address: u64, size: u32) -> Option<[u32; 3]> {
+    (address >> 40 == 0 && size != 0 && size < 1 << 24)
+        .then(|| [CBV_WIDE_TAG, address as u32, (address >> 32) as u32 | size << 8])
+}
+
+/// The constant buffer view a wide inline record names.
+fn cbv_wide_of(words: [u32; 3]) -> View {
+    View::Constant(u64::from(words[2] & 0xff) << 32 | u64::from(words[1]), words[2] >> 8)
+}
+
 /// The constant buffer view an inline record names.
 fn cbv_of(words: [u32; 3]) -> View {
     let address = u64::from(words[2]) << 32 | u64::from(words[1] & !0xff);
@@ -735,7 +759,7 @@ pub(crate) fn record(handle: u64, view: View) {
     }
     if cbv_inline()
         && let View::Constant(address, size) = view
-        && let Some(words) = inline_cbv(address, size)
+        && let Some(words) = inline_cbv(address, size).or_else(|| cbv_wide().then(|| inline_cbv_wide(address, size)).flatten())
     {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
@@ -823,6 +847,36 @@ impl Views {
     /// Adds `view` as a new entry (a freed one, or one more), under the write lock.
     fn insert(&mut self, view: View) -> u32 {
         let views = self;
+        // How fast the table grows, and with what: at every power of two inserts, the kinds.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static INSERTS: AtomicU64 = AtomicU64::new(0);
+            static KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+            let kind = match &view {
+                View::Constant(..) => 0,
+                View::Shader(..) => 1,
+                View::Unordered(..) => 2,
+                View::Sampler(..) | View::ConsoleSampler(..) => 3,
+                _ => 4,
+            };
+            KINDS[kind].fetch_add(1, Relaxed);
+            let n = INSERTS.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() && n >= 1024 {
+                let k: Vec<u64> = KINDS.iter().map(|a| a.load(Relaxed)).collect();
+                tracing::info!(
+                    inserts = n,
+                    reused = n.saturating_sub(views.list.len() as u64),
+                    entries = views.list.len(),
+                    free = views.free.len(),
+                    constant = k[0],
+                    shader = k[1],
+                    unordered = k[2],
+                    sampler = k[3],
+                    memory = k[4],
+                    "view table inserts"
+                );
+            }
+        }
         {
             let i = match views.free.pop() {
                 Some(i) => {
@@ -896,6 +950,7 @@ fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
         .iter()
         .map(|&[tag, i, generation]| {
             tag == CBV_TAG
+                || tag == CBV_WIDE_TAG
                 || tag == PLACED_TAG
                 || tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
         })
@@ -958,6 +1013,9 @@ impl ViewRecords {
         let [tag, i, generation] = words;
         if tag == CBV_TAG {
             return Ok(std::borrow::Cow::Owned(cbv_of(words)));
+        }
+        if tag == CBV_WIDE_TAG {
+            return Ok(std::borrow::Cow::Owned(cbv_wide_of(words)));
         }
         if tag == PLACED_TAG {
             return placed_of(words).map(std::borrow::Cow::Owned).ok_or(RecordError::Foreign);
@@ -1422,6 +1480,25 @@ pub(crate) fn image_words(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// A constant buffer view off the 256-byte steps goes whole in its record (the wide form) and
+    /// reads back as it was; one past 40 bits of address or 16 MiB of size does not.
+    #[test]
+    fn a_constant_view_off_the_256_byte_steps_reads_back_from_its_wide_record() {
+        for (address, size) in [(0x7f_1234_5678u64, 48u32), (0xff_ffff_fff0, 0xff_ffff), (0x10, 1), (0x80_0000_0100, 256)] {
+            assert!(inline_cbv(address, size).is_none() || address % 256 == 0);
+            let words = inline_cbv_wide(address, size).expect("fits");
+            assert_eq!(words[0], CBV_WIDE_TAG);
+            let mut record = [0u8; 12];
+            for (n, w) in words.iter().enumerate() {
+                record[n * 4..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+            assert_eq!(view_record(record), Some(View::Constant(address, size)), "{address:#x} {size}");
+        }
+        assert_eq!(inline_cbv_wide(1 << 40, 256), None, "past 40 bits");
+        assert_eq!(inline_cbv_wide(0x1000, 1 << 24), None, "16 MiB or more");
+        assert_eq!(inline_cbv_wide(0x1000, 0), None, "empty");
+    }
+
     #[test]
     fn a_memory_view_named_in_its_record_decodes_to_the_same_view() {
         use super::{PLACED_TAG, View, inline_placed, placed_of, view_record};
