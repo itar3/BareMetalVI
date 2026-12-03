@@ -1490,13 +1490,22 @@ impl<B: ResourceBackend> Tracked<B> {
             && self.info.flags & UNORDERED_ACCESS == 0
             && !self.kept_from_memory()
             && (self.partial_rewrites >= GLYPH_CACHE_REWRITES
-                || (!self.blank && self.info.is_alpha_atlas()))
+                || (!self.blank && self.info.is_alpha_atlas())
+                || (movie_whole() && awaits_first_write(&self.info)))
     }
 
     /// Whether a blank texture is a single-mip `A8_UNORM` atlas waiting for its first glyph (#229:
     /// a first glyph packed near the top misses `probe_nonzero`'s middle sample).
     fn is_blank_glyph_cache(&self) -> bool {
-        self.blank && !self.kept_from_memory() && self.info.is_alpha_atlas()
+        self.blank
+            && !self.kept_from_memory()
+            && (self.info.is_alpha_atlas()
+                || (movie_whole()
+                    && awaits_first_write(&self.info)
+                    && self.info.dimension == Dimension::Tex2d
+                    && self.info.depth_or_layers == 1
+                    && self.info.size <= PROBE_WHOLE
+                    && !self.info.render_target()))
     }
 
     /// At the end of its hot window: whether it stays hot ([`Self::is_glyph_cache`]), renewed to
@@ -1531,6 +1540,17 @@ impl<B: ResourceBackend> Tracked<B> {
 fn awaits_first_write(info: &TextureInfo) -> bool {
     let desc = &info.layout.desc;
     desc.mips == 1 && desc.element_bytes <= 2 && info.flags & UNORDERED_ACCESS == 0
+}
+
+/// `BAREMETAL_MOVIE_WHOLE=1`: a movie plane (one mip of one or two bytes a texel that shaders do not
+/// write, as [`awaits_first_write`] tells them, up to `PROBE_WHOLE`) is probed as a glyph cache is:
+/// read whole once a frame while hot, blank ones until their first write. A Bink video (the
+/// intro's credit cards: CPU decode, BinkDoFrameAsyncMulti, into frame buffers the title
+/// registered) rewrites its planes every video frame, mostly in places a probe's samples miss on
+/// a sparse illustration, so a plane could show an old or blank frame (solid green) for seconds.
+fn movie_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MOVIE_WHOLE").as_deref() == Ok("1"))
 }
 
 /// The other format of an sRGB pair.
