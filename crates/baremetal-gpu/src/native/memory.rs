@@ -437,6 +437,14 @@ impl PoolTable {
         (g.generation, maps)
     }
 
+    /// For a diagnostic: the mapping holding `addr` as (start, length, pool, offset in the pool,
+    /// generation it was mapped at, the pool's length as the table has it).
+    pub fn debug_at(&self, addr: usize) -> Option<(usize, usize, usize, usize, u64, usize)> {
+        let g = self.lock();
+        let (&at, m) = g.maps.range(..=addr).next_back().filter(|&(&a, m)| addr < a + m.len)?;
+        Some((at, m.len, m.pool, m.offset, m.mapped_at, g.pools.get(&m.pool).map_or(0, |p| p.len)))
+    }
+
     /// What changed after generation `since`, read at one moment: the generation now, the title
     /// ranges whose mappings changed (merged, sorted), and the mappings that overlap those ranges
     /// (in title-address order, as [`Self::mappings`] gives them). `None` when the change log no

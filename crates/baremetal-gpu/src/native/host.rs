@@ -4290,10 +4290,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut c = self.contract.borrow_mut();
         let delta = previous.filter(|_| incremental).and_then(|(since, words)| {
             let (raw, ranges, maps) = self.memory.delta_since(since)?;
-            Some((raw, words, ranges, maps))
+            Some((since, raw, words, ranges, maps))
         });
         let (raw, words, differs) = match delta {
-            Some((raw, mut words, ranges, maps)) => {
+            Some((since, raw, mut words, ranges, maps)) => {
                 let ranges: Vec<(u64, u64)> = ranges.iter().map(|&(a, b)| (a as u64, b as u64)).collect();
                 let maps: Vec<Mapping> = maps
                     .iter()
@@ -4309,7 +4309,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let differs = addr::update_in(&mut words, &ranges, &maps, &mut c.pairs, first, unit, &|_, _| true);
                 if mode == Incremental::Check {
                     drop(c);
-                    self.check_incremental_table(&words, first, unit);
+                    self.check_incremental_table(&words, first, unit, since, raw, &ranges);
                     c = self.contract.borrow_mut();
                 }
                 (raw, words, differs)
@@ -4349,7 +4349,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// `BAREMETAL_TABLE_INCREMENTAL=check`: every page an incremental table and a whole build of the
     /// pool table as it is now would show; a difference is logged (the first 20).
-    fn check_incremental_table(&self, words: &[u32], first: u32, unit: u64) {
+    fn check_incremental_table(&self, words: &[u32], first: u32, unit: u64, since: u64, raw: u64, ranges: &[(u64, u64)]) {
         let (_, maps) = self.mapping_list();
         let mut c = self.contract.borrow_mut();
         let whole = addr::build_in(&maps, &mut c.pairs, first, unit, &|_, _| true);
@@ -4364,13 +4364,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 p += addr::PAGE;
             }
         }
+        // The title maps on other threads meanwhile: pages changed after the incremental table's
+        // generation are the next build's, not a difference.
+        let later = self.memory.changed_since(raw).unwrap_or_default();
+        let raced = |p: u64| later.iter().any(|&(lo, hi)| (p as usize) < hi && p as usize + addr::PAGE as usize > lo);
         let mut bad = 0u64;
         for &p in &pages {
             let (a, b) = (addr::page_entry(words, first, p), addr::page_entry(&whole, first, p));
-            if a != b {
+            if a != b && !raced(p) {
                 bad += 1;
-                if BAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-                    tracing::warn!(page = format!("{p:#x}"), incremental = ?a, whole = ?b, "incremental page table differs");
+                if BAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    let in_ranges = ranges.iter().any(|&(lo, hi)| p < hi && p + addr::PAGE > lo);
+                    let mapping = self.memory.debug_at(p as usize).map(|(at, len, pool, off, mapped_at, pool_len)| {
+                        format!("at {at:#x} len {len:#x} pool {pool} offset {off:#x} mapped_at {mapped_at} pool_len {pool_len:#x}")
+                    });
+                    tracing::warn!(page = format!("{p:#x}"), incremental = ?a, whole = ?b, since, raw, in_ranges, mapping = ?mapping, "incremental page table differs");
                 }
             }
         }
