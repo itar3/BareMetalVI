@@ -356,6 +356,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
     "BAREMETAL_PROVE_MESH_SPILL_COPIES",
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
+    "BAREMETAL_BUILDER_COHERENT_ALL",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -1204,7 +1205,8 @@ fn emit_fast(
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
-        builder_coherent: options.builder_coherent,
+        // Only the builder programs that read across groups (`lower::needs_coherence`).
+        builder_coherent: options.builder_coherent && lower::needs_coherence(p),
         descriptor_as_data: options.descriptor_as_data,
     };
     let guessed = graphics::is_guessed(c);

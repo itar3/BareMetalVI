@@ -36,6 +36,7 @@ mod synchronized;
 mod paired;
 mod rect;
 mod builder;
+pub(crate) use builder::needs_coherence;
 mod shader_opt;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;

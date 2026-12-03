@@ -86,3 +86,26 @@ fn a_builder_programs_coherent_load_and_atomic_are_fenced_through_coherent_views
     // The load, the atomic and the store each take the coherent UAV.
     assert_eq!(coherent.coherent_handles, 3);
 }
+
+/// A program of `body`'s GLOBAL instructions (each followed by a wait), as `ir::build` gives it.
+fn program(body: &[[u32; 2]]) -> ir::Program {
+    let mut w = vec![V_MOV_V1_ZERO];
+    for inst in body {
+        w.extend(inst);
+        w.push(S_WAITCNT_ALL);
+    }
+    w.push(S_ENDPGM);
+    let code: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ir::build(&code, false, 4).expect("ir::build")
+}
+
+/// Coherent views are for the builder programs that read what another group of their dispatch
+/// wrote: those with a coherent load or an atomic. The others keep plain, cached views.
+#[test]
+fn only_builder_programs_that_read_across_groups_need_coherent_views() {
+    assert!(lower::needs_coherence(&program(&[global(12, true, 0)])), "a glc load");
+    assert!(lower::needs_coherence(&program(&[global(50, false, 4)])), "an atomic");
+    assert!(lower::needs_coherence(&program(&[global(12, false, 0), global(50, false, 4)])), "a plain load and an atomic");
+    assert!(!lower::needs_coherence(&program(&[global(12, false, 0), global(28, false, 8)])), "a plain load and a store");
+    assert!(!lower::needs_coherence(&program(&[])), "no memory access");
+}

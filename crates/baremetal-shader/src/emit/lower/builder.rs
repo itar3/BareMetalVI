@@ -15,6 +15,34 @@
 
 use super::*;
 
+/// Whether `p` has what the coherent memory is for: a buffer or global atomic, or a coherent
+/// (`glc`, `dlc`) buffer or global load. A builder program with none of them does not read what
+/// another group of its own dispatch wrote, so it keeps plain (cached) views: the coherent view
+/// bypasses the GPU's caches on every access, and the builder runs whenever a level streams in
+/// (3 Dec: its dispatches took the intro's loading bursts from ~78 to ~143 ms of GPU time a frame).
+/// `BAREMETAL_BUILDER_COHERENT_ALL=1` makes every builder program coherent, as before.
+pub(crate) fn needs_coherence(p: &Program) -> bool {
+    if coherent_all() {
+        return true;
+    }
+    p.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        let name = inst.name();
+        name.starts_with("buffer_atomic")
+            || name.starts_with("global_atomic")
+            || match &inst.fields {
+                Fields::Buffer { cache, .. } => name.starts_with("buffer_load") && (cache.glc || cache.dlc),
+                Fields::Flat { cache, .. } => name.starts_with("global_load") && (cache.glc || cache.dlc),
+                _ => false,
+            }
+    })
+}
+
+/// `BAREMETAL_BUILDER_COHERENT_ALL=1` (a translation switch): every builder program coherent.
+fn coherent_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_BUILDER_COHERENT_ALL").as_deref() == Ok("1"))
+}
+
 impl Lower<'_> {
     /// Whether instruction `name` is an atomic fenced on both sides.
     pub(super) fn builder_fenced(&self, name: &str) -> bool {
