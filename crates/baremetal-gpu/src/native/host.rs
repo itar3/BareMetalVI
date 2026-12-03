@@ -2378,7 +2378,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             record_at(handle)
         };
-        if &record[..4] != b"vVIE" {
+        // A view the table holds, or a memory view named whole in its record
+        // (`BAREMETAL_PLACED_INLINE`): both were table records before inline records existed.
+        if !matches!(&record[..4], b"vVIE" | b"vPLC") {
             return None;
         }
         match crate::descriptor::view_record(record)? {
@@ -2459,7 +2461,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
         let rec = self.entry_record(heap, index);
-        if &rec[..4] != b"vVIE" {
+        // As [`Self::entry_texture`]: a table view or an inline memory view, never an inline
+        // constant buffer view.
+        if !matches!(&rec[..4], b"vVIE" | b"vPLC") {
             return None;
         }
         self.view_buffer(&crate::descriptor::view_record(rec)?)

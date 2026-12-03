@@ -4297,6 +4297,44 @@ fn placed_compressed_view_copy_keeps_its_own_sync_serial_and_expires_past_alias_
     glue::resource_released(object2);
 }
 
+/// `entry_texture` and `entry_buffer` answer the same for a memory view named whole in its record
+/// (`BAREMETAL_PLACED_INLINE`) as for the same view in the view table. They find characters'
+/// textures and per-figure blocks (#230); they took only table records, so inline memory views
+/// lost them (x1, 3 Dec: Lucia's top dark grey, Jason's tank black).
+#[test]
+fn entry_lookups_answer_the_same_for_inline_and_table_memory_views() {
+    use crate::descriptor::View;
+    let Some((t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 2 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    let address = pool.va(0x1_0000);
+    // A placed 2D texture (a description whose dimension word is past a buffer's) and a typed
+    // buffer of eight 4-byte elements, both at `address`.
+    let mut texture_res = [0u32; 14];
+    (texture_res[0], texture_res[1], texture_res[2]) = (3, 256, 128);
+    let mut texture_desc = [0u32; 16];
+    (texture_desc[10], texture_desc[11]) = (address as u32, (address >> 32) as u32);
+    let texture = View::Placed(false, texture_res, texture_desc);
+    let mut buffer_res = [0u32; 14];
+    buffer_res[0] = 1;
+    let mut buffer_desc = [0u32; 16];
+    (buffer_desc[1], buffer_desc[6], buffer_desc[7], buffer_desc[10], buffer_desc[11]) =
+        (1, 8, 4, address as u32, (address >> 32) as u32);
+    let buffer = View::Placed(false, buffer_res, buffer_desc);
+
+    crate::descriptor::record(at, texture.clone());
+    crate::descriptor::record(at + 32, buffer.clone());
+    let (texture_table, buffer_table) = (t.host.entry_texture(&heap, 0), t.host.entry_buffer(&heap, 1));
+    assert!(texture_table.is_some() && buffer_table.is_some(), "the table records answer: {texture_table:?} {buffer_table:?}");
+
+    assert!(crate::descriptor::record_placed_inline(at, &texture));
+    assert!(crate::descriptor::record_placed_inline(at + 32, &buffer));
+    assert_eq!(t.host.entry_texture(&heap, 0), texture_table, "an inline placed texture view");
+    assert_eq!(t.host.entry_buffer(&heap, 1), buffer_table, "an inline placed buffer view");
+    drop(views);
+}
+
 /// The bindless draw-source scan asks `entry_texture` of every shader-resource view a heap-indexed
 /// draw's words name, a few hundred a world frame (#345). It answers as `texture_info` does, and
 /// builds a description's console layout once, not at each question (about 80 us each under

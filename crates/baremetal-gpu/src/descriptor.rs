@@ -828,6 +828,17 @@ pub(crate) fn record(handle: u64, view: View) {
     }
 }
 
+/// Writes memory view `view` at `handle` named whole in its record ([`PLACED_TAG`]), as [`record`]
+/// does with `BAREMETAL_PLACED_INLINE=1`; false if it is not one that fits.
+#[cfg(test)]
+pub(crate) fn record_placed_inline(handle: u64, view: &View) -> bool {
+    let View::Placed(unordered, res, desc) = view else { return false };
+    let Some(words) = inline_placed(*unordered, res, desc) else { return false };
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+    true
+}
+
 /// The view table under either lock, for [`record`].
 enum Guard {
     Read(std::sync::RwLockReadGuard<'static, Views>),
