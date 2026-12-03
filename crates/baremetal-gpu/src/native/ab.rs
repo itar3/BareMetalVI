@@ -46,6 +46,19 @@ impl Switch {
 // High nibble selects switches to override. Low nibble holds their values.
 static OVERRIDES: AtomicU8 = AtomicU8::new(0);
 
+/// For a test: `switch` overridden on until the guard drops (the earlier overrides come back).
+#[cfg(test)]
+pub(super) fn force_on_for_test(switch: Switch) -> impl Drop {
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OVERRIDES.store(self.0, Relaxed);
+        }
+    }
+    let bit = switch.bit();
+    Restore(OVERRIDES.fetch_or(bit << 4 | bit, Relaxed))
+}
+
 struct Schedule {
     mask: u8,
     a: u8,

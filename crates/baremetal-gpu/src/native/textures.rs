@@ -4374,14 +4374,74 @@ pub(super) struct TextureUploads(Vec<(baremetal_metal::gfx::UploadTarget, Vec<Le
 #[cfg(target_os = "macos")]
 impl TextureUploads {
     pub(super) fn run(self) {
-        for (tex, levels) in self.0 {
-            for l in levels {
-                // A changed-row band (write watch) is only its rows: as a whole mip it is refused.
-                match l.rows {
-                    Some(rows) => tex.upload_rows((l.mip, l.slice), rows, &l.texels, l.row),
-                    None => tex.upload(l.mip, l.slice, &l.texels, l.row, l.slice_pitch),
-                }
+        // `BAREMETAL_PARALLEL_UPLOADS` (on unless 0): a batch of several textures is spread over the
+        // texture helper threads (`BAREMETAL_TEXTURE_HELPERS`), whole textures to a thread, so no
+        // texture is written from two threads at once. `replaceRegion` copies and rearranges the
+        // texels on the CPU: in the intro's loading bursts (>1 GB/s of new texels) it was the
+        // host thread's biggest cost, ~17% of its time (3 Dec, BAREMETAL_SAMPLE_ALL).
+        let bytes: usize = self.0.iter().flat_map(|(_, levels)| levels).map(|l| l.texels.len()).sum();
+        if parallel_uploads() && self.0.len() > 1 && bytes >= PARALLEL_UPLOAD_MIN && helpers::on() {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let jobs = Jobs(&self.0);
+            let work = || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((tex, levels)) = jobs.get(i) else { break };
+                upload_staged(tex, levels);
+            };
+            // False: the helpers are another caller's, and none of the work ran.
+            if helpers::run(&work) {
+                #[cfg(test)]
+                PARALLEL_UPLOAD_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
             }
+        }
+        for (tex, levels) in &self.0 {
+            upload_staged(tex, levels);
+        }
+    }
+}
+
+/// The staged uploads, shared with the helper threads for [`TextureUploads::run`].
+#[cfg(target_os = "macos")]
+struct Jobs<'a>(&'a [(baremetal_metal::gfx::UploadTarget, Vec<Level>)]);
+
+// SAFETY: each entry is taken by one thread (an atomic index), and a Metal texture's CPU writes
+// (`replaceRegion`) are safe from any thread when no other thread writes that texture; the
+// levels are plain bytes.
+#[cfg(target_os = "macos")]
+unsafe impl Sync for Jobs<'_> {}
+
+#[cfg(target_os = "macos")]
+impl Jobs<'_> {
+    /// Entry `i` (through the wrapper, so a closure shares the wrapper and not the slice).
+    fn get(&self, i: usize) -> Option<&(baremetal_metal::gfx::UploadTarget, Vec<Level>)> {
+        self.0.get(i)
+    }
+}
+
+/// Batches [`TextureUploads::run`] spread over the helpers (tests).
+#[cfg(all(test, target_os = "macos"))]
+static PARALLEL_UPLOAD_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Bytes of a batch from which [`TextureUploads::run`] spreads it over the helpers.
+#[cfg(target_os = "macos")]
+const PARALLEL_UPLOAD_MIN: usize = 1 << 20;
+
+/// `BAREMETAL_PARALLEL_UPLOADS` (on unless 0).
+#[cfg(target_os = "macos")]
+fn parallel_uploads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_UPLOADS").as_deref() != Ok("0"))
+}
+
+/// One texture's staged levels into its Metal texture.
+#[cfg(target_os = "macos")]
+fn upload_staged(tex: &baremetal_metal::gfx::UploadTarget, levels: &[Level]) {
+    for l in levels {
+        // A changed-row band (write watch) is only its rows: as a whole mip it is refused.
+        match l.rows.clone() {
+            Some(rows) => tex.upload_rows((l.mip, l.slice), rows, &l.texels, l.row),
+            None => tex.upload(l.mip, l.slice, &l.texels, l.row, l.slice_pitch),
         }
     }
 }
@@ -6627,6 +6687,43 @@ mod tests {
             post_cool_ms / (SUBMISSIONS - u64::from(HOT)) as f64,
         );
         assert_eq!(keys.len(), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod parallel_upload_tests {
+    use super::*;
+    use baremetal_backend::resources::{Format, ResourceBackend, TextureDesc};
+    use baremetal_metal::metal::Metal;
+
+    /// A batch of several textures' uploads spread over the helper threads
+    /// (`BAREMETAL_PARALLEL_UPLOADS`) lands as staged, each texture's texels in that texture.
+    #[test]
+    fn staged_uploads_spread_over_the_helpers_land_in_their_own_textures() {
+        let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
+        let _helpers = crate::native::ab::force_on_for_test(crate::native::ab::Switch::TextureHelpers);
+        assert!(helpers::on());
+        let (w, h) = (256usize, 256usize);
+        let textures: Vec<_> = (0..6)
+            .map(|_| metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap())
+            .collect();
+        let texels = |k: usize| -> Vec<u8> { (0..w * h * 4).map(|i| ((i * 31 + k * 7) % 251) as u8).collect() };
+        let batch = textures
+            .iter()
+            .enumerate()
+            .map(|(k, t)| {
+                let level = Level { rows: None, mip: 0, slice: 0, texels: texels(k), row: w * 4, slice_pitch: w * h * 4 };
+                (t.upload_target(), vec![level])
+            })
+            .collect();
+        let before = PARALLEL_UPLOAD_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+        TextureUploads(batch).run();
+        assert_eq!(PARALLEL_UPLOAD_RUNS.load(std::sync::atomic::Ordering::Relaxed), before + 1, "spread over the helpers");
+        for (k, t) in textures.iter().enumerate() {
+            let mut out = vec![0u8; w * h * 4];
+            metal.read_texture(t, 0, 0, &mut out, w * 4, 0);
+            assert!(out == texels(k), "texture {k} holds its own texels");
+        }
     }
 }
 
