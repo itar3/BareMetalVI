@@ -2696,13 +2696,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.stamp_current(stamp, memory, epoch)
     }
 
-    /// `BAREMETAL_MIRROR_RANGES` (on unless 0): whether no mapping of title memory `range` (none:
+    /// `BAREMETAL_MIRROR_RANGES=1` (off by default: in the intro it cut remirrors only ~6% and
+    /// cost more than it saved, m1/m2 3 Dec): whether no mapping of title memory `range` (none:
     /// a view of no title memory) changed after pool-table generation `since`. The changes since
     /// a generation are read once per generation and kept until the table moves on. Not with
     /// pool windows whose liveness can change (it is not in the change log).
     fn unchanged_since(&self, range: Option<(u64, u64)>, since: u64) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_RANGES").as_deref() != Ok("0")) {
+        if !*ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_RANGES").as_deref() == Ok("1")) {
             return false;
         }
         if super::windows::on() && !super::windows::all_live() {
