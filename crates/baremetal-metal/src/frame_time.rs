@@ -66,6 +66,10 @@ metrics! {
     HoldFence => ("hold_fence", Ms),
     HoldResource => ("hold_resource", Ms),
     HoldOther => ("hold_other", Ms),
+    WaitFence => ("wait_fence", Ms),
+    WaitResource => ("wait_resource", Ms),
+    WaitTitle => ("wait_title", Ms),
+    FencePollsBusy => ("fence_polls_busy", Count),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
@@ -418,8 +422,16 @@ pub fn lock_acquired(waiting: Instant, kind: Metric) -> LockTiming {
     #[cfg(target_os = "macos")]
     crate::self_sample::holder_set();
     let held = Instant::now();
-    TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
+    let waited = nanos(held.duration_since(waiting));
+    TOTAL.add(Metric::LockWait, waited);
     TOTAL.add(Metric::LockTakes, 1);
+    // Who waited: the title's own threads (fences, resources, the rest) apart from the host's.
+    match kind {
+        Metric::HoldFence => TOTAL.add(Metric::WaitFence, waited),
+        Metric::HoldResource => TOTAL.add(Metric::WaitResource, waited),
+        Metric::HoldMirror | Metric::HoldList | Metric::HoldOther => TOTAL.add(Metric::WaitTitle, waited),
+        _ => {}
+    }
     LockTiming { held, _cpu: kind.samples_cpu().then(CpuScope::start) }
 }
 

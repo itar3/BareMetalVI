@@ -183,7 +183,14 @@ thread_local! {
 #[cfg(test)]
 static TITLE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Copy)]
+/// A texture's description queued for the host ([`DeferredOp::TextureCreated`]).
+#[derive(Clone)]
+struct SendInfo(super::textures::TextureInfo);
+// SAFETY: its pointer is the texture's title-memory address, plain data read only by the host
+// under `TITLE`, as it is when the description is made under `TITLE` on the title's thread.
+unsafe impl Send for SendInfo {}
+
+#[derive(Clone)]
 enum DeferredOp {
     Created {
         handle: u64,
@@ -196,6 +203,12 @@ enum DeferredOp {
         record: [u8; 12],
         in_heap: bool,
     },
+    /// `BAREMETAL_RESOURCE_DEFER`: [`texture_created`], [`buffer_created`], [`resource_released`]
+    /// and [`pipeline_released`], applied in order with the descriptor ops by the next holder.
+    TextureCreated { res: usize, info: Box<SendInfo> },
+    BufferCreated { res: usize, addr: u64, len: u64, own: bool },
+    ResourceReleased { key: usize },
+    PipelineReleased { key: usize },
 }
 
 #[cfg(test)]
@@ -203,12 +216,14 @@ impl DeferredOp {
     fn handle(&self) -> u64 {
         match *self {
             Self::Created { handle, .. } | Self::Copied { handle, .. } => handle,
+            _ => 0,
         }
     }
 
     fn record(&self) -> [u8; 12] {
         match *self {
             Self::Created { record, .. } | Self::Copied { record, .. } => record,
+            _ => [0; 12],
         }
     }
 }
@@ -286,6 +301,16 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                     mirror_slot_expected(t, handle, Some(record));
                 }
             }
+            DeferredOp::TextureCreated { res, info } => t.texture_created(res, info.0),
+            DeferredOp::BufferCreated { res, addr, len, own } => match own {
+                true => t.host.register_own_buffer(res, addr, len),
+                false => t.host.register_buffer(res, addr, len),
+            },
+            DeferredOp::ResourceReleased { key } => {
+                t.host.release_resource(key);
+                t.texture_released(key);
+            }
+            DeferredOp::PipelineReleased { key } => forget_pipeline_under_title(t, key),
             DeferredOp::Copied { handle, record, in_heap } => {
                 if in_heap && !t.host.slot_matches(handle, record) {
                     continue;
@@ -1070,14 +1095,38 @@ pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
 }
 
 /// Syncs fence `fence`'s completed value from the host, queues pumped first.
+///
+/// `BAREMETAL_FENCE_POLL_TRY` (on unless 0): only if [`TITLE`] is free. While the host holds it (92% of
+/// a world frame, up to ~18 ms at a time) a title thread asking `GetCompletedValue` waited ~4 ms a
+/// poll (16 ms a frame in the intro), its render and streaming threads among them. Busy, the poll
+/// returns the title's copy of the value as it is: [`refresh`] syncs every completed fence each time
+/// the host lets go of `TITLE` after a timer tick (`REFRESH_DUE`), so it is a few ms old at most, as
+/// a console's is behind its GPU.
 pub(crate) fn fence_poll(fence: This) {
     frame_time::count(Metric::FencePolls, 1);
     let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
+    let poll = |t: &mut MetalTitle| {
         t.pump();
         let value = t.fence_value(fence as usize, initial);
         crate::fence::sync_host(fence, value);
-    });
+    };
+    if fence_poll_try() && split::replaying().is_none() && TITLE_READY.load(Ordering::Acquire) {
+        match try_lock_kind(Metric::HoldFence) {
+            Some(mut guard) => {
+                if let Some(t) = guard.as_mut() {
+                    poll(&mut t.0);
+                }
+            }
+            None => frame_time::count(Metric::FencePollsBusy, 1),
+        }
+        return;
+    }
+    with_title_kind(Metric::HoldFence, poll);
+}
+
+fn fence_poll_try() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_FENCE_POLL_TRY").as_deref() != Ok("0"))
 }
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
@@ -2243,6 +2292,10 @@ pub fn last_frame() -> Option<(usize, usize, Vec<u8>)> {
 /// A buffer resource object `res` of `len` bytes at title address `addr`.
 /// `own`: its memory is the host's (committed, or in a heap), not title memory a pool holds.
 pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
+    if resource_defer() && TITLE_READY.load(Ordering::Acquire) {
+        enqueue_deferred(DeferredOp::BufferCreated { res: res as usize, addr, len, own });
+        return;
+    }
     with_title_kind(Metric::HoldResource, |t| match own {
         true => t.host.register_own_buffer(res as usize, addr, len),
         false => t.host.register_buffer(res as usize, addr, len),
@@ -2254,19 +2307,41 @@ pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
 /// one's address (which drew text with the old variant's blend state: glyphs as boxes).
 pub(crate) fn pipeline_released(pipeline: This) {
     let key = pipeline as usize;
-    with_title_kind(Metric::HoldResource, |t| {
-        super::list_local::forget_pipeline(key);
-        t.pipelines.remove(&key);
-        t.rect_pipes.retain(|(k, _, _), _| *k != key);
-        t.console_pipes.retain(|(k, _), _| *k != key);
-        t.thread_pipes.remove(&key);
-    });
+    if resource_defer() && TITLE_READY.load(Ordering::Acquire) {
+        enqueue_deferred(DeferredOp::PipelineReleased { key });
+        return;
+    }
+    with_title_kind(Metric::HoldResource, |t| forget_pipeline_under_title(t, key));
+}
+
+/// [`pipeline_released`]'s work, under `TITLE`.
+fn forget_pipeline_under_title(t: &mut MetalTitle, key: usize) {
+    super::list_local::forget_pipeline(key);
+    t.pipelines.remove(&key);
+    t.rect_pipes.retain(|(k, _, _), _| *k != key);
+    t.console_pipes.retain(|(k, _), _| *k != key);
+    t.thread_pipes.remove(&key);
+}
+
+/// `BAREMETAL_RESOURCE_DEFER` (on unless 0): the title's resource and pipeline creations and
+/// releases queue with the descriptor ops ([`DeferredOp`]) instead of taking `TITLE`. Its
+/// streaming threads made them by the thousand while the host held `TITLE` (92% of a frame, up to
+/// ~18 ms at a time), waiting 8.8 ms a frame in the intro for 0.6 ms of work. Whoever takes `TITLE`
+/// next applies the queue first, in order (a release and the creation that reuses its address
+/// included), so no holder sees them out of order.
+fn resource_defer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_RESOURCE_DEFER").as_deref() != Ok("0"))
 }
 
 pub(crate) fn resource_released(res: This) {
     let key = res as usize;
     BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     DREW.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    if resource_defer() && TITLE_READY.load(Ordering::Acquire) {
+        enqueue_deferred(DeferredOp::ResourceReleased { key });
+        return;
+    }
     with_title_kind(Metric::HoldResource, |t| {
         t.host.release_resource(key);
         t.texture_released(key);
@@ -2298,6 +2373,10 @@ pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
 /// next submitted.
 pub(crate) fn texture_created(res: This) {
     if let Some(info) = crate::resource::texture_info(res) {
+        if resource_defer() && TITLE_READY.load(Ordering::Acquire) {
+            enqueue_deferred(DeferredOp::TextureCreated { res: res as usize, info: Box::new(SendInfo(info)) });
+            return;
+        }
         with_title_kind(Metric::HoldResource, |t| t.texture_created(res as usize, info));
     }
 }
