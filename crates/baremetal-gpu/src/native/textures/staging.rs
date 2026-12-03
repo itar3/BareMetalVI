@@ -27,7 +27,14 @@ impl Job {
         let hashed = started.elapsed();
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
-        let blank = changed && addressable && is_all_zero(tiled);
+        // A texture the host holds keeps the mips the title has unmapped (`BAREMETAL_KEEP_UNREADABLE`,
+        // on unless 0; [`unreadable_mips`]): zeros are not uploaded over them.
+        let kept = if unreadable && changed && self.uploaded_mips != 0 && keep_unreadable() {
+            unreadable_mips(&self.pools, self.memory, &self.layout)
+        } else {
+            0
+        };
+        let blank = changed && addressable && kept == 0 && is_all_zero(tiled);
         #[cfg(target_os = "macos")]
         let mut comparison = self
             .snapshot
@@ -35,7 +42,8 @@ impl Job {
             .filter(|_| changed)
             .map(|snapshot| snapshot.compare(self, tiled, unreadable, blank));
         #[cfg(target_os = "macos")]
-        let bands = comparison.as_mut().and_then(|c| c.bands.take());
+        // Row bands would carry the zeros of the kept mips: the levels are chosen below instead.
+        let bands = comparison.as_mut().and_then(|c| c.bands.take()).filter(|_| kept == 0);
         #[cfg(target_os = "macos")]
         let row_base = bands.as_ref().and(self.last);
         #[cfg(not(target_os = "macos"))]
@@ -49,13 +57,14 @@ impl Job {
                 // all-zero texture needs neither staging allocation, CPU detile, nor `replaceRegion`.
                 (Vec::new(), 0, Ok(()))
             } else {
-                detile_changed(
+                detile_changed_keeping(
                     &self.layout,
                     self.dimension,
                     self.format,
                     tiled,
                     self.uploaded_mips,
                     self.skip,
+                    kept,
                 )
             }
         });
@@ -70,6 +79,7 @@ impl Job {
             hash,
             probe,
             unreadable,
+            kept,
             blank,
             levels,
             cost: [read, hashed - read, started.elapsed() - hashed],

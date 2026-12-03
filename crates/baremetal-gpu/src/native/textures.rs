@@ -793,6 +793,20 @@ fn detile_changed(
     uploaded_mips: u32,
     skip: usize,
 ) -> (Vec<Level>, u32, Result<(), String>) {
+    detile_changed_keeping(layout, dimension, format, tiled, uploaded_mips, skip, 0)
+}
+
+/// [`detile_changed`] leaving the mips of `keep` (bit `m` for mip `m < 32`) out: what the host
+/// texture holds for them stays ([`unreadable_mips`]).
+fn detile_changed_keeping(
+    layout: &Layout,
+    dimension: Dimension,
+    format: u32,
+    tiled: &[u8],
+    uploaded_mips: u32,
+    skip: usize,
+    keep: u32,
+) -> (Vec<Level>, u32, Result<(), String>) {
     if !layout.addressable() {
         return (
             Vec::new(),
@@ -810,6 +824,9 @@ fn detile_changed(
     let mut detiled_mips = 0u32;
     for mip in skip as u32..layout.mips.len() as u32 {
         let bit = if mip < 32 { 1u32 << mip } else { 0 };
+        if keep & bit != 0 {
+            continue;
+        }
         if bit != 0 && uploaded_mips & bit == 0 && mip < layout.first_tail_mip {
             let mip_start = layout.mips[mip as usize].offset as usize;
             let mip_end = if mip > 0 {
@@ -843,6 +860,45 @@ fn detile_changed(
         detiled_mips |= bit;
     }
     (levels, detiled_mips, Ok(()))
+}
+
+/// The mips (bit `m` for mip `m < 32`) of a texture at `memory` with `layout` that some slice's
+/// memory does not wholly map: what a read of them found there is zeros, not the texture. Pool
+/// memory is checked mip by mip; a texture no pool maps at all counts as unreadable throughout.
+///
+/// A texture the host already holds keeps those mips (`Job::read`). The title unmaps a streamed
+/// texture's pages (a level dropped, pages moved or freed) while the host still shows it; the whole
+/// read then uploaded zeros over its texels, black until a later sync: ~100 times a second in the
+/// intro (3 Dec, `BAREMETAL_TRACE_PARTIAL_REGRESS`), the "textures go black and back" flicker. The
+/// console reads nothing the title unmapped, as the title clamps its views to what it holds.
+pub(super) fn unreadable_mips(pools: &PoolTable, memory: usize, layout: &Layout) -> u32 {
+    let slice_size = layout.slice_size as usize;
+    let size = slice_size * layout.slices as usize;
+    if size == 0 || pools.mapped_len(memory, size) == 0 {
+        return u32::MAX;
+    }
+    let mips = layout.mips.len().min(32);
+    let tail = layout.first_tail_mip as usize;
+    // Mips sit smallest first: mip `m` from its offset up to the next larger mip's. The tail's
+    // mips share the block before the first standard mip.
+    let tail_end = if tail == 0 { slice_size } else if tail < layout.mips.len() { layout.mips[tail - 1].offset as usize } else { 0 };
+    let mut mask = 0u32;
+    for mip in 0..mips {
+        let (start, end) = if mip >= tail {
+            (0, tail_end)
+        } else {
+            let end = if mip > 0 { layout.mips[mip - 1].offset as usize } else { slice_size };
+            (layout.mips[mip].offset as usize, end)
+        };
+        if end <= start {
+            continue;
+        }
+        let len = end - start;
+        if (0..layout.slices as usize).any(|s| pools.mapped_len(memory + s * slice_size + start, len) < len) {
+            mask |= 1 << mip;
+        }
+    }
+    mask
 }
 
 /// Detiles every mip of every slice of `tiled` (a texture's whole memory): the levels detiled,
@@ -4210,6 +4266,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 watch(|w| { w.dirty.insert(key); });
                 continue;
             }
+            // `BAREMETAL_TRACE_PARTIAL_REGRESS=1`: a texture uploaded whole before, read now with
+            // unreadable (zero-filled) parts and changed: its upload writes those zeros over texels
+            // the host texture held (black until the next sync).
+            if r.unreadable && !t.partial && t.uploads > 0 && r.levels.is_some() && t.last != Some(r.hash) && r.kept == 0 && env_set!("BAREMETAL_TRACE_PARTIAL_REGRESS") {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 40 || n.is_power_of_two() {
+                    tracing::info!(n, key = format!("{key:#x}"), fmt = t.info.format, w = t.info.width, h = t.info.height, mips = t.info.layout.mips.len(), uploads = t.uploads, "a whole texture read partly unreadable: zeros uploaded over its texels");
+                }
+            }
             t.partial = r.unreadable;
             t.skipped = 0;
             let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
@@ -4422,6 +4488,13 @@ impl Jobs<'_> {
 /// Batches [`TextureUploads::run`] spread over the helpers (tests).
 #[cfg(all(test, target_os = "macos"))]
 static PARALLEL_UPLOAD_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `BAREMETAL_KEEP_UNREADABLE` (on unless 0): [`unreadable_mips`] of a texture the host holds keep
+/// their texels.
+pub(super) fn keep_unreadable() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_KEEP_UNREADABLE").as_deref() != Ok("0"))
+}
 
 /// Bytes of a batch from which [`TextureUploads::run`] spreads it over the helpers.
 #[cfg(target_os = "macos")]
@@ -4647,6 +4720,8 @@ struct Ready {
     probe: crate::native::content_hash::Hash,
     /// Some of it could not be read (and counts as zeros).
     unreadable: bool,
+    /// Mips left as the host texture holds them: unmapped now ([`unreadable_mips`]).
+    kept: u32,
     /// All zeros.
     blank: bool,
     /// Detiled levels, bitmask of mips detiled, and how that went; `None` when the host texture
@@ -6687,6 +6762,51 @@ mod tests {
             post_cool_ms / (SUBMISSIONS - u64::from(HOT)) as f64,
         );
         assert_eq!(keys.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod keep_unreadable_tests {
+    use super::*;
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    /// A linear 256 x 256 RGBA8 texture of three mips (smallest first in memory, mip 0 last).
+    fn layout() -> Layout {
+        Layout::new(&Desc { dimension: Dimension::Tex2d, width: 256, height: 256, depth: 1, mips: 3, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR }).unwrap()
+    }
+
+    /// Mips whose pages the title unmapped are the ones flagged; memory no pool maps is all of them.
+    #[test]
+    fn unreadable_mips_are_the_ones_whose_memory_is_not_mapped() {
+        let l = layout();
+        let size = l.size as usize;
+        let memory = 0x10_0000usize;
+        let table = PoolTable::default();
+        assert_eq!(unreadable_mips(&table, memory, &l), u32::MAX, "no pool maps it");
+        let pool = PoolInfo { id: 1, base: 0x8000_0000, len: size.next_multiple_of(0x1000), memory_entry: None };
+        table.pool_created(&pool);
+        table.mapped(memory, size, &pool, 0);
+        assert_eq!(unreadable_mips(&table, memory, &l), 0, "all mapped");
+        // Mip 0 is the last and largest run: unmap its first page.
+        let mip0 = l.mips[0].offset as usize;
+        table.unmapped(memory + mip0, 0x1000);
+        assert_eq!(unreadable_mips(&table, memory, &l), 1, "only mip 0");
+    }
+
+    /// The kept mips are left out of the levels to upload; the others are detiled as before.
+    #[test]
+    fn kept_mips_are_not_detiled() {
+        let l = layout();
+        let tiled = vec![7u8; l.size as usize];
+        let (all, all_mips, ok) = detile_changed(&l, Dimension::Tex2d, 28, &tiled, u32::MAX, 0);
+        assert!(ok.is_ok());
+        assert_eq!((all.len(), all_mips), (3, 0b111));
+        let (kept, kept_mips, ok) = detile_changed_keeping(&l, Dimension::Tex2d, 28, &tiled, u32::MAX, 0, 0b001);
+        assert!(ok.is_ok());
+        assert_eq!(kept_mips, 0b110);
+        assert!(kept.iter().all(|level| level.mip != 0), "mip 0 is kept");
+        assert_eq!(kept.len(), 2);
     }
 }
 
