@@ -684,10 +684,27 @@ fn read_texture_chunk(
     whole
 }
 
+/// `BAREMETAL_PLAIN_TEXTURE_READS` (on unless 0): texture reads copy out of the pools' own
+/// mappings ([`PoolTable::read_mapped_plain`]) where [`super::plain_reads`] is on.
+#[cfg(target_os = "macos")]
+fn plain_texture_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_PLAIN_TEXTURE_READS").as_deref() != Ok("0"))
+}
+
 /// Reads `[at, at + out.len())` of title memory: coalescing mapped spans through [`PoolTable`]
 /// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
+    // `BAREMETAL_PLAIN_TEXTURE_READS` (on unless 0, with `BAREMETAL_PLAIN_READS`): out of the
+    // pools' own mappings, without the kernel ([`PoolTable::read_mapped_plain`]).
+    #[cfg(target_os = "macos")]
+    if super::plain_reads()
+        && plain_texture_reads()
+        && let Some(whole) = memory.and_then(|m| m.read_mapped_plain(at, out))
+    {
+        return whole;
+    }
     if let Some(whole) = memory.and_then(|m| {
         m.read_mapped_with(at, out, |span_at, dst| {
             if super::safe_read(span_at as *const u8, dst) {

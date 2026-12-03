@@ -144,6 +144,10 @@ impl Inner {
 #[derive(Default)]
 pub struct PoolTable {
     inner: Mutex<Inner>,
+    /// Held shared by [`Self::read_mapped_plain`] while it copies out of pools' own mappings, and
+    /// exclusively by `pool_released`: the runtime unmaps a pool's own mapping only after that
+    /// returns, so those copies run without `inner`, on several texture-read threads at once.
+    release_guard: std::sync::RwLock<()>,
     published_generation: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "macos")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
@@ -566,6 +570,62 @@ impl PoolTable {
         Some(whole)
     }
 
+    /// Reads `[addr, addr + out.len())` out of the pools' own mappings of every mapping over it
+    /// (scattered pages and several pools alike), with zeros where nothing is mapped: `Some(whole)`;
+    /// `None` when no mapping overlaps it, or one that does lies in a pool without a mapping of its
+    /// own (the caller then reads the kernel's way). Unlike [`Self::read_plain`] it copies without
+    /// `inner`, under `release_guard` shared: whole textures, on several threads at once, at a
+    /// plain copy's speed. The kernel read it replaces for texture reads ran ~4x slower and once
+    /// per span (3 Dec: ~3 GB/s per texture-read thread in the intro's loading bursts).
+    ///
+    /// The bytes are those the pool held at the copy, as [`Self::read_plain`] gives them.
+    pub fn read_mapped_plain(&self, addr: usize, out: &mut [u8]) -> Option<bool> {
+        if out.is_empty() {
+            return Some(true);
+        }
+        let end = addr.checked_add(out.len())?;
+        let _reading = self.release_guard.read().unwrap_or_else(|e| e.into_inner());
+        // (title start, title stop, the same bytes in the pool's own mapping)
+        let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
+        {
+            let g = self.lock();
+            let before = g.maps.range(..addr).next_back().filter(|&(&a, m)| a.saturating_add(m.len) > addr);
+            for (&a, m) in before.into_iter().chain(g.maps.range(addr..end)) {
+                let Some(pool) = g.pools.get(&m.pool).filter(|_| m.len != 0) else { continue };
+                let (start, stop) = (addr.max(a), end.min(a.saturating_add(m.len)));
+                if start >= stop {
+                    continue;
+                }
+                let (from, to) = (m.offset + (start - a), m.offset + (stop - a));
+                if pool.base == 0 || to > pool.len {
+                    return None;
+                }
+                pieces.push((start, stop, pool.base + from));
+            }
+        }
+        if pieces.is_empty() {
+            return None;
+        }
+        let (mut cur, mut whole) = (addr, true);
+        for (start, stop, src) in pieces {
+            if cur < start {
+                out[cur - addr..start - addr].fill(0);
+                whole = false;
+            }
+            // SAFETY: `src` is `stop - start` bytes inside the pool's own mapping (checked against
+            // its length above), which stays mapped while `release_guard` is held shared:
+            // `pool_released` takes it exclusively, and the runtime unmaps that mapping only after
+            // `pool_released` returns.
+            unsafe { copy_volatile(src as *const u8, &mut out[start - addr..stop - addr]) };
+            cur = stop;
+        }
+        if cur < end {
+            out[cur - addr..].fill(0);
+            whole = false;
+        }
+        Some(whole)
+    }
+
     /// Copies `[addr, addr + out.len())` of title memory out of the pool's own mapping when one
     /// pool shows all of it in one contiguous run ([`Self::with_linear_mapping`]); false when it
     /// does not (unmapped bytes, two pools, a gap), when `out` is empty or longer than
@@ -668,6 +728,8 @@ impl PoolObserver for PoolTable {
         // BAREMETAL_NATIVE_UNMAP_DRAIN: before the pool table forgets the pool, and before its
         // pages go (unlocked: the GPU's completions do not take the table).
         super::drain::leaving("pool release", pool.base, pool.len);
+        // No copy out of the pool's own mapping is running past this point ([`Self::read_mapped_plain`]).
+        let _releasing = self.release_guard.write().unwrap_or_else(|e| e.into_inner());
         let mut g = self.lock();
         g.generation += 1;
         g.pools.remove(&pool.id);
@@ -1220,6 +1282,63 @@ mod plain_read_tests {
         assert!(!t.read_plain(at, &mut []));
         let mut long = vec![0u8; PLAIN_READ_MAX + 1];
         assert!(!t.read_plain(at, &mut long));
+    }
+
+    /// A whole read over scattered pages of two pools, with a gap, copies each page from where its
+    /// pool holds it and zeros the gap, as a kernel read over the title's views would show it.
+    #[test]
+    fn a_mapped_plain_read_follows_scattered_pages_and_zeros_gaps() {
+        let a_bytes: Vec<u8> = (0..0x4000u32).map(|i| (i % 251) as u8).collect();
+        let b_bytes: Vec<u8> = (0..0x2000u32).map(|i| (i % 13 + 100) as u8).collect();
+        let title = vec![0xEEu8; 0x5000];
+        let at = title.as_ptr() as usize;
+        let t = PoolTable::default();
+        let a = PoolInfo { id: 1, base: a_bytes.as_ptr() as usize, len: a_bytes.len(), memory_entry: None };
+        let b = PoolInfo { id: 2, base: b_bytes.as_ptr() as usize, len: b_bytes.len(), memory_entry: None };
+        t.pool_created(&a);
+        t.pool_created(&b);
+        // Title pages: a's 3rd page, a's 1st, b's 2nd, nothing, a's 4th.
+        t.mapped(at, 0x1000, &a, 0x2000);
+        t.mapped(at + 0x1000, 0x1000, &a, 0);
+        t.mapped(at + 0x2000, 0x1000, &b, 0x1000);
+        t.mapped(at + 0x4000, 0x1000, &a, 0x3000);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&a_bytes[0x2000..0x3000]);
+        expected.extend_from_slice(&a_bytes[0..0x1000]);
+        expected.extend_from_slice(&b_bytes[0x1000..0x2000]);
+        expected.extend_from_slice(&[0u8; 0x1000]);
+        expected.extend_from_slice(&a_bytes[0x3000..0x4000]);
+        let mut out = vec![0x55u8; 0x5000];
+        assert_eq!(t.read_mapped_plain(at, &mut out), Some(false), "a gap: not whole");
+        assert_eq!(out, expected);
+        // Inside the mapped pages only, from odd offsets: whole.
+        let mut out = vec![0u8; 0x2000 - 7];
+        assert_eq!(t.read_mapped_plain(at + 5, &mut out), Some(true));
+        assert_eq!(out, expected[5..0x2000 - 2]);
+        // Nothing mapped there, and an empty read.
+        assert_eq!(t.read_mapped_plain(at + 0x3000, &mut [0u8; 64]), None);
+        assert_eq!(t.read_mapped_plain(at, &mut []), Some(true));
+    }
+
+    /// A pool without a mapping of its own, or a released one, is left to the kernel's read.
+    #[test]
+    fn a_mapped_plain_read_leaves_pools_it_cannot_copy_from() {
+        let pool_bytes = vec![3u8; 0x2000];
+        let title = vec![4u8; 0x2000];
+        let at = title.as_ptr() as usize;
+        let t = PoolTable::default();
+        let own = PoolInfo { id: 1, base: pool_bytes.as_ptr() as usize, len: pool_bytes.len(), memory_entry: None };
+        let none = PoolInfo { id: 2, base: 0, len: 0x1000, memory_entry: None };
+        t.pool_created(&own);
+        t.pool_created(&none);
+        t.mapped(at, 0x1000, &own, 0);
+        t.mapped(at + 0x1000, 0x1000, &none, 0);
+        assert_eq!(t.read_mapped_plain(at, &mut [0u8; 0x2000]), None, "a pool with no mapping of its own");
+        let mut out = [0u8; 16];
+        assert_eq!(t.read_mapped_plain(at, &mut out), Some(true));
+        assert_eq!(out, [3u8; 16]);
+        t.pool_released(&own);
+        assert_eq!(t.read_mapped_plain(at, &mut out), None, "released");
     }
 
     #[test]
