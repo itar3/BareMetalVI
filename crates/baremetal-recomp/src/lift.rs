@@ -42,6 +42,9 @@ pub struct Ctx<'a> {
     pub image_base: u64,
     /// Is this VA the start of a function in the unit (direct call target)?
     pub is_func: &'a (dyn Fn(u64) -> bool + Sync),
+    /// BAREMETAL_LIFT_ABI_SPILL (#745, [`crate::saved_regs`]): set, a call spills only what the ABI lets the callee
+    /// read, unless this says the callee at that address reads a register the ABI preserves. Unset: the full spill.
+    pub saved_reads: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
 }
 
 #[derive(Default)]
@@ -124,6 +127,7 @@ pub fn table_unit(image_base: u64, starts: &[u64], pads: &[(u64, u64)]) -> Strin
         let _ = writeln!(c, "  {{ {:#x}, {n}, {pad} }},", va - image_base);
     }
     let _ = writeln!(c, "}};\nconst unsigned rt_table_n = {};", entries.len());
+    let _ = writeln!(c, "#ifdef RT_FIXED_BASE\nconst u64 rt_fixed_base = IMAGE_BASE;\n#endif");
     c
 }
 
@@ -441,9 +445,29 @@ impl L<'_> {
         }
     }
 
+    /// The spill and reload around a call ([`Ctx::saved_reads`]). The full ones in a function with landing pads (its
+    /// frame is resumed with what the `Cpu` holds), for a call through memory at a fixed address (an import: host code
+    /// may read every register) and for a callee that reads a register the ABI preserves.
+    fn call_spill(&self, i: &Instruction) -> (&'static str, &'static str) {
+        let abi = self.ctx.saved_reads.is_some_and(|reads| {
+            self.f.landing_pads.is_empty()
+                && match i.op0_kind() {
+                    OpKind::NearBranch64 => !reads(i.near_branch_target()),
+                    OpKind::Register => true,
+                    _ => !i.is_ip_rel_memory_operand() && i.memory_base() != Register::None,
+                }
+        });
+        match (abi, self.y) {
+            (false, _) => (self.sp(), self.rl()),
+            (true, false) => ("SPILL_CALL()", "RELOAD_CALL()"),
+            (true, true) => ("SPILLY_CALL()", "RELOADY_CALL()"),
+        }
+    }
+
     fn call(&mut self, i: &Instruction) -> R<()> {
         let ret = i.next_ip();
         let push = format!("r4 -= 8; st64((u8*)r4, (u64)H({ret:#x}ull));");
+        let (sp, rl) = self.call_spill(i);
         match i.op0_kind() {
             OpKind::NearBranch64 => {
                 let t = i.near_branch_target();
@@ -452,15 +476,11 @@ impl L<'_> {
                 } else {
                     format!("rt_dispatch(c, (u64)H({t:#x}ull));")
                 };
-                self.emit(&format!("{{ {push} {}; {callee} {}; }}", self.sp(), self.rl()));
+                self.emit(&format!("{{ {push} {sp}; {callee} {rl}; }}"));
             }
             _ => {
                 let t = self.rd(i, 0, 64)?;
-                self.emit(&format!(
-                    "{{ u64 t = {t}; {push} {}; rt_dispatch(c, t); {}; }}",
-                    self.sp(),
-                    self.rl()
-                ));
+                self.emit(&format!("{{ u64 t = {t}; {push} {sp}; rt_dispatch(c, t); {rl}; }}"));
             }
         }
         Ok(())
@@ -1154,10 +1174,10 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
             let (o, errs) = lift_core(ctx, &pruned, false);
             match errs.into_iter().next() {
                 Some(_) => Err(e),
-                None => Ok(o),
+                None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
             }
         }
-        None => Ok(o),
+        None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
     }
 }
 
@@ -1319,6 +1339,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         l.o.push_str("default: rt_trap(\"resume at an address this function has no entry for (continuing after a fault needs landing pads in the function)\"); }\n");
     }
     let mut expect = f.begin_va;
+    // Each instruction's own text and whether it has a shared memory operand, for BAREMETAL_LIFT_TSO=relaxed.
+    let mut spans = Vec::with_capacity(f.ins.len());
     for i in f.ins {
         if i.ip() != expect {
             // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
@@ -1334,12 +1356,21 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
             // The barrier keeps the compiler from moving the stores after the access that may fault.
             let _ = writeln!(l.o, "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", l.sp(), i.ip());
         }
-        if let Err(e) = l.insn(i, &labels) {
+        let at = l.o.len();
+        let lifted = l.insn(i, &labels);
+        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !l.spin.contains(&i.ip());
+        spans.push((at, l.o.len(), !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)));
+        if let Err(e) = lifted {
             errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
             if !all {
                 break;
             }
         }
+    }
+    if crate::tso_relaxed() {
+        let mut unknown: Vec<u64> = f.tables.values().flatten().copied().collect();
+        unknown.extend(pads.iter().chain(&resume_points).chain(&entries).chain(&l.jt).copied());
+        l.o = crate::tso_relaxed::relax(&l.o, f.ins, &spans, f.begin_va, &unknown);
     }
     // Falling off the end of a function is only legal after a non-returning call.
     let tail = fall_on(&l, expect, "fell off end of function");
@@ -1414,7 +1445,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1437,6 +1468,40 @@ mod tests {
     }
 
     #[test]
+    fn abi_spill_keeps_the_full_spill_where_the_callee_may_read_everything() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let (plain, reader) = (BASE + 0x2000, BASE + 0x3000);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.call(plain).unwrap();
+        a.call(reader).unwrap();
+        a.call(rax).unwrap();
+        // Through a slot at a fixed address (rip-relative, as an import call is); the slot's bytes do not matter here.
+        let mut slot = a.create_label();
+        a.call(qword_ptr(slot)).unwrap();
+        a.set_label(&mut slot).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at || va == plain || va == reader;
+        let reads = move |va: u64| va == reader;
+        let f = FuncIn { begin_va: at, end_va: at + bytes.len() as u64, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: Some(&reads) };
+        let c = lift_function(&ctx, &f).unwrap();
+        // The plain callee and `call rax`: the ABI spill; the reader and the import (`call [rip+x]`): the full one.
+        assert_eq!(c.matches("SPILL_CALL();").count(), 2, "{c}");
+        assert_eq!(c.matches("SPILL();").count(), 2 + 1, "{c}"); // two calls and the `ret`
+        // A function with landing pads keeps the full spill everywhere.
+        let f = FuncIn { landing_pads: vec![at + bytes.len() as u64 - 1], ..f };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(!c.contains("SPILL_CALL()"), "{c}");
+        // Off: no ABI spill at all.
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let f = FuncIn { landing_pads: vec![], ..f };
+        assert!(!lift_function(&ctx, &f).unwrap().contains("SPILL_CALL()"));
+    }
+
+    #[test]
     fn falling_off_the_end_tail_calls_a_function_there_and_traps_otherwise() {
         const BASE: u64 = 0x1_4000_0000;
         let at = BASE + 0x1000;
@@ -1448,12 +1513,12 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
         let with = move |va: u64| va == at || va == next;
-        let ctx = Ctx { image_base: BASE, is_func: &with };
+        let ctx = Ctx { image_base: BASE, is_func: &with, saved_reads: None };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
         assert!(fall_offs(&ctx, &f).is_empty());
         let without = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &without };
+        let ctx = Ctx { image_base: BASE, is_func: &without, saved_reads: None };
         assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
         assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
@@ -1477,7 +1542,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1501,7 +1566,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
