@@ -2666,7 +2666,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // the record. Address-only views and samplers have no single resource key.
             _ => None,
         };
+        // Only read with the switch on: a texture's range builds its layout, ~10% of the host
+        // thread when computed for every mirror.
         let range = match view {
+            _ if !mirror_ranges() => None,
             View::Constant(address, size) => Some(Some((*address, address + u64::from(*size)))),
             View::Shader(r, _) | View::Unordered(r, 0, _) => {
                 crate::resource::memory_range(*r as crate::object::This).map(Some)
@@ -2702,8 +2705,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// a generation are read once per generation and kept until the table moves on. Not with
     /// pool windows whose liveness can change (it is not in the change log).
     fn unchanged_since(&self, range: Option<(u64, u64)>, since: u64) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_RANGES").as_deref() == Ok("1")) {
+        if !mirror_ranges() {
             return false;
         }
         if super::windows::on() && !super::windows::all_live() {
@@ -3327,6 +3329,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     memory: Cell::new(memory),
                     // As [`Self::stamp_of`] notes it: a resource view's resource, a constant's bytes.
                     range: match (key, constant) {
+                        _ if !mirror_ranges() => None,
                         (Some(r), _) => crate::resource::memory_range(r as crate::object::This).map(Some),
                         (None, true) => Some(Some((addr, addr + u64::from(size)))),
                         (None, false) => None,
@@ -6837,3 +6840,10 @@ mod tests {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "mirror_tests.rs"]
 pub(super) mod mirror_tests;
+
+/// `BAREMETAL_MIRROR_RANGES=1` (off by default): mirror stamps keep the title memory their decode
+/// read and are revalidated by it ([`MirrorStamp`]'s `range`).
+fn mirror_ranges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_RANGES").as_deref() == Ok("1"))
+}

@@ -335,6 +335,20 @@ fn xor_bits(row: [u16; 4], block_log2: u32) -> Vec<xor_tables::Bit> {
     bits
 }
 
+/// The XOR equations' tables of a pattern row and block size, built once per process: they depend
+/// on nothing else (no pipe-bank XOR here), and building them (8704 entries, ~35 KiB) for every
+/// layout cost the native host thread ~10% of its time in the intro.
+fn shared_xor(row: [u16; 4], block_log2: u32) -> Arc<Xor> {
+    static XORS: std::sync::Mutex<Vec<(([u16; 4], u32), Arc<Xor>)>> = std::sync::Mutex::new(Vec::new());
+    let mut xors = XORS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, x)) = xors.iter().find(|(k, _)| *k == (row, block_log2)) {
+        return x.clone();
+    }
+    let x = Arc::new(Xor::new(xor_bits(row, block_log2), 0));
+    xors.push(((row, block_log2), x.clone()));
+    x
+}
+
 type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 
@@ -674,7 +688,7 @@ impl Layout {
             .then(|| {
                 let row = *xor_patterns(d.swizzle, thick)?
                     .get(config.row()? * 5 + element_log2 as usize)?;
-                Some(Arc::new(Xor::new(xor_bits(row, block_log2), 0)))
+                Some(shared_xor(row, block_log2))
             })
             .flatten();
         let addressable = !d.swizzle.xor() && d.samples == 1;
