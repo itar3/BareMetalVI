@@ -40,6 +40,11 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+/// A title queue's list type (0 direct, 2 compute, 3 copy).
+pub(crate) fn queue_kind(this: This) -> u32 {
+    queue(this).kind
+}
+
 fn queue<'a>(this: This) -> &'a Queue {
     // SAFETY: called from queue methods only.
     unsafe { &*this.cast::<Queue>() }

@@ -104,12 +104,15 @@ pub(super) fn post_submit(queue: This, lists: &[This]) -> bool {
     // mutexes and the host thread replays them; this thread takes no `TITLE`.
     if let Some(ops) = super::split::all_ops(lists) {
         let queue = queue as usize;
+        let posted = SubmitTiming::posted(queue as This);
         post(move || {
+            let started = posted.started();
             if let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| {
                 UnderTitle(super::split::replay_all(t, &ops))
             }) {
                 submit_from(queue as This, &[], Some(copied));
             }
+            started.done();
         });
         return true;
     }
@@ -119,8 +122,72 @@ pub(super) fn post_submit(queue: This, lists: &[This]) -> bool {
         return false;
     };
     let queue = queue as usize;
-    post(move || submit_from(queue as This, &[], Some(copied)));
+    let posted = SubmitTiming::posted(queue as This);
+    post(move || {
+        let started = posted.started();
+        submit_from(queue as This, &[], Some(copied));
+        started.done();
+    });
     true
+}
+
+/// `BAREMETAL_TRACE_SUBMIT_KINDS=1`: per title queue type, how long a posted submission waited
+/// for the host thread and how long its encoding took, every 5 s (a copy queue's streaming
+/// uploads behind a frame of graphics work would show here).
+pub(super) struct SubmitTiming {
+    kind: u32,
+    at: Option<std::time::Instant>,
+}
+
+pub(super) struct SubmitStarted {
+    kind: u32,
+    at: Option<std::time::Instant>,
+}
+
+/// Per kind (0 direct, 1 bundle, 2 compute, 3 copy, 4+ other): count, ns waited, ns encoding.
+static SUBMIT_KINDS: [[std::sync::atomic::AtomicU64; 3]; 5] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 5];
+
+fn trace_submit_kinds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_TRACE_SUBMIT_KINDS").as_deref() == Ok("1"))
+}
+
+impl SubmitTiming {
+    fn posted(queue: This) -> Self {
+        let on = trace_submit_kinds();
+        Self { kind: if on { crate::queue::queue_kind(queue) } else { 0 }, at: on.then(std::time::Instant::now) }
+    }
+
+    fn started(self) -> SubmitStarted {
+        let Some(at) = self.at else { return SubmitStarted { kind: 0, at: None } };
+        let k = (self.kind as usize).min(4);
+        SUBMIT_KINDS[k][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SUBMIT_KINDS[k][1].fetch_add(at.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        SubmitStarted { kind: self.kind, at: Some(std::time::Instant::now()) }
+    }
+}
+
+impl SubmitStarted {
+    fn done(self) {
+        let Some(at) = self.at else { return };
+        let k = (self.kind as usize).min(4);
+        SUBMIT_KINDS[k][2].fetch_add(at.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            *last = Some(std::time::Instant::now());
+            let rows: Vec<String> = (0..5)
+                .filter_map(|k| {
+                    let n = SUBMIT_KINDS[k][0].swap(0, std::sync::atomic::Ordering::Relaxed);
+                    let wait = SUBMIT_KINDS[k][1].swap(0, std::sync::atomic::Ordering::Relaxed);
+                    let enc = SUBMIT_KINDS[k][2].swap(0, std::sync::atomic::Ordering::Relaxed);
+                    (n > 0).then(|| format!("kind {k}: {n} submits, waited {:.2} ms, encoded {:.2} ms each", wait as f64 / n as f64 / 1e6, enc as f64 / n as f64 / 1e6))
+                })
+                .collect();
+            tracing::info!(?rows, "submissions by queue kind (last 5 s)");
+        }
+    }
 }
 
 /// A queue signal or wait with the host thread: posted in order with the submissions. False
