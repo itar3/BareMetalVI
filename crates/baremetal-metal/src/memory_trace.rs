@@ -151,6 +151,32 @@ fn host_pages() -> Option<(libc::mach_port_t, u64)> {
     })
 }
 
+/// macOS's estimate of free memory in percent (`kern.memorystatus_level`, what `memory_pressure`
+/// prints as "System-wide memory free percentage"), read at most every 250 ms. It falls well before
+/// the GPU's paging stalls: 84% idle, 12-21% in the intro, 9% where frames took 1.3 s with 6.9 s of
+/// kernel time each and command buffers waited seconds (headless intro, 5 Dec).
+pub fn memory_free_percent() -> Option<u32> {
+    use std::sync::atomic::AtomicU32;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static VALUE: AtomicU32 = AtomicU32::new(u32::MAX);
+    // When it was read last, in ms after `START` plus one (0: never).
+    static READ_AT: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = READ_AT.load(Relaxed);
+    if last == 0 || now.saturating_sub(last) >= 250 {
+        READ_AT.store(now, Relaxed);
+        let mut level: u32 = 0;
+        let mut size = std::mem::size_of::<u32>();
+        // SAFETY: the name is a NUL-terminated C string; `level` has `size` writable bytes.
+        let result = unsafe {
+            libc::sysctlbyname(c"kern.memorystatus_level".as_ptr(), (&raw mut level).cast(), &mut size, std::ptr::null_mut(), 0)
+        };
+        VALUE.store(if result == 0 && size == std::mem::size_of::<u32>() { level.min(100) } else { u32::MAX }, Relaxed);
+    }
+    let value = VALUE.load(Relaxed);
+    (value != u32::MAX).then_some(value)
+}
+
 fn wired_mib() -> Option<u64> {
     let (host, page_bytes) = host_pages()?;
     let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
@@ -181,4 +207,12 @@ fn the_process_memory_line_counts_this_process() {
     let line = task_memory().expect("TASK_VM_INFO of the own task");
     assert!(!line.starts_with("footprint 0 MiB"), "{line}");
     assert!(line.contains("by VM tag"), "{line}");
+}
+
+#[test]
+fn free_memory_is_a_percentage_this_mac_reports() {
+    let free = memory_free_percent().expect("kern.memorystatus_level");
+    assert!(free <= 100, "{free}");
+    // A second read within 250 ms answers from the cache.
+    assert_eq!(memory_free_percent(), Some(free));
 }

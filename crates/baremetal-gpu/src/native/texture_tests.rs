@@ -4567,6 +4567,46 @@ fn a_heap_indexed_draw_gets_back_a_covered_texture_its_constants_name() {
     drop(views);
 }
 
+/// `BAREMETAL_SHADER_READ_MARKS=1`: a shader's read mark on an entry whose copy the budget gave
+/// up (its entry null) makes the copy again for the next submission (`textures::read_marks`): the
+/// entry shows it again and it is filled before that submission's draws.
+#[test]
+fn a_read_mark_on_an_entry_whose_copy_was_given_up_makes_it_again() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let info = t.info_of(key).unwrap().clone();
+    let views = vec![0u32; 32];
+    let at = views.as_ptr() as u64;
+    t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at), key);
+    assert!(t.host.mirror(at).unwrap());
+    let (heap, _) = t.host.heap_at(at).unwrap();
+    assert_eq!(heap.shows_at(0), Some(key));
+    // Given up as the budget's cold path does: entries null, the description pending.
+    t.host.evict_texture(key);
+    t.texture_released(key);
+    t.pending.insert(key, info);
+    assert_eq!(heap.shows_at(0), None);
+    assert!(t.host.is_evicted(key));
+    // Nothing marked: nothing changes.
+    t.take_read_marks_now();
+    assert_eq!(heap.shows_at(0), None);
+    // A shader reads entry 0 (`emit`, "Read marks"): bit VIEW_READS + 0 of the lock-words buffer.
+    let marks = t.host.lock_words().unwrap();
+    let bit = baremetal_shader::emit::VIEW_READS as usize;
+    // SAFETY: a word of the marks buffer; no GPU work runs.
+    unsafe { *marks.ptr().cast::<u32>().add(bit / 32) |= 1 << (bit % 32) };
+    t.take_read_marks_now();
+    assert_eq!(heap.shows_at(0), Some(key), "shown again");
+    assert!(t.host.texture_at(key).is_some() && !t.host.is_evicted(key));
+    assert!(t.unloaded.contains(&t.owner_of(key)), "filled before the submission's draws");
+    // SAFETY: as above.
+    assert_eq!(unsafe { *marks.ptr().cast::<u32>().add(bit / 32) }, 0, "the mark was taken");
+    drop(views);
+}
+
 /// `BAREMETAL_ENSURE_MEMO=1`: an entry the full pass left shown and uploaded is answered from
 /// its memo; a rewritten record, a texture registered again at its key, or 16 submissions send it
 /// through the full pass again, which ends with it shown.

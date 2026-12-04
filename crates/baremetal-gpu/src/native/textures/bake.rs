@@ -75,11 +75,16 @@ pub(crate) static BAKE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// the same submission named first.
 pub(crate) static BAKE_DISPATCH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// [`BAKE`] for entries shaders marked as read (`read_marks.rs`) that showed no texture.
+pub(crate) static BAKE_MARKS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// The heap-indexing work a scan's indices came from, for its counters and logs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Work {
     Draws,
     Dispatches,
+    /// Entries shaders marked as read (`read_marks.rs`).
+    Marks,
 }
 
 impl Work {
@@ -87,6 +92,7 @@ impl Work {
         match self {
             Work::Draws => &BAKE,
             Work::Dispatches => &BAKE_DISPATCH,
+            Work::Marks => &BAKE_MARKS,
         }
     }
 }
@@ -1093,7 +1099,19 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 found.made += usize::from(now);
                 found.still_null += usize::from(!now);
                 let n = bake[2].fetch_add(1, Relaxed);
-                if work == Work::Dispatches && (n < 64 || n.is_power_of_two()) {
+                if work == Work::Marks && (n < 64 || n.is_power_of_two()) {
+                    tracing::warn!(
+                        index,
+                        key = format!("{key:#x}"),
+                        placed = placed.is_some(),
+                        covered,
+                        evicted,
+                        mir,
+                        shown_now = now,
+                        null_sources = n + 1,
+                        "a shader read a heap entry that showed no texture (read mark): made again for the next submission"
+                    );
+                } else if work == Work::Dispatches && (n < 64 || n.is_power_of_two()) {
                     tracing::warn!(
                         pipeline,
                         index,
@@ -1186,6 +1204,18 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if crossed {
             let [d, t, n, u, m, s] = std::array::from_fn::<u64, 6, _>(|i| bake[i].load(Relaxed));
             let ms = BAKE_NS.load(Relaxed) / 1_000_000;
+            if work == Work::Marks {
+                tracing::info!(
+                    takes = d,
+                    textures = t,
+                    null = n,
+                    not_uploaded = u,
+                    made_again = m,
+                    still_null = s,
+                    "entries shaders marked as read that showed no texture, and the textures they name"
+                );
+                return found;
+            }
             if work == Work::Dispatches {
                 tracing::info!(
                     dispatches = d,

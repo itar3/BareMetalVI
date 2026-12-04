@@ -109,8 +109,18 @@ pub fn options() -> Options {
         // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
         // options, so of the shader cache key.
         native_f16: baremetal_core::switches::NATIVE_F16.on(),
+        // `BAREMETAL_SHADER_READ_MARKS=1`: texture reads at heap indices mark the index (`emit`,
+        // "Read marks"; `textures::read_marks`). Keyed only when on (`settings`).
+        read_marks: read_marks_on(),
         ..Options::default()
     }
+}
+
+/// Whether shaders mark the heap indices of the texture views they read
+/// (`BAREMETAL_SHADER_READ_MARKS=1`), for the host's `textures::read_marks`.
+pub(crate) fn read_marks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::SHADER_READ_MARKS.on())
 }
 
 /// `BAREMETAL_BARRIER_FENCE`: the form of group barriers that fence both LDS and UAVs (`emit`'s
@@ -353,8 +363,9 @@ pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
         return Some("reads title memory through the page table in a graphics pipeline");
     }
     // The host translates without write marks, so a shader's `view_marks` is its atomics' lock
-    // words, which it binds (`Binding::atomic_locks`) when the locks are on.
-    if shader.view_marks && !options().atomic_locks {
+    // words or its read marks, in the buffer it binds (`Binding::atomic_locks`) when either is on.
+    let o = options();
+    if shader.view_marks && !o.atomic_locks && !o.read_marks {
         return Some("needs write marks");
     }
     None

@@ -647,6 +647,8 @@ super::switches! {
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "0", Shader, Experimental, Value,
         "Bit 64 groups raw loads. Bit 128 folds exact quad swaps (#627, review by 2026-12-15)";
+    SHADER_READ_MARKS: Bool = "off", Shader, Experimental, OnlyOne,
+        "Texture reads at heap indices mark the index: the host knows which copies shaders read (COLD_HEAP_EVICT); cache key";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,

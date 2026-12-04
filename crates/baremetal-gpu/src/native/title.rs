@@ -635,6 +635,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// in-flight work has completed across all queues.
     pub(super) gpu_epoch: u64,
     pub(super) retired_epoch: u64,
+    /// The shaders' read marks: when taken, each sync's time (`textures::read_marks`).
+    pub(super) read_marks: super::textures::read_marks::State,
     pub(super) queue_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
     pub(super) pending_epochs: PendingEpochs<B::Fence>,
     /// Keys whose host texture keeps every level whatever `BAREMETAL_TEXTURE_DROP_TOP_MIP` says: a
@@ -799,6 +801,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
             gpu_epoch: 0,
             retired_epoch: 0,
+            read_marks: Default::default(),
             queue_fences: HashMap::new(),
             pending_epochs: VecDeque::new(),
             full: Default::default(),

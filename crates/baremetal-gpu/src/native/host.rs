@@ -4728,6 +4728,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(c.locks.clone().expect("made above"))
     }
 
+    /// The buffer of [`Self::lock_words`] if a shader was given it, without making it: where
+    /// shaders set their read marks (`textures::read_marks`).
+    pub(super) fn lock_words_made(&self) -> Option<Rc<Pages<B>>> {
+        self.contract.borrow().locks.clone()
+    }
+
+    /// The resource heaps the title made (the host's own contract heap apart).
+    pub(super) fn resource_heap_list(&self) -> Vec<Rc<NativeHeap<B>>> {
+        self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource).cloned().collect()
+    }
+
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
     fn lock_word_args(&self, p: &mut Prep<B>) -> Result<(), String> {
         let locks = self.lock_words()?;

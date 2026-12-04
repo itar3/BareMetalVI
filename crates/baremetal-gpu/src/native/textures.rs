@@ -41,6 +41,7 @@ const UNORDERED_ACCESS: u32 = 4;
 mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
+pub(super) mod read_marks;
 mod staging;
 
 #[cfg(target_os = "macos")]
@@ -4053,6 +4054,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for key in self.host.take_wanted() {
             self.realize(key);
         }
+        self.take_read_marks();
         let timed = lock_traced();
         let t = std::time::Instant::now();
         self.keep_to_budget();
@@ -5487,6 +5489,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // default because compute dispatches or missed bindless reads can sample an unchanged
         // heap entry after it is cleared.
         const COLD_HEAP_IDLE: u64 = 128;
+        // With the shaders' read marks (`read_marks.rs`) a copy's last use is known exactly: one
+        // goes only when unused for 30 s while memory is short (`None`: none goes now).
+        let cold_use_limit = if self.cold_heap_evict { self.cold_use_limit() } else { None };
         let (mut candidates, mut cold_heap, mut shown) = (Vec::new(), Vec::new(), 0);
         let keys: Vec<usize> = self.textures.keys().copied().collect();
         for key in keys {
@@ -5500,8 +5505,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else if self.host.texture_in_use(key) {
                 shown += t.host_bytes;
                 if self.cold_heap_evict {
-                    if self.holds_only_memory(key, t)
+                    if cold_use_limit.is_some_and(|limit| t.used <= limit)
+                        && self.holds_only_memory(key, t)
                         && Rc::strong_count(&t.texture) <= 2
+                        && !self.texture_paths.aliases.contains_key(&key)
                         && !self.heap_read_lately(key)
                         && self.retired_epoch > 0
                         && t.last_named_epoch < self.retired_epoch
@@ -5526,7 +5533,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
                 .sum();
             if freed_unshown < target_free && !cold_heap.is_empty() {
-                to_evict.extend(choose_evictions(cold_heap, target_free - freed_unshown));
+                let cold = choose_evictions(cold_heap, target_free - freed_unshown);
+                self.note_cold_given_up(&cold);
+                to_evict.extend(cold);
             }
             for key in to_evict {
                 let t = self.textures.get(&key).expect("a candidate");
