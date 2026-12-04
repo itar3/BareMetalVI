@@ -1720,10 +1720,30 @@ impl Resource {
     }
 }
 
-/// Whether `p` points at one of our resource objects: its first word, read
-/// without faulting, is the resource method table.
+/// The addresses of the live resource objects, in 16 shards by address. [`is_resource`] asks
+/// here: reading a candidate's first word without faulting took a kernel read
+/// (`mach_vm_read_overwrite`, ~0.8 us) for every object view mirrored, thousands a frame (pC
+/// profile: ~1.4% of the submission thread). An object is added when handed out
+/// ([`hand_out_resource`]) and removed by its last release, before its memory is freed.
+#[cfg(any(windows, target_os = "macos"))]
+type LiveShard = std::sync::RwLock<std::collections::HashSet<usize, baremetal_core::fast_hash::CacheBuildHasher>>;
+
+#[cfg(any(windows, target_os = "macos"))]
+fn live_shard(at: usize) -> &'static LiveShard {
+    static LIVE: std::sync::OnceLock<[LiveShard; 16]> = std::sync::OnceLock::new();
+    &LIVE.get_or_init(|| std::array::from_fn(|_| Default::default()))[(at >> 6) & 15]
+}
+
+/// Whether `p` points at one of our resource objects (a live one: [`live_shard`]).
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn is_resource(p: This) -> bool {
+    !p.is_null() && live_shard(p as usize).read().unwrap_or_else(|e| e.into_inner()).contains(&(p as usize))
+}
+
+/// [`is_resource`] the old way: `p`'s first word, read without faulting, is the resource method
+/// table (the registry's reference in tests).
+#[cfg(all(test, any(windows, target_os = "macos")))]
+pub(crate) fn is_resource_by_table(p: This) -> bool {
     let mut word = [0u8; 8];
     !p.is_null()
         && crate::queue::read_bytes(p as usize, &mut word)
@@ -2002,6 +2022,13 @@ fn hand_out_resource(
         (resource.data() as u64, desc.width, own)
     });
     let hr = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    // Live from here (a refused hand-out frees the object at once): [`is_resource`].
+    #[cfg(any(windows, target_os = "macos"))]
+    if hr == S_OK && !out.is_null() {
+        // SAFETY: handed out just now.
+        let at = unsafe { *out } as usize;
+        live_shard(at).write().unwrap_or_else(|e| e.into_inner()).insert(at);
+    }
     #[cfg(target_os = "macos")]
     if hr == S_OK && !out.is_null() {
         // SAFETY: handed out just now.
@@ -2477,6 +2504,9 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 }
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed_with::<Resource>(this, |_| {
+        // No longer live ([`is_resource`]), before its memory is freed.
+        #[cfg(any(windows, target_os = "macos"))]
+        live_shard(this as usize).write().unwrap_or_else(|e| e.into_inner()).remove(&(this as usize));
         #[cfg(target_os = "macos")]
         crate::native::glue::resource_released(this);
     })
@@ -2777,6 +2807,25 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `is_resource` (the live registry) answers as reading the method table did: yes for a made
+    /// resource object, no for other memory and null, and no once the object is released.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_live_registry_answers_as_the_method_table() {
+        let memory = vec![0u8; 1 << 16];
+        let words: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
+        let mut out = std::ptr::null();
+        let made = create_at_address(std::ptr::null(), memory.as_ptr() as u64, words.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut out);
+        assert_eq!(made, S_OK);
+        assert!(is_resource(out) && is_resource_by_table(out), "a made resource");
+        let other = memory.as_ptr() as This;
+        assert!(!is_resource(other) && !is_resource_by_table(other), "title memory");
+        assert!(!is_resource(std::ptr::null()) && !is_resource_by_table(std::ptr::null()));
+        assert_eq!(resource_release(out), 0);
+        assert!(!is_resource(out), "a released resource");
+    }
 
     /// `is_texture_described` answers as `texture_info(..).is_some()` does: a 2D texture with
     /// mips, an array, a volume, a buffer and a texture whose layout field the host does not know
