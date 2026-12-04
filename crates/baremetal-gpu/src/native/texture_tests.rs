@@ -4009,6 +4009,35 @@ fn budget_placed(t: &mut Title<baremetal_metal::metal::Metal>, pool: &Pool, at: 
     key
 }
 
+/// What an async page mapping changes under a copy is read again as soon as the mapping is applied
+/// (`sync_mapped`), before work posted after it runs; a copy elsewhere is left alone, and with
+/// `only_shown` so is one no entry shows. (4 Dec: the cell's table black for a frame as the camera
+/// turned, with `BAREMETAL_PAGE_MAPPINGS_ASYNC`.)
+#[test]
+fn copies_over_a_mapping_just_applied_are_read_again_at_once() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let under = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let apart = budget_placed(&mut t, &pool, 0x8000, 16, 0x55);
+    let unshown = budget_placed(&mut t, &pool, 0x4000, 16, 0x77);
+    let views = vec![0u32; 8];
+    show(&mut t, &views, under);
+    t.sync_dirty();
+    let before = (t.uploads_of(under), t.uploads_of(apart), t.uploads_of(unshown));
+    assert!(before.0 >= 1 && before.1 >= 1 && before.2 >= 1, "first uploads");
+    // What the new mapping shows under `under` and `unshown`.
+    pool.write(0, &vec![0x66; 0x1000]);
+    pool.write(0x4000, &vec![0x67; 0x400]);
+    let span = [(pool.va(0) as usize, 0x4400)];
+    assert_eq!(t.sync_mapped(&span, true), 1, "only the copy an entry shows");
+    assert_eq!(t.uploads_of(unshown), before.2, "left to its next use");
+    assert_eq!(t.sync_mapped(&[(pool.va(0x4000) as usize, 0x400)], false), 1, "every copy under it");
+    assert_eq!(t.uploads_of(unshown), before.2 + 1);
+    assert_eq!(t.uploads_of(under), before.0 + 1, "read again at once");
+    assert_eq!(t.uploads_of(apart), before.1, "not under the mapping");
+    assert_eq!(draw_sampling(&mut t, &pool, under, 4)[0], 0x66, "a draw samples the new bytes");
+    drop(views);
+}
+
 /// A title texture laid out exactly as a live copy over the same memory (here a placed view of
 /// an object's memory in the object's description) uses that copy's texture, counted once; one
 /// in another host format gets its own. A GPU write through the sharing key makes the shared

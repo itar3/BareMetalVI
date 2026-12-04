@@ -2897,6 +2897,28 @@ fn apply_realize(
     }
 }
 
+/// `BAREMETAL_MAPPING_SYNC` (on unless 0): the copies over an async page mapping are read again the
+/// moment it is applied ([`super::textures::Title::sync_mapped`]), on the host thread before the work
+/// posted after it. Left to the next submission's sync, a draw that waits on the GPU for the fence the
+/// title signals after the mapping had been read and encoded with the old pages' texels: black for a
+/// frame or more (the prison cell's table as the camera turned, 4 Dec, on the user's walk: 294 black
+/// blocks with `BAREMETAL_PAGE_MAPPINGS_ASYNC`, none without it, whose intro streaming then falls from
+/// ~88% to 68%). Every copy under the mapping: 38 blocks, the walk's frames 137 -> 151 ms;
+/// `=shown`, only those shown by an entry or heap-read lately: 138 blocks, 141 ms. Intro 93-96% both.
+pub(crate) fn mapped_now(spans: &[(usize, usize)]) {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("BAREMETAL_MAPPING_SYNC").as_deref() {
+        Ok("0") => None,
+        Ok("shown") => Some(true),
+        _ => Some(false),
+    });
+    let Some(only_shown) = mode else { return };
+    if spans.is_empty() {
+        return;
+    }
+    with_title_kind(Metric::HoldSync, |t| t.sync_mapped(spans, only_shown));
+}
+
 fn mirror_slot_expected(t: &mut MetalTitle, handle: u64, expected: Option<[u8; 12]>) {
     if let Err(e) = t.host.mirror_expected(handle, expected) {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

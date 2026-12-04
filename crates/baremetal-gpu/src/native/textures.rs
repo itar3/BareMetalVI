@@ -3641,6 +3641,32 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.sync(jobs);
     }
 
+    /// Reads again, now, the copies title memory fills that lie over `spans` (title addresses, start
+    /// and length): what a page mapping just applied changed under them. The async
+    /// `CopyPageMappings` calls it right after applying a mapping ([`super::glue::mapped_now`]).
+    /// `only_shown`: just those work may sample next (shown by a heap entry or read by a heap-indexed
+    /// draw lately); the others are read at their next use, as the mapping change marks them.
+    /// Returns how many copies it read.
+    pub(crate) fn sync_mapped(&mut self, spans: &[(usize, usize)], only_shown: bool) -> usize {
+        let keys: Vec<usize> = self
+            .textures
+            .iter()
+            .filter(|(_, t)| !t.info.render_target())
+            .filter(|(_, t)| {
+                let (at, size) = (t.info.memory as usize, t.info.size);
+                spans.iter().any(|&(start, len)| at < start.saturating_add(len) && start < at.saturating_add(size))
+            })
+            .map(|(&k, _)| k)
+            .filter(|&k| !only_shown || self.host.texture_in_use(k) || self.heap_read_lately(k))
+            .collect();
+        let jobs = self.jobs(keys);
+        let n = jobs.len();
+        if n > 0 {
+            self.sync(jobs);
+        }
+        n
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn sync_dirty_without_probe_deadline(&mut self) {
         let jobs = self.sync_jobs_within(None);
@@ -5905,10 +5931,10 @@ mod tests {
         // A history full of exemptions still lets the real clearing path release a shown copy.
         let mut f = super::super::host::mirror_tests::CoveredCopies::new();
         f.title.covered_history = h;
-        let old = f.place(0, 32);
+        let old = f.place(0x800, 16);
         let heap = f.show(old);
         let weak = Rc::downgrade(&f.title.host.texture_at(old).unwrap());
-        f.place(0x800, 16);
+        f.place(0, 32);
         assert!(f.title.covered.contains_key(&old));
         f.title.sync_dirty();
         assert!(weak.upgrade().is_none() && f.title.host.is_covered(old));

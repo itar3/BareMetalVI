@@ -916,6 +916,12 @@ extern "system" fn copy_page_mappings(
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
             }
+            // What the mapping changed is read again before the work posted after it.
+            let spans: Vec<(usize, usize)> = owned
+                .iter()
+                .map(|(at, ranges)| (*at as usize, ranges.iter().map(|&(_, _, n)| u64::from(n) * PAGE).sum::<u64>() as usize))
+                .collect();
+            crate::native::glue::mapped_now(&spans);
         });
         return S_OK;
     }
