@@ -4340,8 +4340,10 @@ fn entry_lookups_answer_the_same_for_inline_and_table_memory_views() {
     let address = pool.va(0x1_0000);
     // A placed 2D texture (a description whose dimension word is past a buffer's) and a typed
     // buffer of eight 4-byte elements, both at `address`.
+    // Width and height in their words (4 and 6); words 1 and 13 are padding, which a shape leaves
+    // out (`descriptor::placed_shape_of`).
     let mut texture_res = [0u32; 14];
-    (texture_res[0], texture_res[1], texture_res[2]) = (3, 256, 128);
+    (texture_res[0], texture_res[4], texture_res[6]) = (3, 256, 128);
     let mut texture_desc = [0u32; 16];
     (texture_desc[10], texture_desc[11]) = (address as u32, (address >> 32) as u32);
     let texture = View::Placed(false, texture_res, texture_desc);
