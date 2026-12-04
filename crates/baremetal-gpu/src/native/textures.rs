@@ -3341,12 +3341,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         true
     }
 
-    /// Placed copies over `[address, address + size)` that start elsewhere, which placed texture
-    /// `key` now covers, are marked covered: given up once nothing uses them
+    /// Placed copies lying wholly inside `[address, address + size)` that start elsewhere, which
+    /// placed texture `key` now covers, are marked covered: given up once nothing uses them
     /// ([`Self::give_up_covered`]). Guess: the title is done with a placed view once it places
-    /// another over its memory (it does so when it streams something else in). Never marked:
-    /// copies that hold what title memory does not (render targets, depth, GPU-written, ever
-    /// viewed for unordered access).
+    /// another over all of its memory (it does so when it streams something else in). A placement
+    /// over only part of a copy leaves it alone ([`covers_whole`]). Never marked: copies that hold
+    /// what title memory does not (render targets, depth, GPU-written, ever viewed for unordered
+    /// access).
     fn give_up_overlapped(&mut self, address: u64, key: usize, size: u64) {
         let end = address.saturating_add(size);
         let over: Vec<usize> = self
@@ -3359,6 +3360,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     let o = t.info.memory as u64;
                     o < end
                         && o + t.info.size as u64 > address
+                        && (cover_partial() || covers_whole(address, end, o, t.info.size as u64))
                         && self.holds_only_memory(*k, t)
                 })
             })
@@ -5037,6 +5039,23 @@ pub(super) fn choose_evictions(mut candidates: Vec<(usize, u64, u64)>, over: u64
         })
         .map(|(key, ..)| key)
         .collect()
+}
+
+/// Whether a placement over `[address, end)` covers the placed copy of `size` bytes at `old`: only
+/// when the copy lies wholly inside it. The title places views over part of a live texture, 4 or 16
+/// KiB steps apart (about 4,400 placements a second in the intro, 3 Dec; most overlapping only part
+/// of the copy they meet); taken as covering, the live copy's entries were cleared (rooms lit by
+/// it went dark: the prison cell after skipped cutscenes) or, with `BAREMETAL_COVERED_CLEAR=0`, it
+/// was kept frozen and read again with its own description over what the title wrote there since
+/// (hair as strands, page-sized black blocks). `BAREMETAL_COVER_PARTIAL=1` takes any overlap, as
+/// before.
+pub(super) fn covers_whole(address: u64, end: u64, old: u64, size: u64) -> bool {
+    old >= address && old.saturating_add(size) <= end
+}
+
+fn cover_partial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COVER_PARTIAL").as_deref() == Ok("1"))
 }
 
 /// Bytes of title memory under `ranges` (start, length), each byte once: copies over one memory

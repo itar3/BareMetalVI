@@ -2202,7 +2202,7 @@ fn covered_and_budget_eviction_drop_unshown_copies() {
         assert!(t.realize(key));
         key
     };
-    let covered = placed(0, 32);
+    let covered = placed(0x800, 16);
     let idle = placed(0x4000, 16);
     let covered_weak = Rc::downgrade(&t.host.texture_at(covered).unwrap());
     let idle_weak = Rc::downgrade(&t.host.texture_at(idle).unwrap());
@@ -2211,8 +2211,8 @@ fn covered_and_budget_eviction_drop_unshown_copies() {
     let heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
     crate::descriptor::create_srv(std::ptr::null(), covered as _, std::ptr::null(), start);
     assert!(t.host.mirror(start).unwrap());
-    // A placement at a different start covers the sampled copy.
-    t.texture_placed((base + 0x800) as u64, 123, 1, 1024);
+    // A placement at a different start over all of the sampled copy covers it.
+    t.texture_placed((base + 0x400) as u64, 123, 1, 0x3000);
     assert!(t.covered.contains_key(&covered));
     assert!(t.unloaded.contains(&covered) && !t.texture_watched(covered));
     t.sync_dirty();
@@ -2240,6 +2240,24 @@ fn covered_and_budget_eviction_drop_unshown_copies() {
 }
 
 /// Synthetic title memory and descriptors; Recording never asks for a Metal device.
+/// A placement over only part of a live copy (the title places views over part of a texture, 4 or
+/// 16 KiB apart) leaves it alone; only one over all of it covers it.
+#[test]
+fn only_a_placement_over_all_of_a_copy_covers_it() {
+    use crate::native::textures::covers_whole;
+    assert!(covers_whole(0, 0x1000, 0x800, 0x400));
+    assert!(covers_whole(0x800, 0xc00, 0x800, 0x400), "exactly its range");
+    assert!(!covers_whole(0x800, 0xc00, 0, 0x1000), "a view inside the old copy");
+    assert!(!covers_whole(0x800, 0x1800, 0, 0x1000), "straddling its end");
+    let mut f = CoveredCopies::new();
+    let big = f.place(0, 32); // [0, 0x1000)
+    let small = f.place(0x800, 16); // [0x800, 0xc00): inside `big`
+    assert!(!f.title.covered.contains_key(&big), "a view over part of a live copy does not cover it");
+    f.place(0x400, 32); // [0x400, 0x1400): all of `small`, part of `big`
+    assert!(f.title.covered.contains_key(&small));
+    assert!(!f.title.covered.contains_key(&big));
+}
+
 pub(in crate::native) struct CoveredCopies {
     pub(in crate::native) title: crate::native::title::Title<Recording>,
     memory: Vec<u32>,
@@ -2311,11 +2329,11 @@ impl Drop for CoveredCopies {
 #[test]
 fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     let mut f = CoveredCopies::new();
-    let old = f.place(0, 32);
+    let old = f.place(0x800, 16);
     let heap = f.show(old);
     let weak = Rc::downgrade(&f.title.host.texture_at(old).unwrap());
     let record = f.records;
-    let new = f.place(0x800, 16);
+    let new = f.place(0, 32);
     // Both retry caches must be discarded, including a pending attempt on a shown entry.
     heap.pending_mirror.borrow_mut().insert(0, ([7; 12], 0, 0));
     heap.typed_pending.borrow_mut().set(0, true, true);
@@ -2354,14 +2372,15 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     assert!(!copy_heap.typed_pending.borrow().has_explicit());
     assert!(copy_heap.pending_mirror.borrow().is_empty());
     assert!(f.title.host.take_wanted().is_empty());
-    assert_eq!(f.place(0, 32), old); // An explicit title placement can revive it.
+    assert_eq!(f.place(0x800, 16), old); // An explicit title placement can revive it.
     f.title.host.remirror_tables(&roots, None);
     f.title.sync_dirty();
     assert!(heap.shows_texture(old));
     assert_eq!(heap.heap.borrow()[&0].1, u32::MAX);
     assert_eq!(f.title.uploads_of(old), 1);
     assert_eq!(f.records, record, "the title never rewrote its record");
-    assert_eq!(f.title.covered_history.ping_pong, 1);
+    // Placed again inside the placement that covered it, it covers nothing back: no ping-pong.
+    assert_eq!(f.title.covered_history.ping_pong, 0);
 }
 
 /// The title copies the record of a view whose copy was given up as covered (`CopyDescriptors`
@@ -2371,9 +2390,9 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
 #[test]
 fn covered_clear_makes_a_copy_again_when_the_title_copies_its_record() {
     let mut f = CoveredCopies::new();
-    let old = f.place(0, 32);
+    let old = f.place(0x800, 16);
     let heap = f.show(old);
-    let new = f.place(0x800, 16);
+    let new = f.place(0, 32);
     f.title.sync_dirty();
     assert!(f.title.host.is_covered(old) && !heap.shows_texture(old));
     let info = f.title.pending[&old].clone();
@@ -2387,7 +2406,7 @@ fn covered_clear_makes_a_copy_again_when_the_title_copies_its_record() {
     assert_eq!((f.title.covered_history.copied, f.title.covered_history.ping_pong), (1, 0));
     // The same placement over it again does not cover it: the pair is exempt.
     for _ in 0..3 {
-        assert_eq!(f.place(0x800, 16), new);
+        assert_eq!(f.place(0, 32), new);
         f.title.sync_dirty();
         assert!(f.title.covered.is_empty() && f.title.host.knows(old) && heap.shows_texture(old));
     }
@@ -2399,9 +2418,9 @@ fn covered_clear_makes_a_copy_again_when_the_title_copies_its_record() {
 #[test]
 fn covered_clear_keeps_a_copy_whose_record_the_title_copies_first() {
     let mut f = CoveredCopies::new();
-    let old = f.place(0, 32);
+    let old = f.place(0x800, 16);
     let heap = f.show(old);
-    f.place(0x800, 16);
+    f.place(0, 32);
     assert!(f.title.covered.contains_key(&old));
     assert!(f.title.copied_while_covered(old));
     assert!(!f.title.copied_while_covered(old), "once");
@@ -2411,8 +2430,8 @@ fn covered_clear_keeps_a_copy_whose_record_the_title_copies_first() {
     // With the switch off the copy waits for its entries as before; a copy of the record is no news.
     let mut f = CoveredCopies::new();
     f.title.covered_clear = false;
-    let old = f.place(0, 32);
-    f.place(0x800, 16);
+    let old = f.place(0x800, 16);
+    f.place(0, 32);
     assert!(!f.title.copied_while_covered(old) && f.title.covered.contains_key(&old));
 }
 
@@ -2421,17 +2440,17 @@ fn covered_clear_keeps_a_copy_whose_record_the_title_copies_first() {
 #[test]
 fn covered_clear_exempts_views_the_title_keeps_placing_before_either_is_cleared() {
     let mut f = CoveredCopies::new();
-    let old = f.place(0, 32);
+    let old = f.place(0x800, 16);
     let heap = f.show(old);
-    let new = f.place(0x800, 16);
+    let new = f.place(0, 32);
     assert!(f.title.covered.contains_key(&old));
-    assert_eq!(f.place(0, 32), old);
+    assert_eq!(f.place(0x800, 16), old);
     assert!(f.title.covered.is_empty(), "the pair is exempt: the newer view is not covered in turn");
     for _ in 0..3 {
         f.title.sync_dirty();
         assert!(f.title.host.knows(old) && f.title.host.knows(new) && heap.shows_texture(old));
-        f.place(0x800, 16);
         f.place(0, 32);
+        f.place(0x800, 16);
         assert!(f.title.covered.is_empty());
     }
     assert_eq!((f.title.covered_history.copied, f.title.covered_history.ping_pong), (1, 0));
@@ -2440,9 +2459,9 @@ fn covered_clear_exempts_views_the_title_keeps_placing_before_either_is_cleared(
 #[test]
 fn covered_clear_keeps_copies_named_by_submissions_in_flight() {
     let mut f = CoveredCopies::new();
-    let old = f.place(0, 32);
+    let old = f.place(0x800, 16);
     let heap = f.show(old);
-    f.place(0x800, 16);
+    f.place(0, 32);
     assert!(f.title.names_wanted(), "covered copies require names even with the budget off");
     let list = CoveredCopies::list(&heap);
     let first = f.title.keep_named(std::iter::once(&list));
@@ -2462,9 +2481,9 @@ fn covered_clear_keeps_copies_named_by_submissions_in_flight() {
 #[test]
 fn covered_clear_keeps_a_copy_held_by_a_recorded_list() {
     let mut f = CoveredCopies::new();
-    let old = f.place(0, 32);
+    let old = f.place(0x800, 16);
     let heap = f.show(old);
-    let new = f.place(0x800, 16);
+    let new = f.place(0, 32);
     let mut list = NativeList::<Recording>::default();
     list.copy_texture_region(
         &f.title.host.texture_at(old).unwrap(), 0, 0, [0; 3], [1; 3],
@@ -2481,35 +2500,36 @@ fn covered_clear_keeps_a_copy_held_by_a_recorded_list() {
 #[test]
 fn covered_clear_reverse_displacement_keeps_both_copies() {
     let mut f = CoveredCopies::new();
-    let old = f.place(0, 32);
+    let old = f.place(0x800, 16);
     let heap = f.show(old);
-    let new = f.place(0x800, 16);
+    let new = f.place(0, 32);
     f.title.sync_dirty();
     assert!(f.title.host.is_covered(old));
     assert!(!f.title.realize(old));
     assert_eq!(f.title.covered_history.ping_pong, 0);
-    assert_eq!(f.place(0, 32), old);
-    assert_eq!(f.title.covered_history.ping_pong, 1);
+    assert_eq!(f.place(0x800, 16), old);
+    // The smaller copy placed again inside the larger covers nothing back: no ping-pong to exempt.
+    assert_eq!(f.title.covered_history.ping_pong, 0);
     // Explicit placements in both directions must preserve the exemption as well.
     for _ in 0..3 {
-        f.place(0x800, 16);
         f.place(0, 32);
+        f.place(0x800, 16);
         f.title.sync_dirty();
         assert!(f.title.host.knows(old) && f.title.host.knows(new));
         assert!(f.title.covered.is_empty());
     }
     f.title.host.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
     assert!(heap.shows_texture(old));
-    assert_eq!(f.title.covered_history.ping_pong, 1);
+    assert_eq!(f.title.covered_history.ping_pong, 0);
 }
 
 #[test]
 fn covered_clear_switch_off_preserves_the_shown_copy() {
     let mut f = CoveredCopies::new();
     f.title.covered_clear = false;
-    let old = f.place(0, 32);
+    let old = f.place(0x800, 16);
     let heap = f.show(old);
-    f.place(0x800, 16);
+    f.place(0, 32);
     f.title.sync_dirty();
     assert!(f.title.host.knows(old) && heap.shows_texture(old));
     assert_eq!(f.title.host.cleared(), 0);
@@ -2524,9 +2544,9 @@ fn covered_clear_switch_off_preserves_the_shown_copy() {
 fn covered_clear_keeps_gpu_written_and_unordered_copies() {
     for unordered in [false, true] {
         let mut f = CoveredCopies::new();
-        let old = f.place(0, 32);
+        let old = f.place(0x800, 16);
         let heap = f.show(old);
-        f.place(0x800, 16);
+        f.place(0, 32);
         assert!(f.title.covered.contains_key(&old));
         if unordered {
             let mut uav = [0u32; 10];

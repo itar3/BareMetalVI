@@ -1867,10 +1867,11 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
             (28, 4, 1, addr as u32, (addr >> 32) as u32);
         (res, srv)
     };
-    let (old_res, old_srv) = placed_desc(base as u64, 32);
-    let (cov_res, cov_srv) = placed_desc((base + 0x800) as u64, 16);
-    let old_key = super::textures::placed_key(base as u64, &old_res);
-    let cov_key = super::textures::placed_key((base + 0x800) as u64, &cov_res);
+    // `cov` lies over all of `old` (only a placement over all of a copy covers it).
+    let (old_res, old_srv) = placed_desc((base + 0x800) as u64, 16);
+    let (cov_res, cov_srv) = placed_desc(base as u64, 32);
+    let old_key = super::textures::placed_key((base + 0x800) as u64, &old_res);
+    let cov_key = super::textures::placed_key(base as u64, &cov_res);
     cleanup.keys.extend([old_key, cov_key]);
 
     // Place `old`, cover it with `cov`, overwrite `d`, and sweep `old` inside one `TITLE` lock
@@ -1986,10 +1987,11 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
             (28, 4, 1, addr as u32, (addr >> 32) as u32);
         (res, srv)
     };
-    let (old_res, old_srv) = placed_desc(base as u64, 32);
-    let (cov_res, cov_srv) = placed_desc((base + 0x800) as u64, 16);
-    let old_key = super::textures::placed_key(base as u64, &old_res);
-    let cov_key = super::textures::placed_key((base + 0x800) as u64, &cov_res);
+    // `cov` lies over all of `old` (only a placement over all of a copy covers it).
+    let (old_res, old_srv) = placed_desc((base + 0x800) as u64, 16);
+    let (cov_res, cov_srv) = placed_desc(base as u64, 32);
+    let old_key = super::textures::placed_key((base + 0x800) as u64, &old_res);
+    let cov_key = super::textures::placed_key(base as u64, &cov_res);
     cleanup.keys.extend([old_key, cov_key]);
 
     // Stress `TITLE` with concurrent `sync_dirty()` calls throughout the test to verify no

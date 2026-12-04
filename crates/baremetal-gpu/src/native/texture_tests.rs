@@ -4095,18 +4095,18 @@ fn show(t: &mut Title<baremetal_metal::metal::Metal>, views: &[u32], key: usize)
 fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
     let Some((mut t, pool)) = budget_title() else { return };
     t.covered_clear = false; // Preserve this regression's upstream wait semantics.
-    let old = budget_placed(&mut t, &pool, 0, 32, 0x44);
-    let shown = budget_placed(&mut t, &pool, 0x4000, 32, 0x33);
+    let old = budget_placed(&mut t, &pool, 0x800, 16, 0x44);
+    let shown = budget_placed(&mut t, &pool, 0x4800, 16, 0x33);
     let old_weak = std::rc::Rc::downgrade(&t.host.texture_at(old).unwrap());
     let shown_weak = std::rc::Rc::downgrade(&t.host.texture_at(shown).unwrap());
     let apart = budget_placed(&mut t, &pool, 0x8000, 16, 0x55);
-    let written = budget_placed(&mut t, &pool, 0xA000, 32, 0x77);
+    let written = budget_placed(&mut t, &pool, 0xA800, 16, 0x77);
     t.gpu_written(written);
     let views = vec![0u32; 8];
     show(&mut t, &views, shown);
-    let new = budget_placed(&mut t, &pool, 0x800, 16, 0x44);
-    let _ = budget_placed(&mut t, &pool, 0x4800, 16, 0x33);
-    let _ = budget_placed(&mut t, &pool, 0xA800, 16, 0x77);
+    let new = budget_placed(&mut t, &pool, 0, 32, 0x44);
+    let _ = budget_placed(&mut t, &pool, 0x4000, 32, 0x33);
+    let _ = budget_placed(&mut t, &pool, 0xA000, 32, 0x77);
     assert!(t.host.knows(old), "not at the placement itself");
     let _ = t.sync_jobs();
     assert!(!t.host.knows(old) && t.host.is_evicted(old), "covered and unused: given up");
@@ -4121,10 +4121,10 @@ fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
     assert!(!t.host.texture_in_use(shown));
     assert!(shown_weak.upgrade().is_none(), "the covered host copy is released");
     // The old view written again: back, and the new one stays.
-    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let res = crate::resource::test_texture_at(pool.va(0x800), (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
     let words = crate::resource::texture_desc(res).unwrap();
-    let info = crate::resource::placed_info(pool.va(0), &words).unwrap();
-    t.texture_placed(pool.va(0), old, 9141, info.size);
+    let info = crate::resource::placed_info(pool.va(0x800), &words).unwrap();
+    t.texture_placed(pool.va(0x800), old, 9141, info.size);
     let _ = t.sync_jobs();
     assert!(t.host.knows(new), "a copy coming back covers nothing anew");
     assert_eq!(draw_sampling(&mut t, &pool, old, 4), [0x44, 0, 0, 0x44]);
