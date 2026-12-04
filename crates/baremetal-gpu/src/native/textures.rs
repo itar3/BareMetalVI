@@ -3668,17 +3668,23 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// draw lately); the others are read at their next use, as the mapping change marks them.
     /// Returns how many copies it read.
     pub(crate) fn sync_mapped(&mut self, spans: &[(usize, usize)], only_shown: bool) -> usize {
-        let keys: Vec<usize> = self
-            .textures
-            .iter()
-            .filter(|(_, t)| !t.info.render_target())
-            .filter(|(_, t)| {
+        // The textures over a span ([`Title::range_index`] answers a superset), tested as before.
+        self.ensure_range_index();
+        let mut keys = Vec::new();
+        for &(start, len) in spans {
+            // A zero-length span still asks for what strictly contains it (one byte).
+            self.range_index.touching(range_index::Space::Title, start, start.saturating_add(len.max(1)), &mut keys);
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys.retain(|k| {
+            self.textures.get(k).is_some_and(|t| {
                 let (at, size) = (t.info.memory as usize, t.info.size);
-                spans.iter().any(|&(start, len)| at < start.saturating_add(len) && start < at.saturating_add(size))
+                !t.info.render_target()
+                    && spans.iter().any(|&(start, len)| at < start.saturating_add(len) && start < at.saturating_add(size))
             })
-            .map(|(&k, _)| k)
-            .filter(|&k| !only_shown || self.host.texture_in_use(k) || self.heap_read_lately(k))
-            .collect();
+        });
+        keys.retain(|&k| !only_shown || self.host.texture_in_use(k) || self.heap_read_lately(k));
         let jobs = self.jobs(keys);
         let n = jobs.len();
         if n > 0 {
@@ -3874,7 +3880,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             Some(c) => {
                 let mut keys = Vec::new();
                 for &(a, b) in c {
-                    self.range_index.touching(range_index::Space::Title, a, b, &mut keys);
+                    // A zero-length change still asks for what strictly contains it (one byte).
+                    self.range_index.touching(range_index::Space::Title, a, b.max(a.saturating_add(1)), &mut keys);
                 }
                 keys.sort_unstable();
                 keys.dedup();
