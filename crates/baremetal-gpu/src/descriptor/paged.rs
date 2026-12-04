@@ -61,6 +61,26 @@ impl<T> Paged<T> {
         })
     }
 
+    /// The slots of `range` that hold something, in order, with their indices: a page not made is
+    /// passed over whole, a made one read without finding it again for each slot (a bound table's
+    /// span, looked at for every draw).
+    pub(crate) fn for_each_in(&self, range: std::ops::Range<usize>, mut f: impl FnMut(usize, &T)) {
+        let end = range.end.min(self.len);
+        let mut at = range.start;
+        while at < end {
+            let first = at - at % PAGE;
+            let stop = (first + PAGE).min(end);
+            if let Some(Some(page)) = self.pages.get(first / PAGE) {
+                for (k, slot) in page[at - first..stop - first].iter().enumerate() {
+                    if let Some(t) = slot {
+                        f(at + k, t);
+                    }
+                }
+            }
+            at = stop;
+        }
+    }
+
     /// Slot `index`, to write; none past the end. Its page is made only if
     /// `make` (the write is of something): with no page the slot is empty,
     /// and writing nothing there is no change, so none is returned.
@@ -85,6 +105,23 @@ impl<T> Paged<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `for_each_in` answers as reading each slot of the range with `get` does: ranges across pages
+    /// made and not made, partial at both ends, empty, and past the end.
+    #[test]
+    fn for_each_in_answers_as_reading_each_slot() {
+        let mut table = super::Paged::new(5 * super::PAGE + 17);
+        for index in [3, 255, 256, 700, 1023, 1024, 4 * super::PAGE + 16] {
+            *table.slot(index, true).unwrap() = Some(index * 10);
+        }
+        let ranges = [0..0, 0..5, 2..300, 255..257, 300..1000, 600..1300, 0..5 * super::PAGE + 17, 1000..9000, 1300..1400];
+        for range in ranges {
+            let mut found = Vec::new();
+            table.for_each_in(range.clone(), |i, t| found.push((i, *t)));
+            let want: Vec<(usize, usize)> = range.clone().filter_map(|i| table.get(i).map(|t| (i, *t))).collect();
+            assert_eq!(found, want, "{range:?}");
+        }
+    }
     use std::sync::{Arc, Mutex};
 
     fn made<T>(table: &Paged<T>) -> usize {

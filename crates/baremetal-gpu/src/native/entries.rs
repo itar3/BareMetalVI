@@ -77,9 +77,7 @@ impl<T> Entries<T> {
     pub fn for_each_in(&self, range: std::ops::Range<usize>, mut f: impl FnMut(usize, &T)) {
         if self.occupied == 0 { return; }
         if let Some(d) = &self.dense {
-            (range.start..range.end.min(self.slots)).for_each(|i| {
-                if let Some(v) = d.get(i) { f(i, v); }
-            });
+            d.for_each_in(range.start..range.end.min(self.slots), &mut f);
         }
         if !self.sparse.is_empty() {
             self.sparse.range(range).for_each(|(&i, v)| f(i, v));
