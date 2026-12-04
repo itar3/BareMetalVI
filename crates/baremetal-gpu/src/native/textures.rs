@@ -50,6 +50,7 @@ pub use write_watch::{note_texture_copy, note_texture_write};
 pub(crate) mod helpers;
 #[cfg(target_os = "macos")]
 mod memory_trace;
+pub(super) mod range_index;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -2509,6 +2510,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 last_named_epoch: 0,
             },
         );
+        self.index_texture(key);
         if switch::on(switch::REMIRROR) {
             self.host.remirror_shown(key);
         }
@@ -3123,6 +3125,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut follow = was_sharer.filter(|&o| share && !is_placed_key(key) && is_placed_key(o));
         self.trimmed.remove(&key);
         if let Some(t) = self.textures.remove(&key) {
+            self.range_index.remove(key);
             self.budget.live = self.budget.live.saturating_sub(t.host_bytes);
             let at = t.info.memory as usize;
             if let Some(keys) = self.at_memory.get_mut(&at) {
@@ -3172,6 +3175,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     follow = Some(first);
                 }
                 self.textures.insert(first, t);
+                self.index_texture(first);
                 if !heirs.is_empty() {
                     self.shared.entry(first).or_default().append(&mut heirs);
                 }
@@ -3192,6 +3196,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     self.trimmed.insert(placed);
                 }
                 self.textures.insert(placed, t);
+                self.index_texture(placed);
                 if !heirs.is_empty() {
                     self.shared.entry(placed).or_default().append(&mut heirs);
                 }
@@ -3821,7 +3826,29 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// others' cannot have moved. The world remaps some range at nearly every submission, and
     /// asking every live texture's pool ranges each time took about 11 ms a world frame under the
     /// title lock.
+    /// Indexes texture `key` under its title range and pool origin ([`Title::range_index`]).
+    fn index_texture(&mut self, key: usize) {
+        if let Some(t) = self.textures.get(&key) {
+            let (at, len) = (t.info.memory as usize, t.info.size);
+            let pool = t.pool_origin.map(|(id, offset)| (id, offset as usize, len));
+            self.range_index.set(key, (at, len), pool);
+        }
+    }
+
+    /// Builds the range index again when it does not hold every texture (one added without
+    /// [`Self::index_texture`], as tests do).
+    pub(super) fn ensure_range_index(&mut self) {
+        if self.range_index.len() != self.textures.len() {
+            self.range_index.clear();
+            let keys: Vec<usize> = self.textures.keys().copied().collect();
+            for key in keys {
+                self.index_texture(key);
+            }
+        }
+    }
+
     pub(super) fn refresh_pool_aliases(&mut self) {
+        self.ensure_range_index();
         let pools = self.host.memory();
         let pool_gen = pools.generation();
         if pool_gen == self.pool_alias_gen {
@@ -3841,11 +3868,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if changed.as_ref().is_some_and(|c| c.is_empty()) {
             return;
         }
-        let owner_keys: Vec<usize> = self
-            .textures
-            .iter()
-            .filter_map(|(&k, t)| (t.pool_origin.is_some() && touched(&t.info)).then_some(k))
-            .collect();
+        // The textures over a changed range ([`Title::range_index`] answers a superset; `touched`
+        // decides as before), or all of them when the changes are not known.
+        let owner_keys: Vec<usize> = match &changed {
+            Some(c) => {
+                let mut keys = Vec::new();
+                for &(a, b) in c {
+                    self.range_index.touching(range_index::Space::Title, a, b, &mut keys);
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                keys.retain(|k| self.textures.get(k).is_some_and(|t| t.pool_origin.is_some() && touched(&t.info)));
+                keys
+            }
+            None => self
+                .textures
+                .iter()
+                .filter_map(|(&k, t)| (t.pool_origin.is_some() && touched(&t.info)).then_some(k))
+                .collect(),
+        };
         for &key in &owner_keys {
             let (old_origin, new_origin) = {
                 let t = &self.textures[&key];
@@ -3864,6 +3905,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     self.at_pool.entry(new).or_default().push(key);
                 }
                 self.textures.get_mut(&key).expect("listed").pool_origin = new_origin;
+                self.index_texture(key);
             }
         }
         // A share is checked again when its own range or its owner's changed.

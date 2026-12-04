@@ -225,10 +225,14 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
                 None => writes.overflow = true,
             }
         }
+        if !writes.ranges.is_empty() {
+            self.ensure_range_index();
+        }
         self.write_audit.collect(
             mode,
             writes,
             &mut self.textures,
+            &self.range_index,
             dirty,
             &mut self.hot_keys,
             self.sync_serial,
@@ -242,6 +246,7 @@ impl Audit {
         mode: Mode,
         mut writes: Writes,
         textures: &mut Textures<B>,
+        index: &super::range_index::RangeIndex,
         dirty: &mut HashSet<usize>,
         hot: &mut Vec<usize>,
         serial: u64,
@@ -265,10 +270,22 @@ impl Audit {
             for spans in writes.ranges.values_mut() {
                 merge(spans);
             }
-            for (&key, t) in textures
-                .iter_mut()
-                .filter(|(_, t)| !t.kept_from_memory() && !t.gpu_written && !t.info.written_kind())
-            {
+            // The textures a written range touches: the index answers a superset, `overlap` below
+            // decides as it did over every texture (those it finds nothing for are skipped).
+            let mut keys = Vec::new();
+            for (pool, spans) in &writes.ranges {
+                let space = pool.map_or(super::range_index::Space::Title, super::range_index::Space::Pool);
+                for &(lo, hi) in spans {
+                    index.touching(space, lo, hi, &mut keys);
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                let Some(t) = textures.get_mut(&key) else { continue };
+                if t.kept_from_memory() || t.gpu_written || t.info.written_kind() {
+                    continue;
+                }
                 let size = t.info.size;
                 let mut hints: Vec<_> =
                     writes.overlap(None, t.info.memory as usize, size).collect();
@@ -496,10 +513,12 @@ mod tests {
             memory.as_ptr() as usize + 104,
         );
         let mut dirty = HashSet::new();
+        title.ensure_range_index();
         title.write_audit.collect(
             Mode::Check,
             writes,
             &mut title.textures,
+            &title.range_index,
             &mut dirty,
             &mut title.hot_keys,
             1,
@@ -532,6 +551,7 @@ mod tests {
                 ..Default::default()
             },
             &mut title.textures,
+            &title.range_index,
             &mut dirty,
             &mut title.hot_keys,
             1,

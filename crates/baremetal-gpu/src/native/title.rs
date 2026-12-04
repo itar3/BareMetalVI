@@ -618,6 +618,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) at_memory: HashMap<usize, Vec<usize>>,
     /// Keys in `textures` by their contiguous physical `(pool_id, pool_offset)` start.
     pub(super) at_pool: HashMap<(usize, u64), Vec<usize>>,
+    /// Keys in `textures` by the title and pool ranges they cover (kept with `at_memory` and
+    /// `at_pool`), for the syncs that look up the textures changed ranges touch.
+    pub(super) range_index: super::textures::range_index::RangeIndex,
     /// [`PoolTable::generation`] last checked for pool-alias sharing invalidation (`refresh_pool_aliases`).
     pub(super) pool_alias_gen: u64,
     /// Live sampled textures whose leading unmapped fine mips were trimmed on creation, plus the
@@ -788,6 +791,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             copies_of: HashMap::new(),
             at_memory: HashMap::new(),
             at_pool: HashMap::new(),
+            range_index: Default::default(),
             pool_alias_gen: 0,
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
