@@ -5299,8 +5299,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
+        // The twin of a texture (its depth texture, or a view of it), asked once per texture: every
+        // draw asks for its depth target, and each answer walks every twin with a Metal call
+        // (`parentTexture`) for each (~2,000 draws by ~200 twins a world frame). The twins do not
+        // change while the commands are looked at, so the answers hold for the whole call.
+        let memo: std::cell::RefCell<HashMap<*const B::Texture, Option<Rc<Twin<B>>>>> = Default::default();
         let of_texture = |t: &Rc<B::Texture>| {
-            twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned()
+            if let Some(found) = memo.borrow().get(&Rc::as_ptr(t)) {
+                return found.clone();
+            }
+            let found = twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned();
+            memo.borrow_mut().insert(Rc::as_ptr(t), found.clone());
+            found
         };
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
         for (k, c) in cmds.iter().enumerate() {
