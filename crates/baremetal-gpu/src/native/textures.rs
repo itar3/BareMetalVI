@@ -2229,13 +2229,40 @@ fn apply_probe<B: ResourceBackend>(
 }
 
 /// The key of a texture a view names by address and description (no resource object): a number no
-/// object address has (the top bit is set).
+/// object address has (the top bit is set). Kept per thread by the exact address and description
+/// (padding zero) once hashed: the same views are named again every frame (pC profile: hashing
+/// was ~2% of the submission thread), and a lookup compares the whole input, so it answers as
+/// hashing again would.
 pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
+    /// Inputs kept per thread before the memo starts over (~6 MiB).
+    const KEPT: usize = 1 << 16;
+    thread_local! {
+        static KEYS: std::cell::RefCell<baremetal_core::fast_hash::HashMap<(u64, [u32; 14]), usize>> =
+            std::cell::RefCell::new(Default::default());
+    }
+    let mut words = *description;
+    // Words 1 and 13 are padding (stack bytes in the title's records).
+    (words[1], words[13]) = (0, 0);
+    KEYS.with(|keys| {
+        if let Some(&key) = keys.borrow().get(&(address, words)) {
+            return key;
+        }
+        let key = placed_key_hashed(address, &words);
+        let mut keys = keys.borrow_mut();
+        if keys.len() >= KEPT {
+            keys.clear();
+        }
+        keys.insert((address, words), key);
+        key
+    })
+}
+
+/// [`placed_key`] computed: the description's padding words already zero.
+fn placed_key_hashed(address: u64, words: &[u32; 14]) -> usize {
     let mut h = blake3::Hasher::new();
     h.update(&address.to_le_bytes());
-    for (i, w) in description.iter().enumerate() {
-        // Words 1 and 13 are padding (stack bytes in the title's records).
-        h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
+    for w in words {
+        h.update(&w.to_le_bytes());
     }
     let b = h.finalize();
     (u64::from_le_bytes(b.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
@@ -5710,6 +5737,36 @@ pub type Textures<B> = baremetal_core::fast_hash::HashMap<usize, Tracked<B>>;
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    /// `placed_key` answers as hashing does for every input, kept or not (past the memo's size
+    /// too), with the padding words left out, and with the top bit set.
+    #[test]
+    fn placed_keys_kept_answer_as_hashing_does() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let inputs: Vec<(u64, [u32; 14])> =
+            (0..(1 << 16) + 300).map(|_| (next() & 0xff_ffff_fff0, std::array::from_fn(|_| next() as u32 & 0xffff))).collect();
+        for _ in 0..2 {
+            for (address, words) in &inputs {
+                let mut clean = *words;
+                (clean[1], clean[13]) = (0, 0);
+                let key = placed_key(*address, words);
+                assert_eq!(key, placed_key_hashed(*address, &clean));
+                assert!(is_placed_key(key));
+            }
+        }
+        let (address, mut words) = inputs[7];
+        let key = placed_key(address, &words);
+        (words[1], words[13]) = (0xdead_beef, 0x0bad_f00d);
+        assert_eq!(placed_key(address, &words), key, "padding is not part of the key");
+        words[4] ^= 1;
+        assert_ne!(placed_key(address, &words), key);
+    }
 
     /// A 48x16 RGBA8 linear single-level 2D texture at `memory`.
     fn linear_sampled_info(memory: *const u8) -> TextureInfo {
