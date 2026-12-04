@@ -241,7 +241,7 @@ impl Audit {
         &mut self,
         mode: Mode,
         mut writes: Writes,
-        textures: &mut HashMap<usize, Tracked<B>>,
+        textures: &mut Textures<B>,
         dirty: &mut HashSet<usize>,
         hot: &mut Vec<usize>,
         serial: u64,

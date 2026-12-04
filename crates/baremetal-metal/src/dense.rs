@@ -11,7 +11,6 @@
 //! - an allocation no entry names any more stays owned by its slab slot until
 //!   [`Dense::finish_commit`], which the caller runs only after the set was published, so a
 //!   pending removal always names a live object and its address cannot be reused meanwhile.
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const PAGE: usize = 4096;
@@ -58,7 +57,9 @@ pub(crate) struct Dense<R, V> {
     /// Slot 0 is never used: id 0 means "names nothing".
     allocations: Vec<Option<Allocation<R>>>,
     free: Vec<u32>,
-    ids: HashMap<usize, u32>,
+    /// Allocation ids by raw resource pointer; [`baremetal_core::fast_hash`] (`BAREMETAL_FAST_HASH`): every
+    /// entry write looks one up.
+    ids: baremetal_core::fast_hash::HashMap<usize, u32>,
     recent: [u32; RECENT],
     entries: usize,
     typed: usize,
@@ -88,7 +89,7 @@ impl<R, V> Dense<R, V> {
             len,
             allocations: vec![None],
             free: Vec::new(),
-            ids: HashMap::new(),
+            ids: Default::default(),
             recent: [0; RECENT],
             entries: 0,
             typed: 0,
@@ -308,7 +309,7 @@ impl<R, V> Dense<R, V> {
 mod tests {
     use super::*;
     use crate::residency::{reconcile, replace};
-    use std::{collections::HashSet, rc::Rc};
+    use std::{collections::{HashMap, HashSet}, rc::Rc};
 
     /// The old maps and the dense state under the same random writes: counts after every write,
     /// the adds and removes of every commit, and the committed membership.

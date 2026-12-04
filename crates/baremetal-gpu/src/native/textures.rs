@@ -1122,7 +1122,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
     /// That work went to the GPU: if it wrote textures, they are copied back once `signal` is
     /// reached.
     pub(super) fn submitted(
-        &mut self, host: &NativeHost<B>, textures: &HashMap<usize, Tracked<B>>,
+        &mut self, host: &NativeHost<B>, textures: &Textures<B>,
         signal: Option<(Rc<B::Fence>, u64)>,
     ) {
         let written = host.take_written();
@@ -5654,7 +5654,9 @@ fn keys_to_sync(unloaded: &HashSet<usize>, dirty: &HashSet<usize>) -> Vec<usize>
 }
 
 /// The textures of a title host, by title resource key.
-pub type Textures<B> = HashMap<usize, Tracked<B>>;
+/// The title textures by key; hashed with [`baremetal_core::fast_hash`] (`BAREMETAL_FAST_HASH`): texture sync
+/// looks them up thousands of times a submission.
+pub type Textures<B> = baremetal_core::fast_hash::HashMap<usize, Tracked<B>>;
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {

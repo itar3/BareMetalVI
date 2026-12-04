@@ -1,6 +1,6 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
-use std::{cell::{Cell, RefCell}, collections::HashMap, ops::Range};
+use std::{cell::{Cell, RefCell}, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
@@ -19,7 +19,7 @@ enum Coverage {
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
-    entries: RefCell<HashMap<Table, (Dependencies, Coverage)>>,
+    entries: RefCell<baremetal_core::fast_hash::HashMap<Table, (Dependencies, Coverage)>>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
