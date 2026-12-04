@@ -30,6 +30,7 @@ fn vertex_id_rectangles_complete_position_and_interpolants() {
         prims: vec![],
         mesh_stride: 0, mesh_fit: Default::default(),
         view_marks: false,
+        read_marks: false,
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,

@@ -349,6 +349,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         volume_uav_range: false,
         frame_seconds_at: None,
         view_marks: true,
+        read_marks: false,
         atomic_locks: atomic_locks(),
         bias_as_gradients: bias_as_gradients(),
         narrow_waves: narrow_waves(),

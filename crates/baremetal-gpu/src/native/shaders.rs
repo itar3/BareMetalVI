@@ -128,11 +128,15 @@ fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
     })
 }
 
-/// The shader cache's settings for `o`: its fields, with `descriptor_as_data` named only when it
-/// is on, so translations made without it keep the keys they had before the option was added.
+/// The shader cache's settings for `o`: its fields, with `descriptor_as_data` and `read_marks`
+/// named only when on, so translations made without them keep the keys they had before the
+/// options were added.
 fn settings(o: &Options) -> String {
-    let off = format!("{:?}", Options { descriptor_as_data: false, ..*o }).replace(", descriptor_as_data: false", "");
-    if o.descriptor_as_data { off + " descriptor_as_data" } else { off }
+    let off = format!("{:?}", Options { descriptor_as_data: false, read_marks: false, ..*o })
+        .replace(", descriptor_as_data: false", "")
+        .replace(", read_marks: false", "");
+    let off = if o.descriptor_as_data { off + " descriptor_as_data" } else { off };
+    if o.read_marks { off + " read_marks" } else { off }
 }
 
 /// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
@@ -828,6 +832,16 @@ mod builder_tests {
         assert!(!settings(&off).contains("descriptor_as_data"), "{}", settings(&off));
         assert!(settings(&off).ends_with("pixel_reads: None }"), "{}", settings(&off));
         assert_ne!(settings(&off), settings(&Options { descriptor_as_data: true, ..off }));
+    }
+
+    /// `read_marks` keys translations apart only when on: off, the settings are what they were
+    /// before the option.
+    #[test]
+    fn read_marks_are_keyed_only_when_on() {
+        let off = Options { read_marks: false, ..options() };
+        assert!(!settings(&off).contains("read_marks"), "{}", settings(&off));
+        assert!(settings(&off).ends_with("pixel_reads: None }"), "{}", settings(&off));
+        assert_ne!(settings(&off), settings(&Options { read_marks: true, ..off }));
     }
 
     #[test]

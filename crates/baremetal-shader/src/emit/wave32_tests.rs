@@ -194,6 +194,7 @@ fn lowered_with(
         builder_coherent: false,
         descriptor_as_data: false,
         view_marks: false,
+        read_marks: false,
     }, false, None, options)?;
     // BAREMETAL_DUMP_DXIL=<dir>: keep the containers, to run Apple's converter on.
     if let (Some(dir), true) = (std::env::var_os("BAREMETAL_DUMP_DXIL"), wave32_host) {
@@ -243,6 +244,7 @@ fn lowered_ir(p: &ir::Program, st: &structure::Structured, lanes: u32) -> Result
         builder_coherent: false,
         descriptor_as_data: false,
         view_marks: false,
+        read_marks: false,
     })
 }
 

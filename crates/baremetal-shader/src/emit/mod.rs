@@ -572,6 +572,12 @@ pub struct Options {
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
     pub view_marks: bool,
+    /// The read marks alone (module notes, "Read marks"), without the write
+    /// marks: a program that reads a texture view it takes from the heap at
+    /// an index it computes marks the index in the bitmap at `u`[`VIEW_WRITES`]
+    /// ([`HostShader::view_marks`]), so the host knows which copies shaders
+    /// read (the native host, which binds that buffer for the lock words).
+    pub read_marks: bool,
     /// 64-bit image atomics run as 32-bit locks around plain loads and
     /// stores (module notes, "Atomic locks"), for hosts that claim the
     /// 64-bit atomics and leave the texels untouched (D3DMetal).
@@ -1206,6 +1212,7 @@ fn emit_fast(
         mesh_stride,
         mesh_fit: fit,
         view_marks: options.view_marks,
+        read_marks: options.read_marks,
         atomic_locks: options.atomic_locks,
         bias_as_gradients: options.bias_as_gradients,
         narrow_waves: options.narrow_waves,
@@ -1992,6 +1999,7 @@ mod tests {
             heap: false,
             heap_writes: false,
             view_marks: false,
+            read_marks: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2011,6 +2019,7 @@ mod tests {
                 heap: false,
                 heap_writes: false,
                 view_marks: false,
+                read_marks: false,
             })
         };
         let ps = file("BAREMETAL_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2653,6 +2662,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             view_marks: false,
+            read_marks: false,
         })
         .expect("lower")
     }

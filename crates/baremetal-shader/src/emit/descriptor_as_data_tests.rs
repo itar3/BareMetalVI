@@ -93,6 +93,7 @@ fn lowered(native: &NativeProgram, descriptor_as_data: bool) -> Result<lower::Lo
         mesh_stride: 0,
         mesh_fit: Default::default(),
         view_marks: false,
+        read_marks: false,
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,

@@ -69,6 +69,7 @@ fn lowered(builder_coherent: bool) -> lower::Lowered {
         bvh_no_hit: false,
         builder_coherent,
         view_marks: false,
+        read_marks: false,
     })
     .expect("lower")
 }

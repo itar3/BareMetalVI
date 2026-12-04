@@ -1542,6 +1542,7 @@ mod tests {
                 rect_list: false,
                 copy_params: [0; 32],
                 view_marks: false,
+                read_marks: false,
             })
         };
 

@@ -222,6 +222,9 @@ pub(crate) struct Parts<'a> {
     pub mesh_fit: super::MeshFit,
     /// Writes through buffer views mark their pages (`emit`, "Write marks").
     pub view_marks: bool,
+    /// Reads of texture views taken from the heap mark their index, without
+    /// the write marks (`emit`, "Read marks"; [`Options::read_marks`](super::Options)).
+    pub read_marks: bool,
     /// 64-bit image atomics run under per-texel locks (`emit`, "Atomic
     /// locks").
     pub atomic_locks: bool,
@@ -15921,9 +15924,9 @@ impl<'a> Lower<'a> {
 
     /// Sets the read mark of resource-heap index `index` (module notes,
     /// "Read marks") where it is still clear. Nothing without
-    /// [`Parts::view_marks`].
+    /// [`Parts::view_marks`] or [`Parts::read_marks`].
     fn mark_view_read(&mut self, index: V) {
-        if !self.x.view_marks {
+        if !self.x.view_marks && !self.x.read_marks {
             return;
         }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -22737,6 +22740,7 @@ mod tests {
             builder_coherent: false,
             descriptor_as_data: false,
             view_marks: false,
+            read_marks: false,
         })
         .map(|_| ())
     }
@@ -22810,6 +22814,7 @@ mod tests {
             builder_coherent: false,
             descriptor_as_data: false,
             view_marks: false,
+            read_marks: false,
         })
     }
 
@@ -23188,6 +23193,7 @@ mod tests {
             builder_coherent: false,
             descriptor_as_data: false,
             view_marks: false,
+            read_marks: false,
         })
         .unwrap();
 
@@ -23585,6 +23591,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             view_marks: false,
+            read_marks: false,
         })
     }
 
@@ -25120,6 +25127,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             view_marks: false,
+            read_marks: false,
         })
         .err()
         .expect("wave32 SGPR written on divergent arm must trigger SCALAR_LANE_JOIN");
@@ -25472,6 +25480,7 @@ mod tests {
             builder_coherent: false,
             descriptor_as_data: false,
             view_marks: false,
+            read_marks: false,
         })
         .expect("lower")
     }
@@ -25800,6 +25809,7 @@ mod tests {
                 prims: vec![],
                 mesh_stride: 0, mesh_fit: Default::default(),
                 view_marks: false,
+                read_marks: false,
                 atomic_locks: false,
                 bias_as_gradients: false,
                 narrow_waves: false,
@@ -25886,6 +25896,7 @@ mod tests {
             prims: vec![],
             mesh_stride: 0, mesh_fit: Default::default(),
             view_marks: false,
+            read_marks: false,
             atomic_locks: false,
         bvh_no_hit: false,
         builder_coherent: false,

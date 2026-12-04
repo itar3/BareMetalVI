@@ -77,6 +77,7 @@ fn lowered_waves(
         zero_copy_memory: false,
         volume_uav_range: false,
         view_marks: false,
+        read_marks: false,
         rect_list: false,
         copy_params: [0; 32],
     })
@@ -244,6 +245,7 @@ fn a_vertex_id_rect_list_export_makes_every_value_before_its_first_store() {
             zero_copy_memory: true,
             volume_uav_range: false,
             view_marks: false,
+            read_marks: false,
             rect_list: true,
             copy_params: [0; 32],
         },
@@ -536,6 +538,7 @@ fn lowered_ps(
             zero_copy_memory: false,
             volume_uav_range: false,
             view_marks: false,
+            read_marks: false,
             rect_list: false,
             copy_params: [0; 32],
         },
@@ -968,6 +971,7 @@ fn pixel_discard_cselect_exec_translates_without_reading_live_mask_as_data() {
         zero_copy_memory: false,
         volume_uav_range: false,
         view_marks: false,
+        read_marks: false,
         rect_list: false,
         copy_params: [0; 32],
     });
