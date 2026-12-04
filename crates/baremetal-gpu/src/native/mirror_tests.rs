@@ -4304,6 +4304,8 @@ fn retirement_keeps_an_unfinished_pool_block_mapped_at_teardown() {
     // SAFETY: the synthetic backend submits no real work. The allocation was retained
     // with this layout when the host dropped, and no other code can access it now.
     unsafe { std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align(size, size).unwrap()) };
+}
+
 /// `BAREMETAL_ENTRY_CACHE`: the same view ticket written to another slot answers from what was
 /// kept and leaves the same entry; another pool-table generation resolves again; verify mode
 /// finds nothing different.
@@ -4349,6 +4351,8 @@ fn a_rewritten_ticket_hits_the_entry_cache_until_the_pool_table_changes() {
         assert_eq!(h.entry_missed.get(), 0, "{mode:?}");
         h.drop_heap(start);
     }
+}
+
 #[test]
 fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     let mut h = NativeHost::new(Recording::default());

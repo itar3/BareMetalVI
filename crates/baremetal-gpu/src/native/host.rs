@@ -7087,7 +7087,7 @@ mod tests {
                 heap_ranges: (0, 0),
             };
             ROOT_VIEWS.with(|n| n.set(0));
-            h.translated_args(&[Some(Root::View(a))], &b, Some(&heap), [1; 3], &mut p).unwrap();
+            h.translated_args(&[Some(Root::View(a))], &b, Some(&heap), [1; 3], None, &mut p, super::super::recorded_root::Replay::Legacy).unwrap();
             (ROOT_VIEWS.with(Cell::get), p.root.0.clone())
         };
         let (first, args) = run(0x7000_0180);
