@@ -632,8 +632,11 @@ fn cbv_of(words: [u32; 3]) -> View {
 /// append-only table; a view whose shape does not fit or whose address is past 47 bits goes in the
 /// view table as before. Nothing names an entry that can be freed, so no record goes stale.
 const PLACED_TAG: u32 = u32::from_le_bytes(*b"vPLC");
-/// Bits of a placed record's last word that hold the shape's index.
-const SHAPE_BITS: u32 = 17;
+/// Bits of a placed record's last word that hold the shape's index. 17 (131,072 shapes) filled up
+/// in the cell (158,660 distinct shapes in a 7-minute run), after which every new placed view went
+/// in the view table: 1.33 M entries kept for the run. The other 13 bits hold address bits 32..44,
+/// far above the title's addresses (39 bits); an address past them still goes in the view table.
+const SHAPE_BITS: u32 = 19;
 /// Shapes the table holds at most.
 const SHAPES_MAX: usize = 1 << SHAPE_BITS;
 /// Shapes in a chunk of the table (allocated as the table grows).
@@ -700,10 +703,34 @@ fn inline_placed(unordered: bool, res: &[u32; 14], desc: &[u32; 16]) -> Option<[
     if high >> (32 - SHAPE_BITS) != 0 {
         return None;
     }
+    let i = placed_shape(&placed_shape_of(unordered, res, desc))?;
+    Some([PLACED_TAG, desc[10], high << SHAPE_BITS | i])
+}
+
+/// The shape of memory view (`unordered`, `res`, `desc`): the view without its address and with
+/// the padding words of the title's descriptions zero. The title builds them on its stack and
+/// leaves their padding as it found it, so with the padding kept nearly every view was a shape of
+/// its own: 290k shapes in a 7-minute walk, still ~65k more a minute in the cell, the table full
+/// after the intro and 1.33M views spilled into the view table, kept for the run (~0.5 GiB).
+/// Padding: resource words 1 and 13 (as [`crate::resource::placed_info`] reads them); a
+/// shader-resource view's word 3 (between its component mapping and the 8-byte-aligned union);
+/// word 9 (the union's last) except in a 2D array shader-resource view, whose
+/// `ResourceMinLODClamp` it is (`native::descriptors::min_lod`). No reader of a memory view reads
+/// a padding word.
+fn placed_shape_of(unordered: bool, res: &[u32; 14], desc: &[u32; 16]) -> Shape {
+    /// `D3D12_SRV_DIMENSION_TEXTURE2DARRAY`.
+    const SRV_TEXTURE_2D_ARRAY: u32 = 5;
+    let mut res = *res;
+    (res[1], res[13]) = (0, 0);
     let mut shape = *desc;
     (shape[10], shape[11]) = (0, 0);
-    let i = placed_shape(&(unordered, *res, shape))?;
-    Some([PLACED_TAG, desc[10], high << SHAPE_BITS | i])
+    if !unordered {
+        shape[3] = 0;
+    }
+    if unordered || shape[1] != SRV_TEXTURE_2D_ARRAY {
+        shape[9] = 0;
+    }
+    (unordered, res, shape)
 }
 
 /// The memory view an inline record names, if its shape is in the table.
@@ -1513,9 +1540,12 @@ pub(crate) mod tests {
     #[test]
     fn a_memory_view_named_in_its_record_decodes_to_the_same_view() {
         use super::{PLACED_TAG, View, inline_placed, placed_of, view_record};
-        let res: [u32; 14] = std::array::from_fn(|n| 0x100 + n as u32);
+        // Padding words zero (a shape leaves them out: `memory_views_that_differ_only_in_padding_share_one_shape`).
+        let mut res: [u32; 14] = std::array::from_fn(|n| 0x100 + n as u32);
+        (res[1], res[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|n| 0x200 + n as u32);
-        for (unordered, address) in [(false, 0x7c_619b_3340u64), (true, 0x7c_619b_3340), (false, 0x7fff_ffff_fff0), (true, 0x10)] {
+        (desc[3], desc[9]) = (0, 0);
+        for (unordered, address) in [(false, 0x7c_619b_3340u64), (true, 0x7c_619b_3340), (false, 0x1fff_ffff_fff0), (true, 0x10)] {
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
             let words = inline_placed(unordered, &res, &desc).expect("fits");
             assert_eq!(words[0], PLACED_TAG);
@@ -1546,10 +1576,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_memory_view_past_47_address_bits_is_not_named_inline() {
-        use super::inline_placed;
+    fn memory_views_that_differ_only_in_padding_share_one_shape() {
+        use super::{SHAPE_BITS, View, inline_placed, placed_of};
+        let shape = |w: [u32; 3]| w[2] & ((1 << SHAPE_BITS) - 1);
+        // A 2D shader-resource view (dimension 4) of a texture, as the title's stack leaves it.
+        let mut res = [3, 0, 0, 0, 512, 0, 256, 1 | 1 << 16, 71, 1, 0, 0x100, 0, 0];
         let mut desc = [0u32; 16];
-        (desc[10], desc[11]) = (0, 1 << 15);
+        desc[..8].copy_from_slice(&[71, 4, 0x1688, 0, 0, 10, 0, 0]);
+        (desc[10], desc[11]) = (0x619b_0000, 0x7c);
+        let clean = inline_placed(false, &res, &desc).expect("fits");
+        (res[1], res[13], desc[3], desc[9]) = (0xdead_beef, 0x1234_5678, 0x0bad_f00d, 0x7777_7777);
+        let dirty = inline_placed(false, &res, &desc).expect("fits");
+        assert_eq!(clean, dirty, "padding is not part of the shape");
+        // Decoded with the padding zero; every word a reader uses as the title gave it.
+        let Some(View::Placed(false, r, d)) = placed_of(dirty) else { panic!("a placed view") };
+        assert_eq!((r[1], r[13], d[3], d[9]), (0, 0, 0, 0));
+        assert_eq!((r[4], r[6], r[8], d[0], d[1], d[2], d[5], d[10], d[11]), (512, 256, 71, 71, 4, 0x1688, 10, 0x619b_0000, 0x7c));
+        // A 2D array shader-resource view's word 9 is its ResourceMinLODClamp: kept.
+        desc[1] = 5;
+        let clamp = |c: f32, desc: &mut [u32; 16]| {
+            desc[9] = c.to_bits();
+            shape(inline_placed(false, &res, desc).expect("fits"))
+        };
+        assert_ne!(clamp(0.0, &mut desc), clamp(2.0, &mut desc));
+        let Some(View::Placed(_, _, d)) = placed_of(inline_placed(false, &res, &desc).expect("fits")) else { panic!() };
+        assert_eq!(f32::from_bits(d[9]), 2.0);
+        // An unordered view's word 3 is the high half of a buffer's first element or a texture's
+        // plane or first slice: kept. Its word 9 is padding.
+        let mut uav = [0u32; 16];
+        uav[..6].copy_from_slice(&[71, 5, 2, 0, 6, 0]);
+        let a = inline_placed(true, &res, &uav).expect("fits");
+        uav[3] = 3;
+        let b = inline_placed(true, &res, &uav).expect("fits");
+        assert_ne!(shape(a), shape(b));
+        uav[9] = 0x5555_5555;
+        assert_eq!(shape(inline_placed(true, &res, &uav).expect("fits")), shape(b));
+    }
+
+    #[test]
+    fn a_memory_view_past_45_address_bits_is_not_named_inline() {
+        use super::{SHAPE_BITS, inline_placed};
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (0, 1 << (32 - SHAPE_BITS));
         assert_eq!(inline_placed(false, &[0; 14], &desc), None);
     }
 
