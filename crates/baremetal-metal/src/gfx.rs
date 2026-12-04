@@ -84,6 +84,51 @@ fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Ve
     }
 }
 
+/// `BAREMETAL_COMPUTE_HAZARD_SAME_PIPE_FREE=1` (upstream's #681 rule, on by default there): no
+/// buffer-overlap boundary between back-to-back dispatches of one pipeline. In the cell ~76% of the
+/// overlap boundaries sit there (one skinning or imposter dispatch per object into one output
+/// view); the title's own barriers still order them, and #329's clear and adds are two pipelines.
+fn same_pipe_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_HAZARD_SAME_PIPE_FREE").is_ok_and(|v| v == "1"))
+}
+
+/// Past this many distinct ranges in one wave a same-pipeline dispatch starts a new wave anyway:
+/// the overlap check of the next pipeline stays bounded (a boundary is always safe).
+const SAME_PIPE_WAVE_MAX: usize = 4096;
+
+/// A compute wave's buffer ranges with each distinct range kept once, its writes merged: the overlap
+/// test gives the same answer as against every access, and a run of one pipeline into the same
+/// few views (99.7% of the overlaps in the cell are on identical ranges) keeps the wave short.
+#[derive(Default)]
+struct WaveRanges {
+    ranges: Vec<ComputeBufferAccess>,
+    index: baremetal_core::fast_hash::HashMap<(u64, u64), usize>,
+}
+
+impl WaveRanges {
+    fn conflicts(&self, next: &[ComputeBufferAccess]) -> bool {
+        next.iter().any(|a| self.ranges.iter().any(|p| a.conflicts(*p)))
+    }
+
+    fn clear(&mut self) {
+        self.ranges.clear();
+        self.index.clear();
+    }
+
+    fn add(&mut self, next: &[ComputeBufferAccess]) {
+        for a in next {
+            match self.index.get(&(a.start, a.end)) {
+                Some(&i) => self.ranges[i].writes |= a.writes,
+                None => {
+                    self.index.insert((a.start, a.end), self.ranges.len());
+                    self.ranges.push(*a);
+                }
+            }
+        }
+    }
+}
+
 /// A conflict starts a new compute wave. An explicit title barrier already
 /// orders all earlier accesses, so only the new dispatch belongs to that wave.
 fn order_compute_buffers(
@@ -98,6 +143,36 @@ fn order_compute_buffers(
     }
     wave.extend_from_slice(next);
     barrier
+}
+
+#[test]
+fn a_wave_of_distinct_ranges_answers_as_every_access_would() {
+    // Many dispatches over the same few views: kept once each, writes merged.
+    let out = ComputeBufferAccess { start: 0x1000, end: 0x9000, writes: true };
+    let input = ComputeBufferAccess { start: 0x20000, end: 0x21000, writes: false };
+    let mut ranges = WaveRanges::default();
+    let mut all = Vec::new();
+    for _ in 0..100 {
+        ranges.add(&[out, input]);
+        all.extend([out, input]);
+    }
+    assert_eq!(ranges.ranges.len(), 2);
+    for probe in [
+        ComputeBufferAccess { start: 0x2000, end: 0x3000, writes: false },
+        ComputeBufferAccess { start: 0x20800, end: 0x20900, writes: false },
+        ComputeBufferAccess { start: 0x20800, end: 0x20900, writes: true },
+        ComputeBufferAccess { start: 0x9000, end: 0xa000, writes: true },
+    ] {
+        let every = all.iter().any(|p| probe.conflicts(*p));
+        assert_eq!(ranges.conflicts(&[probe]), every, "{:#x}..{:#x} writes {}", probe.start, probe.end, probe.writes);
+    }
+    // A read then a write of one range: the merged entry writes.
+    let mut ranges = WaveRanges::default();
+    ranges.add(&[input]);
+    ranges.add(&[ComputeBufferAccess { writes: true, ..input }]);
+    assert!(ranges.conflicts(&[input]));
+    ranges.clear();
+    assert!(!ranges.conflicts(&[input]));
 }
 
 #[test]
@@ -5686,6 +5761,8 @@ impl Metal {
         let mut carry_barrier = false;
         let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
         let mut dispatch_buffers = Vec::new();
+        let same_pipe_free = buffer_barriers && same_pipe_free();
+        let mut wave_ranges = WaveRanges::default();
         for d in dispatches {
             carry_barrier |= d.barrier_before;
             if runs(d) {
@@ -5693,7 +5770,21 @@ impl Metal {
                 if buffer_barriers {
                     dispatch_buffers.clear();
                     compute_buffer_accesses(d, &mut dispatch_buffers);
-                    barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
+                    if same_pipe_free {
+                        // Back-to-back dispatches of one pipeline: only the title's barriers order them.
+                        let same_pipe = active.last().is_some_and(|(p, _)| {
+                            Retained::as_ptr(&p.pipeline.0) == Retained::as_ptr(&d.pipeline.0)
+                        });
+                        barrier = barrier
+                            || wave_ranges.ranges.len() >= SAME_PIPE_WAVE_MAX
+                            || (!same_pipe && wave_ranges.conflicts(&dispatch_buffers));
+                        if barrier {
+                            wave_ranges.clear();
+                        }
+                        wave_ranges.add(&dispatch_buffers);
+                    } else {
+                        barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
+                    }
                 }
                 carry_barrier = false;
                 active.push((d, barrier && !active.is_empty()));
