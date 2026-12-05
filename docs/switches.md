@@ -251,7 +251,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TEXTURE_DROP_TOP_MIP` | enum | unset | value | experimental | Host drops top mips of large sampled textures: 1 drops level 0 (side &gt;= 1024), 2 also level 1 (&gt;= 4096) |
 | `BAREMETAL_TEXTURE_HELPERS` | bool | off | number | experimental | Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15) |
 | `BAREMETAL_TEXTURE_KEEP_PLACED_SRV` | bool | off | only 1 | experimental | Keeps a compatible placed texture SRV until its evicted replacement is ready (#627) |
-| `BAREMETAL_TEXTURE_SAMPLED_LEVELS` | bool | off | only 1 | experimental | Copies keep only levels views may sample; shaders answer in title levels; cache key (expires 2026-12-19) |
+| `BAREMETAL_TEXTURE_SAMPLED_LEVELS` | bool | off | only 1 | experimental | Copies keep only levels views may sample, and drop the levels the title unmaps or stops sampling later; shaders answer in title levels; cache key (expires 2026-12-19) |
 | `BAREMETAL_TEXTURE_SCAN_MBPS` | int | 300 | value | experimental | MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit |
 | `BAREMETAL_TEXTURE_TRIMMED_LOD` | bool | on | unless 0 | kill switch | 0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge) |
 | `BAREMETAL_TEXTURE_WRITE_WATCH` | string | off | value | experimental | 1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15) |

@@ -4031,6 +4031,161 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    /// With `BAREMETAL_TEXTURE_SAMPLED_LEVELS`, a copy keeps only the levels the title still has,
+    /// as [`Self::upgrade_trimmed_textures`] gives it back those the title maps again. The title's
+    /// streaming frees the finest levels of textures it moves away from, and the copies kept them:
+    /// at the headless intro's peak they held 1.5 GB of levels the title had unmapped or no view
+    /// sampled (5 Dec). Each sync, the copies over title memory whose mappings changed since the
+    /// last ([`PoolTable::changed_since`]; all when that log ran out) are checked: one holding finer
+    /// levels than it would be made with now (the title unmapped them, or no entry showing it
+    /// samples them) is made again without them, filled at this sync and shown from the next
+    /// ([`Self::remake_copy`]: work still running keeps the old copy), and joins the trimmed copies
+    /// made whole again when the levels come back. Sampled copies of title memory only.
+    pub(super) fn follow_title_levels(&mut self) {
+        if !self.budget.follow_levels && !crate::native::shaders::sampled_levels_on() {
+            return;
+        }
+        let pools = self.host.memory();
+        let generation = pools.generation();
+        if generation == self.budget.follow_gen {
+            return;
+        }
+        let since = std::mem::replace(&mut self.budget.follow_gen, generation);
+        let mut keys = std::mem::take(&mut self.budget.follow_later);
+        match pools.changed_since(since) {
+            Some(ranges) => {
+                self.ensure_range_index();
+                for (start, end) in ranges {
+                    self.range_index.touching(range_index::Space::Title, start, end.max(start + 1), &mut keys);
+                }
+            }
+            None => keys.extend(self.textures.keys().copied()),
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut wanted = Vec::new();
+        for key in keys {
+            let Some(t) = self.textures.get(&key) else { continue };
+            if !self.holds_only_memory(key, t) || self.read_marks.trimmed(key) || self.read_marks.swapping(key) {
+                continue;
+            }
+            if self.shrinking.iter().any(|s| s.0 == key) {
+                continue;
+            }
+            let Some(mips) = t.info.desc().map(|d| d.mips) else { continue };
+            let now = self
+                .sampled_levels_to_leave_off(key, &t.info, &pools)
+                .unwrap_or_else(|| if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) })
+                .min(mips.saturating_sub(1));
+            if now > t.dropped {
+                if wanted.len() < FOLLOW_PER_SYNC {
+                    wanted.push((key, now));
+                } else {
+                    self.budget.follow_later.push(key);
+                }
+            }
+        }
+        self.shrink_copies(wanted);
+    }
+
+    /// Makes each copy `(key, levels)` again without its leading levels up to `levels`
+    /// (the title's level numbers), filled by ONE GPU copy of the levels it keeps from the copy it
+    /// has: no title memory is read or converted again. The copies run at once on their own queue;
+    /// each new copy is shown once its GPU copy has finished ([`Self::finish_shrinks`]), the old
+    /// one until then.
+    pub(super) fn shrink_copies(&mut self, wanted: Vec<(usize, usize)>) {
+        // Key, serial, new copy, levels left off, old copy, the new copy's description, levels dropped.
+        type Made<T> = (usize, u64, Rc<T>, usize, Rc<T>, TextureDesc, usize);
+        let mut made: Vec<Made<B::Texture>> = Vec::new();
+        for (key, levels) in wanted {
+            let Some(t) = self.textures.get(&key) else { continue };
+            if levels <= t.dropped {
+                continue;
+            }
+            let Some(desc) = t.info.host_desc_without(levels) else { continue };
+            let Ok(new_tex) = self.host.texture(&desc) else { continue };
+            made.push((key, t.serial, new_tex, levels, t.texture.clone(), desc, levels - t.dropped));
+        }
+        if made.is_empty() {
+            return;
+        }
+        if self.shrink_queue.is_none() {
+            let (Ok(queue), Ok(fence)) = (self.host.backend.create_queue(), self.host.backend.create_fence(0)) else { return };
+            self.shrink_queue = Some((queue, Rc::new(fence), 0));
+        }
+        let mut ops = Vec::new();
+        for (_, _, new_tex, _, old_tex, desc, delta) in &made {
+            let slices = match desc.dim {
+                TexDim::D2Array => desc.depth_or_layers.max(1),
+                _ => 1,
+            };
+            for mip in 0..desc.mips {
+                let (w, h) = ((desc.width >> mip).max(1), (desc.height >> mip).max(1));
+                for slice in 0..slices {
+                    ops.push(BlitOp::CopyTexture {
+                        src: &**old_tex,
+                        src_mip: mip + delta,
+                        src_slice: slice,
+                        src_origin: [0; 3],
+                        size: [w, h, 1],
+                        dst: &**new_tex,
+                        dst_mip: mip,
+                        dst_slice: slice,
+                        dst_origin: [0; 3],
+                    });
+                }
+            }
+        }
+        let (queue, fence, value) = self.shrink_queue.as_mut().expect("made above");
+        *value += 1;
+        let passes = [Pass::Blit(ops)];
+        let submitted = self.host.backend.submit_passes(queue, &PassSubmission { waits: &[], passes: &passes, signals: &[(&**fence, *value)] });
+        if submitted.is_err() {
+            return;
+        }
+        let value = *value;
+        drop(passes);
+        for (key, serial, new_tex, levels, old_tex, _, _) in made {
+            self.shrinking.push((key, serial, new_tex, levels, value, old_tex));
+        }
+    }
+
+    /// Copies whose GPU copy ([`Self::shrink_copies`]) has finished are shown, unless the
+    /// copy was made again meanwhile; each joins the trimmed copies made whole again when the title
+    /// maps the levels back ([`Self::upgrade_trimmed_textures`]).
+    pub(super) fn finish_shrinks(&mut self) {
+        let Some((_, fence, _)) = &self.shrink_queue else { return };
+        let done = self.host.backend.completed(fence);
+        if self.shrinking.iter().all(|s| s.4 > done) {
+            return;
+        }
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.shrinking).into_iter().partition(|s| s.4 <= done);
+        self.shrinking = waiting;
+        for (key, serial, new_tex, levels, _, old_tex) in ready {
+            let Some(t) = self.textures.get_mut(&key) else { continue };
+            if t.serial != serial || !Rc::ptr_eq(&t.texture, &old_tex) {
+                continue;
+            }
+            let Some(desc) = t.info.host_desc_without(levels) else { continue };
+            let new_bytes = match self.host.backend.texture_bytes(&new_tex) {
+                0 => host_texture_bytes(&desc),
+                b => b,
+            };
+            let old_bytes = t.host_bytes;
+            self.budget.live = self.budget.live.saturating_sub(old_bytes) + new_bytes;
+            (t.texture, t.dropped, t.host_bytes) = (new_tex.clone(), levels, new_bytes);
+            t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            t.partial = levels > t.info.dropped_levels();
+            #[cfg(target_os = "macos")]
+            t.target_views.clear();
+            let floor = t.info.dropped_levels();
+            self.show_copy(key, &new_tex, levels, desc.mips);
+            if levels > floor {
+                self.trimmed.insert(key);
+            }
+        }
+    }
+
     /// Makes title texture `key`'s copy again as `new_tex` (`desc`: the title's levels from `dropped`
     /// on), filled from title memory at this sync. `show_now`: the entries that show the copy (and
     /// the copies and placed views sharing it) show the new one at once; else from the sync after
@@ -4086,6 +4241,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.refresh_texture_aliases();
         self.refresh_pool_aliases();
         self.upgrade_trimmed_textures();
+        self.finish_shrinks();
+        self.follow_title_levels();
         self.release_placed();
         for key in self.host.take_wanted() {
             self.realize(key);
@@ -5162,6 +5319,14 @@ pub struct Budget {
     idle_clock: std::collections::VecDeque<(u64, std::time::Instant)>,
     /// How long a copy goes unused before it is given up under the budget (`None`: [`IDLE_AFTER`]).
     pub(super) idle_after: Option<std::time::Duration>,
+    /// For tests: copies drop the levels the title drops ([`Title::follow_title_levels`]) without
+    /// `BAREMETAL_TEXTURE_SAMPLED_LEVELS`.
+    pub(super) follow_levels: bool,
+    /// The pool table generation [`Title::follow_title_levels`] last looked at.
+    pub(super) follow_gen: u64,
+    /// Copies [`Title::follow_title_levels`] found holding dropped levels but left for a later
+    /// sync ([`FOLLOW_PER_SYNC`]).
+    pub(super) follow_later: Vec<usize>,
 }
 
 impl Budget {
@@ -5180,6 +5345,10 @@ pub(super) const RECHECK: u64 = 64;
 /// stayed unused that long while under the 6 GB budget, and 21 MB of them were used again in 17
 /// minutes (none unused for five minutes or more); of copies unused for under a minute, 203 MB were.
 pub(super) const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Copies [`Title::follow_title_levels`] makes smaller at one sync at most: a scene change drops
+/// levels of ~10,000 copies within seconds (window run, 5 Dec), spread over syncs.
+pub(super) const FOLLOW_PER_SYNC: usize = 512;
 
 /// Copies given up after [`IDLE_AFTER`] unused, so far: how many and their bytes.
 pub(super) static IDLE_GIVEN_UP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -7849,6 +8018,70 @@ mod barrier_ownership_tests {
         assert_eq!(t.textures[&1].dropped, 0);
         assert!(!t.trimmed.contains(&1));
         assert_eq!(t.host.dropped_count(1), 0);
+    }
+
+    /// A whole copy drops the finest level when the title unmaps it, and grows it back when
+    /// the title maps it again.
+    #[test]
+    fn a_copy_drops_a_level_the_title_unmaps_and_grows_it_back() {
+        use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let pools = Arc::new(PoolTable::default());
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mips: 4,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let size = layout.size as usize;
+        let pool_mem = vec![0u8; size + 0x20000];
+        let pool = PoolInfo { id: 1, base: pool_mem.as_ptr() as usize, len: pool_mem.len(), memory_entry: None };
+        pools.pool_created(&pool);
+        let va = 0x4_0000_0000usize;
+        pools.mapped(va, size, &pool, 0);
+        let info = TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 512,
+            height: 512,
+            depth_or_layers: 1,
+            flags: 0,
+            layout: layout.clone(),
+            memory: va as *const u8,
+            size,
+        };
+        let mut t = Title::new(Recording::default(), pools.clone());
+        t.budget.follow_levels = true;
+        t.texture_created(1, info);
+        assert!(t.realize(1));
+        t.follow_title_levels();
+        assert_eq!(t.textures[&1].dropped, 0, "all levels mapped: the copy is whole");
+
+        // The title unmaps the finest level (it sits last in each slice).
+        let mip0 = layout.mips[0].offset as usize;
+        pools.unmapped(va + mip0, size - mip0);
+        t.follow_title_levels();
+        assert_eq!(t.textures[&1].dropped, 0, "shown only once its GPU copy has finished");
+        {
+            use baremetal_backend::backend::ComputeBackend as _;
+            let (fence, value) = t.shrink_queue.as_ref().map(|(_, f, v)| (f.clone(), *v)).expect("a GPU copy was submitted");
+            t.host.backend.signal(&fence, value);
+        }
+        t.finish_shrinks();
+        assert_eq!(t.textures[&1].dropped, 1, "the copy drops the level the title unmapped");
+        assert!(t.trimmed.contains(&1), "and grows it back when it comes back");
+
+        // The title maps it again.
+        pools.mapped(va + mip0, size - mip0, &pool, mip0);
+        t.upgrade_trimmed_textures();
+        assert_eq!(t.textures[&1].dropped, 0, "the copy is whole again");
     }
 
     fn aliased_texture_pair() -> (Title<Recording>, TextureInfo, TextureInfo, Vec<u8>) {

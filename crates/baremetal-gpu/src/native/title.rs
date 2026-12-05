@@ -631,6 +631,13 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
     /// memory-only textures still shown by descriptor heap entries once idle and retired.
     pub(super) cold_heap_evict: bool,
+    /// Copies made smaller by a GPU copy of the levels they keep ([`Title::shrink_copies`]): the
+    /// queue and fence those copies run on and the fence's last value; and per copy waiting for its
+    /// GPU copy: key, the copy's serial then, the new texture, its leading levels left off, the
+    /// fence value that completes it, the old texture (kept until then).
+    pub(super) shrink_queue: Option<(B::Queue, Rc<B::Fence>, u64)>,
+    #[allow(clippy::type_complexity)]
+    pub(super) shrinking: Vec<(usize, u64, Rc<B::Texture>, usize, u64, Rc<B::Texture>)>,
     /// Monotonic GPU submission epoch advanced on each executed piece, and the highest epoch whose
     /// in-flight work has completed across all queues.
     pub(super) gpu_epoch: u64,
@@ -801,6 +808,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
+            shrink_queue: None,
+            shrinking: Vec::new(),
             gpu_epoch: 0,
             retired_epoch: 0,
             read_marks: Default::default(),

@@ -5421,3 +5421,33 @@ fn the_heir_of_a_gpu_written_copy_keeps_it() {
         t.texture_released(heir);
     });
 }
+
+/// A copy made smaller (`BAREMETAL_TEXTURE_SAMPLED_LEVELS`) keeps exactly the levels it had, copied on the GPU from the copy
+/// before (no title memory read again).
+#[test]
+fn a_copy_made_smaller_keeps_its_levels_by_a_gpu_copy() {
+    use baremetal_backend::backend::ComputeBackend as _;
+    let Some((mut t, pool)) = budget_title() else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (16, 16), 2, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let bytes: Vec<u8> = (0..info.size).map(|i| (i * 7 % 251) as u8).collect();
+    pool.write(0, &bytes);
+    let key = res as usize;
+    t.texture_created(key, info);
+    assert!(t.realize(key));
+    t.sync_textures();
+    let old = t.host.texture_at(key).unwrap();
+    let mut before = vec![0u8; 8 * 8 * 4];
+    t.host.backend.read_texture(&old, 1, 0, &mut before, 8 * 4, 8 * 8 * 4);
+    assert!(before.iter().any(|&b| b != 0), "the second level holds data");
+    t.shrink_copies(vec![(key, 1)]);
+    let (fence, value) = t.shrink_queue.as_ref().map(|(_, f, v)| (f.clone(), *v)).expect("a GPU copy was submitted");
+    assert!(t.host.backend.wait(&fence, value, 10_000), "the GPU copy finished");
+    t.finish_shrinks();
+    assert_eq!(t.textures[&key].dropped, 1);
+    let new = t.host.texture_at(key).unwrap();
+    assert!(!std::rc::Rc::ptr_eq(&new, &old), "entries show the new copy");
+    let mut after = vec![0u8; 8 * 8 * 4];
+    t.host.backend.read_texture(&new, 0, 0, &mut after, 8 * 4, 8 * 8 * 4);
+    assert_eq!(after, before, "the smaller copy's first level is the old copy's second");
+}
