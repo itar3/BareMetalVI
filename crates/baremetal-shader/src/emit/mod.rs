@@ -309,7 +309,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
     ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
+    VIEW_LEVEL_SHIFT_AT, VIEW_MIN_LOD_BITS, VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
     VIEW_WRITES_BYTES,
 };
 
@@ -618,6 +618,13 @@ pub struct Options {
     /// and narrowed to a half (#708). The module then declares native 16-bit types. Off by
     /// default; the native host sets it from `BAREMETAL_NATIVE_F16=1`.
     pub native_f16: bool,
+    /// A texture view's host view may start levels later than the title's (the host made the
+    /// copy without top levels no view of it samples): the shift is in the view's dword at
+    /// `HEAP_VIEWS + i` ([`VIEW_LEVEL_SHIFT_AT`]), and size queries, samples at an explicit level,
+    /// loads at a level, LOD queries and gradient clamps are made in the title's levels, as the
+    /// console answers them. Off by default; the native host sets it with its level trimming
+    /// (`BAREMETAL_TEXTURE_SAMPLED_LEVELS=1`). Part of the cache key, named only when on.
+    pub view_level_shift: bool,
     /// A guessed graphics vertex shader ([`graphics`]) drawn as a rectangle list: each fetched
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
     /// rectangle), or when the program reads `SV_VertexID` directly its body runs for console

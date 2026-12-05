@@ -350,6 +350,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         frame_seconds_at: None,
         view_marks: true,
         read_marks: false,
+        // The D3D12 host's copies keep every level.
+        view_level_shift: false,
         atomic_locks: atomic_locks(),
         bias_as_gradients: bias_as_gradients(),
         narrow_waves: narrow_waves(),

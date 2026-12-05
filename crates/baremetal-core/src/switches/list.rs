@@ -427,6 +427,8 @@ super::switches! {
         "Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15)";
     TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
         "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
+    TEXTURE_SAMPLED_LEVELS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Copies keep only levels views may sample; shaders answer in title levels; cache key (expires 2026-12-19)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,

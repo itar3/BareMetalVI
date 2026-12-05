@@ -413,17 +413,28 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
 }
 
 /// Image metadata at `HEAP_VIEWS + i`: an SRV's explicit minimum LOD clamp, or a 3D
-/// UAV's W range. Other descriptors write zero.
+/// UAV's W range. Other descriptors write zero. With `BAREMETAL_TEXTURE_SAMPLED_LEVELS=1` an SRV's
+/// word also holds how many levels its host view starts later than the title's
+/// ([`view_level_shift`]), which the shaders then answer size queries and explicit levels with.
 pub(super) fn image_word<T>(
     view: &View,
     resources: &HashMap<usize, Res<T>>,
     dropped: impl FnOnce(usize) -> usize,
 ) -> u32 {
     let steps = baremetal_shader::emit::VIEW_MIN_LOD_STEPS as f32;
+    let shift = super::shaders::sampled_levels_on();
     match view {
         View::Shader(..) | View::Placed(false, ..) => match decode(view, resources) {
-            Some(Decoded::Image { resource, mips: Some((first, _)), min_lod, .. }) => {
-                (host_min_lod(min_lod, first, dropped(resource)) * steps).round() as u32
+            // A view with no mip range shows the whole host texture: from its first level.
+            Some(Decoded::Image { resource, mips, min_lod, .. }) if mips.is_some() || shift => {
+                let first = mips.map_or(0, |(first, _)| first);
+                let dropped = dropped(resource);
+                let clamp = (host_min_lod(min_lod, first, dropped) * steps).round() as u32;
+                if !shift {
+                    return clamp;
+                }
+                clamp.min(baremetal_shader::emit::VIEW_MIN_LOD_BITS)
+                    | view_level_shift(first, dropped) << baremetal_shader::emit::VIEW_LEVEL_SHIFT_AT
             }
             _ => 0,
         },
@@ -444,6 +455,13 @@ fn volume_uav_word(first: u32, count: u32) -> u32 {
         return max;
     }
     first.min(max) | (count.min(max) << 16)
+}
+
+/// How many levels a view from title mip `first` starts later on a host texture made without its
+/// top `dropped` levels ([`super::textures::host_mip_range`] starts it at the host's first level
+/// then), at most 15.
+pub(super) fn view_level_shift(first: u32, dropped: usize) -> u32 {
+    (dropped.saturating_sub(first as usize) as u32).min(15)
 }
 
 /// The decoded clamp starts at the SRV's first title mip. If that mip was trimmed,

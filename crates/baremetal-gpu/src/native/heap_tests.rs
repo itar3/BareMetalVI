@@ -2746,6 +2746,115 @@ fn a_sample_at_level_zero_reads_no_finer_mip_than_the_views_clamp() {
     assert_eq!(f.get(0x2_0000, 2), [0x3F80_0000, super::addr_tests::CANARY]);
 }
 
+/// [`CS_HEAP_SAMPLE_LZ`] with a sample at title level 3.0 (`image_sample_l`, the level in v2) in
+/// place of the sample at level 0: it stores the sampled texel's green channel.
+const CS_HEAP_SAMPLE_L3: &[u32] = &[
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xBE80_0306, // s_mov_b32 s0, s6
+    0xBE81_0380, // s_mov_b32 s1, 0
+    0xF40C_0400, 0xFA00_0020, // s_load_dwordx8 s[16:23], s[0:1], 0x20
+    0xBE98_0380, // s_mov_b32 s24, 0
+    0xBE99_03FF, 0x00FF_F000, // s_mov_b32 s25, 0xfff000 (MAX_LOD 15.99)
+    0xBE9A_03FF, 0x0400_0000, // s_mov_b32 s26, 0x4000000 (MIP_FILTER point)
+    0xBE9B_0380, // s_mov_b32 s27, 0
+    0x7E00_02F0, // v_mov_b32 v0, 0.5
+    0x7E02_02F0, // v_mov_b32 v1, 0.5
+    0x7E04_02FF, 0x4040_0000, // v_mov_b32 v2, 3.0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF090_0F08, 0x00C4_0600, // image_sample_l v[6:9], v[0:2], s[16:23], s[24:27] dmask:0xf dim:2D
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE070_0000, 0x8003_0700, // buffer_store_dword v7, off, s[12:15], 0
+    0xBF81_0000, // s_endpgm
+];
+
+/// [`CS_HEAP_SAMPLE_LZ`]'s table with a size query of title level 1 (`image_get_resinfo`, the level
+/// in v2): it stores the width, the height and the levels.
+const CS_HEAP_SIZE_L1: &[u32] = &[
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xBE80_0306, // s_mov_b32 s0, s6
+    0xBE81_0380, // s_mov_b32 s1, 0
+    0xF40C_0400, 0xFA00_0020, // s_load_dwordx8 s[16:23], s[0:1], 0x20
+    0x7E04_0281, // v_mov_b32 v2, 1
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF038_1F08, 0x0004_0602, // image_get_resinfo v[6:9], v2, s[16:23] dmask:0xf dim:2D unorm
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE070_0000, 0x8003_0600, // buffer_store_dword v6, off, s[12:15], 0
+    0xE070_0004, 0x8003_0700, // buffer_store_dword v7, off, s[12:15], 0 offset:4
+    0xE070_0008, 0x8003_0900, // buffer_store_dword v9, off, s[12:15], 0 offset:8
+    0xBF81_0000, // s_endpgm
+];
+
+/// Runs `program` (one of the heap programs above) over heap entry 1 showing a 16x16 RGBA8 title
+/// texture of 5 levels (green 0, 32, 64, 128, 255 by level) through a view clamped at level 2,
+/// whose host copy was made without its top two levels (4x4, title levels 2-4) as
+/// `BAREMETAL_TEXTURE_SAMPLED_LEVELS` makes it; returns the first `n` dwords it stored.
+fn run_on_a_copy_without_two_levels(program: &[u32], n: usize) -> Option<Vec<u32>> {
+    let _on = shaders::force_sampled_levels();
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let c = crate::pipeline::test_compute_container(program, &[uav], 7);
+    let cs = shaders::translate(&c).unwrap();
+    let mut t = title()?;
+    let f = super::addr_tests::Fixture::new(&t);
+    let heap = Heap::new(&t);
+    let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+    d.mips = 3;
+    let tex = t.host.texture(&d).unwrap();
+    for (mip, (w, g)) in [(4usize, 64u8), (2, 128), (1, 255)].into_iter().enumerate() {
+        t.host.backend.upload_texture(&tex, mip, 0, &[0, g, 0, 255].repeat(w * w), w * 4, 0);
+    }
+    let key = 0x4EA9_0020;
+    t.host.register_texture(key, &tex);
+    t.host.set_dropped_levels(key, 2, 3);
+    // DXGI_FORMAT_R8G8B8A8_UNORM, TEXTURE2D, every mip, ResourceMinLODClamp 2.0.
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5], srv[7]) = (28, 4, u32::MAX, 2.0f32.to_bits());
+    let records = heap._records.as_ptr() as u64;
+    crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, records + 32);
+    assert!(t.host.mirror(records + 32).unwrap());
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, 64, 1);
+    [view[10], view[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, records + 64);
+    assert!(t.host.mirror(records + 64).unwrap());
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "heap") else { panic!("{:?}", t.shaders) };
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap.heap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(0, &heap.heap, 2);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    Some(f.get(0x2_0000, n))
+}
+
+/// A sample at an explicit title level of a view whose copy lacks the title's top two levels reads
+/// that title level: level 3 is the copy's level 1 (green 128). Without the view's level shift
+/// the shader asked the copy for its level 3, past its last, and read title level 4 (green 255).
+#[test]
+fn a_sample_at_a_level_reads_that_title_level_from_a_copy_without_top_levels() {
+    let Some(got) = run_on_a_copy_without_two_levels(CS_HEAP_SAMPLE_L3, 1) else { return };
+    assert_eq!(f32::from_bits(got[0]), 128.0 / 255.0, "green of title level 3");
+}
+
+/// A size query of a title level the copy lacks answers the title's size and level count: level 1
+/// of a 16x16 texture of 5 levels is 8x8, from a copy of 4x4 with 3 levels. Without the view's level
+/// shift it answered the copy's level 1 (2x2) and its 3 levels.
+#[test]
+fn a_size_query_of_a_level_the_copy_lacks_answers_the_titles_size() {
+    let Some(got) = run_on_a_copy_without_two_levels(CS_HEAP_SIZE_L1, 3) else { return };
+    assert_eq!(got, [8, 8, 5], "width, height and levels of title level 1");
+}
+
 /// The title's guard before it sizes an image from its descriptor: dword 1 tested against 0 (a
 /// null descriptor), 1 stored for a view and 0 for a null one. The image is written so the load
 /// is a descriptor the program uses.

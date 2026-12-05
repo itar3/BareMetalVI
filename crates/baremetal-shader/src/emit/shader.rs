@@ -18,12 +18,21 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
 /// Dword [`HEAP_VIEWS`]` + i` is the minimum LOD clamp of the texture shader
 /// view at index `i`, in 256ths of a mip ([`VIEW_MIN_LOD_STEPS`]; 0 for
-/// none).
+/// none), and with [`Options::view_level_shift`](super::Options) the levels
+/// its host view starts later than the title's ([`VIEW_LEVEL_SHIFT_AT`]).
 pub const VIEW_STRIDES: u8 = 255;
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// Steps of a mip in a minimum LOD clamp of the view-stride table.
 pub const VIEW_MIN_LOD_STEPS: u32 = 256;
+/// With [`Options::view_level_shift`](super::Options): the bits of a texture
+/// view's dword at [`HEAP_VIEWS`]` + i` holding its minimum LOD clamp; the
+/// four bits from [`VIEW_LEVEL_SHIFT_AT`] hold how many levels the host's
+/// view starts later than the title's (a host copy made without the title
+/// texture's top levels, which no view of it samples).
+pub const VIEW_MIN_LOD_BITS: u32 = 0xFFFF;
+/// See [`VIEW_MIN_LOD_BITS`].
+pub const VIEW_LEVEL_SHIFT_AT: u32 = 16;
 /// In a view-stride table dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 pub const VIEW_INTEGER: u32 = 1 << 31;

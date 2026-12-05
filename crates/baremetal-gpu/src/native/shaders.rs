@@ -112,8 +112,39 @@ pub fn options() -> Options {
         // `BAREMETAL_SHADER_READ_MARKS=1`: texture reads at heap indices mark the index (`emit`,
         // "Read marks"; `textures::read_marks`). Keyed only when on (`settings`).
         read_marks: read_marks_on(),
+        // `BAREMETAL_TEXTURE_SAMPLED_LEVELS=1`: copies without the levels no view samples, and
+        // shaders that answer in the title's levels (`emit`, `Options::view_level_shift`). Keyed
+        // only when on (`settings`).
+        view_level_shift: sampled_levels_on(),
         ..Options::default()
     }
+}
+
+/// Whether copies keep only the levels views may sample and shaders answer in the title's levels
+/// (`BAREMETAL_TEXTURE_SAMPLED_LEVELS=1`): the host writes each view's level shift only then.
+pub(crate) fn sampled_levels_on() -> bool {
+    #[cfg(test)]
+    if SAMPLED_LEVELS_FORCED.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::TEXTURE_SAMPLED_LEVELS.on())
+}
+
+#[cfg(test)]
+thread_local! { static SAMPLED_LEVELS_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// [`sampled_levels_on`] for this thread until the guard goes.
+#[cfg(test)]
+pub(crate) fn force_sampled_levels() -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SAMPLED_LEVELS_FORCED.with(|f| f.set(false));
+        }
+    }
+    SAMPLED_LEVELS_FORCED.with(|f| f.set(true));
+    Guard
 }
 
 /// Whether shaders mark the heap indices of the texture views they read
@@ -138,15 +169,17 @@ fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
     })
 }
 
-/// The shader cache's settings for `o`: its fields, with `descriptor_as_data` and `read_marks`
-/// named only when on, so translations made without them keep the keys they had before the
-/// options were added.
+/// The shader cache's settings for `o`: its fields, with `descriptor_as_data`, `read_marks` and
+/// `view_level_shift` named only when on, so translations made without them keep the keys they had
+/// before the options were added.
 fn settings(o: &Options) -> String {
-    let off = format!("{:?}", Options { descriptor_as_data: false, read_marks: false, ..*o })
+    let off = format!("{:?}", Options { descriptor_as_data: false, read_marks: false, view_level_shift: false, ..*o })
         .replace(", descriptor_as_data: false", "")
-        .replace(", read_marks: false", "");
+        .replace(", read_marks: false", "")
+        .replace(", view_level_shift: false", "");
     let off = if o.descriptor_as_data { off + " descriptor_as_data" } else { off };
-    if o.read_marks { off + " read_marks" } else { off }
+    let off = if o.read_marks { off + " read_marks" } else { off };
+    if o.view_level_shift { off + " view_level_shift" } else { off }
 }
 
 /// Whether the paired retry is on for `BAREMETAL_PAIRED_WAVES` set to `value`: unless it is `0`.
@@ -853,6 +886,16 @@ mod builder_tests {
         assert!(!settings(&off).contains("read_marks"), "{}", settings(&off));
         assert!(settings(&off).ends_with("pixel_reads: None }"), "{}", settings(&off));
         assert_ne!(settings(&off), settings(&Options { read_marks: true, ..off }));
+    }
+
+    /// `view_level_shift` keys translations apart only when on: off, the settings are what they
+    /// were before the option.
+    #[test]
+    fn view_level_shifts_are_keyed_only_when_on() {
+        let off = Options { view_level_shift: false, ..options() };
+        assert!(!settings(&off).contains("view_level_shift"), "{}", settings(&off));
+        assert!(settings(&off).ends_with("pixel_reads: None }"), "{}", settings(&off));
+        assert_ne!(settings(&off), settings(&Options { view_level_shift: true, ..off }));
     }
 
     #[test]

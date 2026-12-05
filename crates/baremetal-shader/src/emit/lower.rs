@@ -14,7 +14,8 @@ use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
 use super::graphics;
 use super::shader::{
-    Shader, VIEW_INTEGER, VIEW_MIN_LOD_STEPS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, flags,
+    Shader, VIEW_INTEGER, VIEW_LEVEL_SHIFT_AT, VIEW_MIN_LOD_BITS, VIEW_MIN_LOD_STEPS, VIEW_SIGNED,
+    VIEW_STRIDE_BITS, VIEW_STRIDES, flags,
 };
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -401,6 +402,7 @@ fn lower_program_with(
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
         lower.native_f16 = options.native_f16;
+        lower.view_level_shift = options.view_level_shift;
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -809,6 +811,8 @@ struct Lower<'a> {
     frame_seconds_at: Option<u32>,
     /// [`Options::native_f16`](super::Options).
     native_f16: bool,
+    /// [`Options::view_level_shift`](super::Options).
+    view_level_shift: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1760,6 +1764,7 @@ impl<'a> Lower<'a> {
             shadow_occlusion: false,
             frame_seconds_at: None,
             native_f16: false,
+            view_level_shift: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -9916,20 +9921,78 @@ impl<'a> Lower<'a> {
     /// from the view-stride table ([`VIEW_MIN_LOD_STEPS`]); `lod` itself if
     /// the handle's heap index is not known. For samples at an explicit
     /// level: the host's entry carries the clamp too, but Metal applies it
-    /// only to samples that pick their own level.
+    /// only to samples that pick their own level. With
+    /// [`Options::view_level_shift`](super::Options), `lod` is in the title's
+    /// levels and is made the host view's first ([`Self::view_shift`]); the
+    /// clamp is in the host view's levels already.
     fn view_min_lod(&mut self, h: V, lod: V) -> V {
-        let Some(&index) = self.s.texture_index.get(&h) else {
+        let Some(q) = self.texture_view_word(h) else {
             return lod;
         };
         let c = self.cur;
-        let past = self.s.m.i32(super::HEAP_VIEWS);
-        let at = self.s.m.bin(c, Bin::Add, index, past);
-        let q = self.view_word(at);
+        let (q, lod) = if self.view_level_shift {
+            let bits = self.s.m.i32(VIEW_MIN_LOD_BITS);
+            let clamp = self.s.m.bin(c, Bin::And, q, bits);
+            let s = self.level_shift_of(q);
+            let s = self.s.m.cast(c, Cast::UiToFp, s, self.s.t.f32);
+            (clamp, self.s.m.bin(c, Bin::Sub, lod, s))
+        } else {
+            (q, lod)
+        };
         let q = self.s.m.cast(c, Cast::UiToFp, q, self.s.t.f32);
         let step = self.s.m.f32((1.0 / VIEW_MIN_LOD_STEPS as f32).to_bits());
         let clamp = self.s.m.bin(c, Bin::Mul, q, step);
         // FMax.
         self.binary(35, lod, clamp)
+    }
+
+    /// The dword at [`HEAP_VIEWS`](super::HEAP_VIEWS)` + index` of the
+    /// view-stride table for texture view `h` (its clamp, and with
+    /// [`Options::view_level_shift`](super::Options) its level shift), if the
+    /// handle's heap index is known.
+    fn texture_view_word(&mut self, h: V) -> Option<V> {
+        let &index = self.s.texture_index.get(&h)?;
+        let c = self.cur;
+        let past = self.s.m.i32(super::HEAP_VIEWS);
+        let at = self.s.m.bin(c, Bin::Add, index, past);
+        Some(self.view_word(at))
+    }
+
+    /// The level shift (an i32) in a texture view's dword `q`
+    /// ([`VIEW_LEVEL_SHIFT_AT`]).
+    fn level_shift_of(&mut self, q: V) -> V {
+        let c = self.cur;
+        let at = self.s.m.i32(VIEW_LEVEL_SHIFT_AT);
+        let s = self.s.m.bin(c, Bin::LShr, q, at);
+        let bits = self.s.m.i32(0xF);
+        self.s.m.bin(c, Bin::And, s, bits)
+    }
+
+    /// How many levels the host's view of texture view `h` starts later
+    /// than the title's (an i32): the host made the copy without top levels
+    /// no view of it samples ([`Options::view_level_shift`](super::Options)).
+    /// `None` when the option is off or the view's heap index is not known.
+    fn view_shift(&mut self, h: V) -> Option<V> {
+        if !self.view_level_shift {
+            return None;
+        }
+        let q = self.texture_view_word(h)?;
+        Some(self.level_shift_of(q))
+    }
+
+    /// Title level `mip` (an i32) of a view whose host view starts `s`
+    /// levels later: the host's level (0 for a level the host lacks) and how
+    /// many levels finer than the host's first the title's is (0 unless it
+    /// lacks it).
+    fn host_level(&mut self, mip: V, s: V) -> (V, V) {
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let m = self.s.m.bin(c, Bin::Sub, mip, s);
+        let below = self.s.m.cmp(c, pred::SLT, m, zero);
+        let level = self.s.m.select(c, below, zero, m);
+        let finer = self.s.m.bin(c, Bin::Sub, zero, m);
+        let finer = self.s.m.select(c, below, finer, zero);
+        (level, finer)
     }
 
     /// Dword `index` of the view-stride table: the stride and the format
@@ -16394,6 +16457,18 @@ impl<'a> Lower<'a> {
             // the view's own size on both.
             let h = self.handle(site, src, false, props)?;
             let mip = addr_val(self, 0)?;
+            // A view the host starts `s` levels later (`view_level_shift`): the title's level
+            // `mip` is the host's `mip - s`; one the host lacks is its first level's size times
+            // 2^(levels finer), exact for the sides the host trims (multiples of 2^s); the view
+            // has `s` more levels.
+            let shift = if uav { None } else { self.view_shift(h) };
+            let (mip, shift) = match shift {
+                Some(s) => {
+                    let (level, finer) = self.host_level(mip, s);
+                    (level, Some((s, finer)))
+                }
+                None => (mip, None),
+            };
             let i32t = self.s.t.i32;
             let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
             let d = self
@@ -16419,7 +16494,15 @@ impl<'a> Lower<'a> {
                 } else if let Some(depth) = volume_depth.filter(|_| ch == 2) {
                     depth
                 } else {
-                    self.s.m.extract(c, d, ch)
+                    let x = self.s.m.extract(c, d, ch);
+                    // Width, height (not a 1D array's layers) and levels in the title's levels.
+                    match shift {
+                        Some((_, finer)) if ch == 0 || ch == 1 && matches!(kind, 2 | 5 | 7) => {
+                            self.s.m.bin(c, Bin::Shl, x, finer)
+                        }
+                        Some((s, _)) if ch == 3 => self.s.m.bin(c, Bin::Add, x, s),
+                        _ => x,
+                    }
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -16497,25 +16580,33 @@ impl<'a> Lower<'a> {
                 cs[..3].copy_from_slice(&dir);
             }
             if *unorm {
-                // Texel coordinates: divided by the size of level 0.
+                // Texel coordinates: divided by the size of level 0 (the title's: the host's
+                // first level's times 2^s for a view the host starts `s` levels later).
                 let i32t = self.s.t.i32;
                 let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                 let z = self.s.m.i32(0);
                 let d = self
                     .s
                     .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                let shift = self.view_shift(h);
                 for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                     let n = self.s.m.extract(c, d, k as u32);
+                    let n = match shift {
+                        Some(s) if k < 2 => self.s.m.bin(c, Bin::Shl, n, s),
+                        _ => n,
+                    };
                     let n = self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32);
                     *slot = self.s.m.bin(c, Bin::SDiv, *slot, n);
                 }
             }
             if op == 81 {
-                // The clamped then the unclamped level of detail.
+                // The clamped then the unclamped level of detail, in the title's levels: the
+                // host's are `s` fewer for a view it starts later.
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
                 let f32t = self.s.t.f32;
+                let shift = self.view_shift(h).map(|s| self.s.m.cast(c, Cast::UiToFp, s, f32t));
                 for (k, ch) in (0..2u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                     let clamped = self.s.m.bool(ch == 0);
                     let lod = self.s.op(
@@ -16526,6 +16617,10 @@ impl<'a> Lower<'a> {
                         81,
                         &[h, sh, cs[0], cs[1], cs[2], clamped],
                     );
+                    let lod = match shift {
+                        Some(s) => self.s.m.bin(c, Bin::Add, lod, s),
+                        None => lod,
+                    };
                     let x = self.as_int(lod);
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
@@ -16718,7 +16813,15 @@ impl<'a> Lower<'a> {
                     // `_cl`: the least level of detail, after the coordinates.
                     let clamp = if base.ends_with("_cl") {
                         let x = addr_val(self, first + grads + coords)?;
-                        to_float(self, x)
+                        let x = to_float(self, x);
+                        // In the title's levels: the host view's are `s` fewer.
+                        match self.view_shift(h) {
+                            Some(s) => {
+                                let s = self.s.m.cast(c, Cast::UiToFp, s, self.s.t.f32);
+                                self.s.m.bin(c, Bin::Sub, x, s)
+                            }
+                            None => x,
+                        }
                     } else {
                         fu
                     };
@@ -16810,7 +16913,21 @@ impl<'a> Lower<'a> {
                 valid_z = self.volume_uav_z(kind, h, &mut cs[2]);
             }
             let mip = if name == "image_load_mip" {
-                addr_val(self, coords)?
+                let mip = addr_val(self, coords)?;
+                match if uav { None } else { self.view_shift(h) } {
+                    // The host's level; a level it lacks (the title streamed it out: other
+                    // resources' bytes there on the console) reads the host's first at the
+                    // texel under the same place.
+                    Some(s) => {
+                        let (level, finer) = self.host_level(mip, s);
+                        let spatial = coords - usize::from(kind == 6 || kind == 7);
+                        for slot in cs.iter_mut().take(spatial.min(2)) {
+                            *slot = self.s.m.bin(c, Bin::LShr, *slot, finer);
+                        }
+                        level
+                    }
+                    None => mip,
+                }
             } else if uav {
                 // Our declarations have four channels.
                 self.s.flags |= flags::TYPED_UAV_LOADS;
@@ -16973,6 +17090,11 @@ impl<'a> Lower<'a> {
             let f = self.binary(35, f, lo);
             let f = self.binary(36, f, hi);
             let l = self.s.m.cast(c, Cast::FpToSi, f, i32t);
+            // The host's level for a view it starts later (`view_level_shift`).
+            let l = match self.view_shift(h) {
+                Some(s) => self.host_level(l, s).0,
+                None => l,
+            };
             let d = self
                 .s
                 .op(c, "getDimensions", Attr::ReadOnly, dims_t, 72, &[h, zero]);
