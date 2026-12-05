@@ -167,6 +167,17 @@ impl State {
     }
 }
 
+/// Whether the cold path can trim copy `t` ([`COLD_TRIM_LEVELS`] more of its top levels, at least
+/// three levels to start with and one left): only such copies are cold candidates with the marks,
+/// so copies left whole do not use up a check's bytes ([`COLD_PER_CHECK`]). As for copies made
+/// without unmapped top levels (`unmapped_leading_mips`): never a volume (a smaller copy is made
+/// with its width and height halved, not its depth) nor a layout the host cannot address.
+pub(crate) fn trimmable<B: baremetal_backend::resources::ResourceBackend>(t: &super::Tracked<B>) -> bool {
+    t.info.dimension != baremetal_formats::texture::Dimension::Tex3d
+        && t.info.layout.addressable()
+        && t.info.desc().is_some_and(|d| d.mips >= 3 && t.dropped + COLD_TRIM_LEVELS < d.mips)
+}
+
 /// Takes the marks of heap indices below `limit` from `words` (the read-mark words), in order of
 /// index: a word with a mark is swapped for 0 at once, so a mark the GPU sets meanwhile stays for
 /// the next take; a word read as 0 is left alone (a mark it gets now is seen next time).
@@ -309,15 +320,22 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn trim_cold_copies(&mut self, keys: Vec<usize>) {
         for key in keys {
             let Some(t) = self.textures.get(&key) else { continue };
-            let Some(mips) = t.info.desc().map(|d| d.mips) else { continue };
-            let dropped = t.dropped + COLD_TRIM_LEVELS;
-            if mips < 3 || dropped >= mips {
+            if !trimmable(t) {
                 self.read_marks.counts.untrimmable += 1;
                 continue;
             }
+            let dropped = t.dropped + COLD_TRIM_LEVELS;
             let Some(small) = t.info.host_desc_without(dropped) else { continue };
             let (before, partial) = (t.host_bytes, t.partial);
             let Ok(tex) = self.host.texture(&small) else { continue };
+            if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
+                let t = &self.textures[&key];
+                tracing::info!(
+                    key = format_args!("{key:#x}"), dim = ?t.info.dimension, size = ?(t.info.width, t.info.height, t.info.depth_or_layers),
+                    mips = t.info.layout.mips.len(), format = t.info.format, dropped = t.dropped, unused = self.budget.serial.saturating_sub(t.used),
+                    bytes = t.host_bytes, "read marks: cold copy trimmed"
+                );
+            }
             self.remake_copy(key, tex, dropped, &small, false);
             self.read_marks.cold_trimmed.insert(key);
             // Its levels are all in title memory still: read as before.
@@ -358,6 +376,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.read_marks.cold_trimmed.insert(key);
                 continue;
             };
+            if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
+                tracing::info!(key = format_args!("{key:#x}"), whole, "read marks: trimmed copy made whole (used again)");
+            }
             self.remake_copy(key, tex, whole, &desc, false);
             if whole > floor {
                 // Its top levels are not mapped yet: made whole as they are (`upgrade_trimmed_textures`).
@@ -494,11 +515,17 @@ mod tests {
 
     /// A 64x64 texture of `mips` levels made and realized as `key`.
     fn texture(t: &mut Title<Recording>, key: usize, mips: u32, mem: &mut Vec<Vec<u8>>) {
+        texture_of(t, key, Dimension::Tex2d, mips, mem);
+    }
+
+    /// A 64x64 (x16 for a volume) texture of `dimension` and `mips` levels made and realized as `key`.
+    fn texture_of(t: &mut Title<Recording>, key: usize, dimension: Dimension, mips: u32, mem: &mut Vec<Vec<u8>>) {
+        let depth = if dimension == Dimension::Tex3d { 16 } else { 1 };
         let layout = Layout::new(&Desc {
-            dimension: Dimension::Tex2d,
+            dimension,
             width: 64,
             height: 64,
-            depth: 1,
+            depth,
             mips,
             element_bytes: 4,
             block: 1,
@@ -511,11 +538,11 @@ mod tests {
         t.texture_created(
             key,
             TextureInfo {
-                dimension: Dimension::Tex2d,
+                dimension,
                 format: 28,
                 width: 64,
                 height: 64,
-                depth_or_layers: 1,
+                depth_or_layers: depth,
                 flags: 0,
                 layout,
                 memory: m.as_ptr(),
@@ -654,6 +681,23 @@ mod tests {
         assert!(t.textures.contains_key(&2) && !t.host.is_evicted(2));
         assert_eq!(t.textures[&2].dropped, 0);
         assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &whole.upgrade().unwrap()));
+    }
+
+    /// A volume is never trimmed: a smaller copy halves its width and height, not its depth, and
+    /// such a copy came out wrong (the lighthouse shot's sea white, 5 Dec).
+    #[test]
+    fn a_cold_volume_stays_whole() {
+        let mut mem = Vec::new();
+        let mut t = cold_title(&[], 4, &mut mem);
+        texture_of(&mut t, 2, Dimension::Tex3d, 4, &mut mem);
+        t.host.heap_at(0x1000).expect("the heap").0.shows(3, Some(2));
+        t.textures.get_mut(&2).unwrap().used = 90;
+        t.read_marks.free = Some(10);
+        (t.retired_epoch, t.budget.serial, t.budget.next_check) = (20, 499, 0);
+        t.keep_to_budget();
+        assert!(!trimmable(&t.textures[&2]));
+        assert_eq!(t.textures[&2].dropped, 0, "a volume stays whole");
+        assert!(!t.read_marks.trimmed(2));
     }
 
     /// Without the marks the cold path keeps its own rule (`cold_use_limit` sets no limit); with

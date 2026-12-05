@@ -5537,6 +5537,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if self.cold_heap_evict {
                     if cold_use_limit.is_some_and(|limit| t.used <= limit)
                         && !self.read_marks.trimmed(key)
+                        && (!self.read_marks.on || read_marks::trimmable(t))
                         && self.holds_only_memory(key, t)
                         && Rc::strong_count(&t.texture) <= 2
                         && !self.texture_paths.aliases.contains_key(&key)
