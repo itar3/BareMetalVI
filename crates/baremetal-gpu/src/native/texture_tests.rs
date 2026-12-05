@@ -3714,6 +3714,51 @@ fn over_budget_only_textures_nothing_uses_are_given_up_and_come_back() {
     assert!(out.iter().all(|&b| b == 0x11));
 }
 
+/// With a budget, a copy nothing used for the idle time goes even under the budget, at a check
+/// every `RECHECK` submissions; one an entry shows stays; without a budget nothing goes; a view
+/// that names the given-up copy again makes it again, filled from title memory. (Measured: 2.0-2.3
+/// GB of copies stayed unused for two minutes under a 6 GB budget; 21 MB of them came back in 17
+/// minutes.)
+#[test]
+fn under_the_budget_a_copy_unused_long_enough_is_given_up_and_comes_back() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let idle = budget_texture(&mut t, &pool, 0, 0, 0x11);
+    let shown = budget_texture(&mut t, &pool, 0x4000, 0, 0x22);
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let _heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), shown as _, &srv, start);
+    assert!(t.host.mirror(start).unwrap());
+    let checks = |t: &mut Title<baremetal_metal::metal::Metal>| {
+        for _ in 0..=crate::native::textures::RECHECK {
+            t.keep_to_budget();
+        }
+    };
+    // Without a budget, nothing goes however long unused.
+    t.budget.idle_after = Some(std::time::Duration::ZERO);
+    checks(&mut t);
+    assert!(t.host.knows(idle), "no budget: kept");
+    // A budget far above what the copies take: only the idle time gives anything up.
+    t.set_texture_budget(1 << 40);
+    t.budget.idle_after = Some(std::time::Duration::from_secs(3600));
+    checks(&mut t);
+    assert!(t.host.knows(idle), "not unused long enough");
+    t.budget.idle_after = Some(std::time::Duration::ZERO);
+    checks(&mut t);
+    assert!(!t.host.knows(idle), "unused long enough: given up under the budget");
+    assert!(t.host.knows(shown), "an entry shows it: kept");
+
+    // Named again: made again and filled from title memory at the next sync.
+    assert!(t.realize(idle));
+    t.sync_textures();
+    let tex = t.texture_of(idle).unwrap();
+    let mut out = vec![0u8; 16 * 16 * 4];
+    t.host.backend.read_texture(&tex, 0, 0, &mut out, 16 * 4, 0);
+    assert!(out.iter().all(|&b| b == 0x11));
+}
+
 /// The fallback when a record naming an evicted texture is mirrored outside the scan of a
 /// submission's tables ([`Title::keep_named`]): the entry asks for the texture, the next submission
 /// makes it again and the entry is written then. Until then the entry shows nothing (a draw would

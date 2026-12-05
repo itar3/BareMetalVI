@@ -5155,6 +5155,13 @@ pub struct Budget {
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
     named: HashMap<usize, u32>,
+    /// The submission the next idle check runs at ([`IDLE_AFTER`]).
+    next_idle: u64,
+    /// Each idle check's submission and time, oldest first, back to the newest one at least
+    /// [`IDLE_AFTER`] old: a copy last used ([`Tracked::used`]) at or before that one is idle that long.
+    idle_clock: std::collections::VecDeque<(u64, std::time::Instant)>,
+    /// How long a copy goes unused before it is given up under the budget (`None`: [`IDLE_AFTER`]).
+    pub(super) idle_after: Option<std::time::Duration>,
 }
 
 impl Budget {
@@ -5166,6 +5173,16 @@ impl Budget {
 
 /// Submissions between checks while over budget with too little to give up.
 pub(super) const RECHECK: u64 = 64;
+
+/// With a texture budget, a copy that may be given up ([`Title::evictable`]) and was not used for
+/// this long goes even under the budget, at a check every [`RECHECK`] submissions; a view that names
+/// it again makes it again. Measured over a 17-minute intro and a cell walk: 2.0-2.3 GB of copies
+/// stayed unused that long while under the 6 GB budget, and 21 MB of them were used again in 17
+/// minutes (none unused for five minutes or more); of copies unused for under a minute, 203 MB were.
+pub(super) const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Copies given up after [`IDLE_AFTER`] unused, so far: how many and their bytes.
+pub(super) static IDLE_GIVEN_UP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The budget when Metal's working set leaves the title's memory too little (Series X on 16 GB).
 /// Guess: about what a world frame samples; a smaller one would give up and remake textures each
@@ -5508,8 +5525,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    /// Gives up title texture `key`'s copy (one [`Self::evictable`] allows): it is made again when
+    /// a view names it next ([`Self::realize`]).
+    fn give_up_copy(&mut self, key: usize) {
+        let t = self.textures.get(&key).expect("a candidate");
+        let bytes = t.host_bytes;
+        let info = t.info.clone();
+        self.host.evict_texture(key);
+        self.texture_released(key);
+        self.pending.insert(key, info);
+        BUDGET_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        BUDGET_TRACE[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Past the budget, gives up the least recently used textures that may be given up
-    /// ([`Self::evictable`]) until under it. One a view names again is made and uploaded again.
+    /// ([`Self::evictable`]) until under it, and with a budget those unused for [`IDLE_AFTER`]. One a view names again is made and uploaded again.
     /// Textures an entry shows, or the submission's tables name ([`Self::keep_named`]), are
     /// stamped used now.
     pub(super) fn keep_to_budget(&mut self) {
@@ -5527,7 +5557,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // short runs the check under the budget too (`pressed`).
         let cold_use_limit = if self.cold_heap_evict { self.cold_use_limit() } else { None };
         let pressed = self.read_marks.on && cold_use_limit.is_some() && serial >= self.budget.next_check;
-        if !check && !pressed && !trace {
+        // With a budget, copies unused for `IDLE_AFTER` go even under it (`IDLE_AFTER`).
+        let idle_check = self.budget.limit > 0 && serial >= self.budget.next_idle;
+        if !check && !pressed && !trace && !idle_check {
             return;
         }
         // guess: under BAREMETAL_COLD_HEAP_EVICT=1, evict memory-only textures still in a heap
@@ -5567,6 +5599,24 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
         }
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
+        let idle: Vec<usize> = if idle_check {
+            self.budget.next_idle = serial + RECHECK;
+            let now = std::time::Instant::now();
+            let after = self.budget.idle_after.unwrap_or(IDLE_AFTER);
+            let clock = &mut self.budget.idle_clock;
+            clock.push_back((serial, now));
+            while clock.len() > 1 && now.saturating_duration_since(clock[1].1) >= after {
+                clock.pop_front();
+            }
+            match clock.front() {
+                Some(&(limit, at)) if now.saturating_duration_since(at) >= after => {
+                    candidates.iter().filter(|c| c.2 <= limit).map(|c| c.0).collect()
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         if check || pressed {
             // shortcut: evict down to a 90% low-water mark so subsequent frames do not thrash
             // right at the budget boundary.
@@ -5593,26 +5643,29 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
             }
             for key in to_evict {
-                let t = self.textures.get(&key).expect("a candidate");
-                let bytes = t.host_bytes;
-                let info = t.info.clone();
-                self.host.evict_texture(key);
-                self.texture_released(key);
-                // Made again when a view names it next ([`Self::realize`]).
-                self.pending.insert(key, info);
-                BUDGET_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                BUDGET_TRACE[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                self.give_up_copy(key);
             }
             self.budget.next_check = serial + RECHECK;
+        }
+        for key in idle {
+            // Not given up above already.
+            if let Some(t) = self.textures.get(&key) {
+                IDLE_GIVEN_UP[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                IDLE_GIVEN_UP[1].fetch_add(t.host_bytes, std::sync::atomic::Ordering::Relaxed);
+                self.give_up_copy(key);
+            }
         }
         if trace {
             self.budget.logged = Some(std::time::Instant::now());
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
             let (distinct, outside) = self.memory_under_copies();
             tracing::info!(
-                "host texture copies: {} MiB, budget {} MiB; {} MiB shown by heap entries, named by the submission's tables or viewed for unordered access, {} MiB could be given up; given up in the last second {} ({} MiB), made again {}; {} MiB of distinct title memory under the copies, {} MiB of copies outside the title's pools; in the last second {} textures shared an identical copy ({} share one now), {} placed copies another placement covered were given up ({} MiB), {} covered still in use; {} covered copies given up by clearing entries ({} MiB), {} covered ping-pong pairs detected ({} pairs exempt now); in the last second {} given-up copies were made again for a descriptor copy and {} covered ones kept for a placement or copy of their own, {} pairs exempt that way so far",
+                "host texture copies: {} MiB, budget {} MiB; {} MiB shown by heap entries, named by the submission's tables or viewed for unordered access, {} MiB could be given up; given up in the last second {} ({} MiB), made again {}; given up after {} s unused so far {} ({} MiB); {} MiB of distinct title memory under the copies, {} MiB of copies outside the title's pools; in the last second {} textures shared an identical copy ({} share one now), {} placed copies another placement covered were given up ({} MiB), {} covered still in use; {} covered copies given up by clearing entries ({} MiB), {} covered ping-pong pairs detected ({} pairs exempt now); in the last second {} given-up copies were made again for a descriptor copy and {} covered ones kept for a placement or copy of their own, {} pairs exempt that way so far",
                 self.budget.live >> 20, self.budget.limit >> 20, shown >> 20, evictable >> 20,
                 take(&BUDGET_TRACE[0]), take(&BUDGET_TRACE[1]) >> 20, take(&BUDGET_TRACE[2]),
+                self.budget.idle_after.unwrap_or(IDLE_AFTER).as_secs(),
+                IDLE_GIVEN_UP[0].load(std::sync::atomic::Ordering::Relaxed),
+                IDLE_GIVEN_UP[1].load(std::sync::atomic::Ordering::Relaxed) >> 20,
                 distinct >> 20, outside >> 20,
                 take(&SHARED_TRACE[0]), self.copies_of.len(), take(&OVERLAP_TRACE[0]), take(&OVERLAP_TRACE[1]) >> 20, self.covered.len(),
                 take(&OVERLAP_TRACE[2]), take(&OVERLAP_TRACE[3]) >> 20,
