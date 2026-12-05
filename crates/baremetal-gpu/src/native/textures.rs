@@ -42,6 +42,7 @@ mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
 pub(super) mod read_marks;
+pub(super) mod sampled_trim;
 mod staging;
 
 #[cfg(target_os = "macos")]
@@ -2406,7 +2407,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let pools = self.host.memory();
         // A texture a GPU copy named at its top level keeps every level ([`Self::full_levels`]).
-        let dropped = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&info, &pools) };
+        // With `BAREMETAL_TEXTURE_SAMPLED_LEVELS`, levels no view samples are left off too.
+        let dropped = self.sampled_levels_to_leave_off(key, &info, &pools)
+            .unwrap_or_else(|| if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&info, &pools) });
         let Some(desc) = info.host_desc_without(dropped) else {
             // Loud once per format: views of it get no texture and their draws sample nothing.
             static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -2473,6 +2476,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.host.register_attachable(key);
         }
         self.host.set_dropped_levels(key, dropped, desc.mips);
+        self.note_new_copy(key);
         self.budget.live += host_bytes;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
@@ -4006,7 +4010,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for key in keys {
             // A copy the budget's cold path trimmed is made whole when used (`read_marks.rs`).
             let Some((new_dropped, floor, new_desc)) = self.textures.get(&key).filter(|_| !self.read_marks.trimmed(key)).and_then(|t| {
-                let d = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) };
+                let d = self.sampled_levels_to_leave_off(key, &t.info, &pools)
+                    .unwrap_or_else(|| if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) });
                 (d < t.dropped)
                     .then(|| t.info.host_desc_without(d).map(|desc| (d, t.info.dropped_levels(), desc)))
                     .flatten()
@@ -4087,6 +4092,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         self.finish_swaps();
         self.take_read_marks();
+        self.keep_sampled_levels();
         let timed = lock_traced();
         let t = std::time::Instant::now();
         self.keep_to_budget();

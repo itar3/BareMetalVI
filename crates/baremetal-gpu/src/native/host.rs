@@ -263,6 +263,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 mod descriptor_batch;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
+#[path = "sampled_levels.rs"]
+pub(crate) mod sampled_levels;
 #[path = "span_pruning.rs"]
 pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
@@ -416,6 +418,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     covered: RefCell<std::collections::HashSet<usize>>,
     /// Evicted textures an entry's record named since the last [`Self::take_wanted`].
     wanted: RefCell<Vec<usize>>,
+    /// Textures an entry may sample levels of that their copy was made without, since the last
+    /// [`Self::take_finer`] (`sampled_levels`).
+    finer: RefCell<Vec<usize>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
     unordered: RefCell<std::collections::HashSet<usize>>,
@@ -949,6 +954,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             evicted: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
+            finer: Default::default(),
             unordered: Default::default(),
             depths: RefCell::default(),
             twins: RefCell::default(),
@@ -3777,6 +3783,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // A view with an explicit dimension, slice range or component mapping but no mip
                 // range is the whole texture with that override.
                 let mips = mips.or((dim.is_some() || slices.is_some() || swizzle != ViewDesc::IDENTITY).then_some((0, u32::MAX)));
+                sampled_levels::note_view(self, resource, mips, min_lod);
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");

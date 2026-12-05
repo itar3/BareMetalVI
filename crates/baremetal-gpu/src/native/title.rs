@@ -637,6 +637,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) retired_epoch: u64,
     /// The shaders' read marks: when taken, each sync's time (`textures::read_marks`).
     pub(super) read_marks: super::textures::read_marks::State,
+    /// Copies without the levels no view samples (`BAREMETAL_TEXTURE_SAMPLED_LEVELS`).
+    pub(super) sampled: super::textures::sampled_trim::State,
     pub(super) queue_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
     pub(super) pending_epochs: PendingEpochs<B::Fence>,
     /// Keys whose host texture keeps every level whatever `BAREMETAL_TEXTURE_DROP_TOP_MIP` says: a
@@ -802,6 +804,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             gpu_epoch: 0,
             retired_epoch: 0,
             read_marks: Default::default(),
+            sampled: Default::default(),
             queue_fences: HashMap::new(),
             pending_epochs: VecDeque::new(),
             full: Default::default(),
