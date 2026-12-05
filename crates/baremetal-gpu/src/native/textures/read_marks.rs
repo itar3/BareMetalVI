@@ -1,5 +1,6 @@
 //! Which texture copies shaders read, told by the shaders themselves
-//! (`BAREMETAL_SHADER_READ_MARKS=1`; `baremetal_shader::emit`, "Read marks").
+//! (`BAREMETAL_SHADER_READ_MARKS=1`; `baremetal_shader::emit`, "Read marks"), and what the
+//! texture budget does with copies nothing read for long.
 //!
 //! A program that reads a texture view it takes from the resource heap itself, at whatever index
 //! it computes, sets the bit of that index in the read-mark words of the buffer the host binds at
@@ -15,10 +16,17 @@
 //! the newest submitted epoch ([`Tracked::last_named_epoch`]), so the copy outlives the work that
 //! may have read it. A marked entry that shows none (its copy was given up, or never made) goes
 //! through the bake scan's ensure path, which makes, mirrors and uploads the texture its record
-//! names for the submission. The cold path of the budget ([`Title::keep_to_budget`]) then gives up
-//! only copies nothing read for [`COLD_AFTER`], and only while macOS is short of memory
-//! ([`COLD_FREE_PERCENT`]): heavy scenes name ~7 GB of copies, and paging them is what made the
-//! intro crawl (1.3 s frames) and a window run freeze (GPU time-outs at 0.1 GB free).
+//! names for the submission.
+//!
+//! The cold path of the budget ([`Title::keep_to_budget`]) then takes only copies nothing used for
+//! [`COLD_AFTER`], and only while macOS is short of memory ([`COLD_FREE_PERCENT`]): heavy scenes
+//! name ~7 GB of copies, and paging them is what made the intro crawl (1.3 s frames) and a window
+//! run freeze (GPU time-outs at 0.1 GB free). With the marks such a copy is not freed but trimmed
+//! to its small levels ([`COLD_TRIM_LEVELS`] fewer: a sixteenth of its bytes); used again it is
+//! made whole. Both are copies made again ([`Title::remake_copy`]): filled from title memory at
+//! their sync, and shown by the heap entries only from the next ([`Title::finish_swaps`]), so
+//! work still running never reads a blank copy. At worst a read sees the trimmed copy, blurred,
+//! for the syncs until the whole one shows; never black or white.
 //!
 //! [`NativeHost::lock_words`]: crate::native::host::NativeHost
 //! [`Tracked::used`]: super::Tracked
@@ -29,20 +37,30 @@ use super::bake::Work;
 use crate::native::host::DescriptorBackend;
 use crate::native::title::Title;
 use baremetal_backend::resources::PresentBackend;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Relaxed}};
 use std::time::{Duration, Instant};
 
-/// How long nothing (shader mark, table, constant the bake scan found, copy) may have read a copy
-/// before the budget's cold path may give it up: turning away and back keeps a scene's copies.
+/// How long nothing (shader mark, table, constant the bake scan found, copy) may have used a copy
+/// before the budget's cold path may take it: turning away and back keeps a scene's copies.
 pub(crate) const COLD_AFTER: Duration = Duration::from_secs(30);
 
-/// Below this much free memory (macOS's percent, `kern.memorystatus_level`) the cold path gives up
+/// Below this much free memory (macOS's percent, `kern.memorystatus_level`) the cold path takes
 /// copies: the headless intro sits at 12-21% and its paging stall set in at 9-12% (5 Dec).
 pub(crate) const COLD_FREE_PERCENT: u32 = 15;
 
-/// How often the marks are taken while no copy is given up and no budget check is due: the stamps
-/// only need to be much finer than [`COLD_AFTER`].
+/// Levels a cold copy loses (with the marks): a sixteenth of its bytes stays. Copies of fewer than
+/// three levels are left whole: one level would be too coarse, and one-level textures are mostly
+/// data read by texel loads, which a smaller copy would not answer.
+pub(crate) const COLD_TRIM_LEVELS: usize = 2;
+
+/// Bytes of cold copies one check takes at most while memory is short (checks are
+/// [`super::RECHECK`] submissions apart): a GiB is trimmed to 64 MiB, its small copies filled at
+/// that sync.
+pub(crate) const COLD_PER_CHECK: u64 = 1 << 30;
+
+/// How often the marks are taken while no copy is given up or trimmed and no budget check is due:
+/// the stamps only need to be much finer than [`COLD_AFTER`].
 const TAKE_EVERY: Duration = Duration::from_millis(250);
 
 /// The first word of the read marks in the buffer bound at `u1` of the memory space, and how many
@@ -50,8 +68,8 @@ const TAKE_EVERY: Duration = Duration::from_millis(250);
 const FIRST_WORD: usize = (baremetal_shader::emit::VIEW_READS / 32) as usize;
 const WORDS: usize = (baremetal_shader::emit::HEAP_VIEWS / 32) as usize;
 
-/// Copies the cold path gave up since the trace's last line, and their bytes.
-static COLD_GIVEN_UP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Copies the cold path trimmed since the trace's last line, and the bytes that freed.
+static COLD_TRIMMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the host keeps of the read marks.
 pub(crate) struct State {
@@ -60,8 +78,12 @@ pub(crate) struct State {
     /// When the marks were taken last.
     taken: Option<Instant>,
     /// Each sync's budget serial and time, oldest first, back to the newest sync at least
-    /// [`COLD_AFTER`] old: what "not read for that long" is in submissions.
+    /// [`COLD_AFTER`] old: what "not used for that long" is in submissions.
     syncs: VecDeque<(u64, Instant)>,
+    /// Copies the cold path trimmed (title texture keys): made whole again once used.
+    cold_trimmed: HashSet<usize>,
+    /// Copies made again ([`Title::remake_copy`]) whose entries still show the copy before them.
+    swaps: HashSet<usize>,
     /// The free memory the cold gate sees instead of the system's (tests).
     #[cfg(test)]
     pub(crate) free: Option<u32>,
@@ -78,6 +100,10 @@ struct Counts {
     unshown: u64,
     made: u64,
     ns: u64,
+    untrimmable: u64,
+    upgraded: u64,
+    swapped: u64,
+    kept_written: u64,
 }
 
 impl Default for State {
@@ -86,6 +112,8 @@ impl Default for State {
             on: crate::native::shaders::read_marks_on(),
             taken: None,
             syncs: VecDeque::new(),
+            cold_trimmed: HashSet::new(),
+            swaps: HashSet::new(),
             #[cfg(test)]
             free: None,
             counts: Counts::default(),
@@ -121,6 +149,22 @@ impl State {
         #[cfg(not(target_os = "macos"))]
         None
     }
+
+    /// Whether the cold path trimmed title texture `key`'s copy (it is not a cold candidate again,
+    /// and only use makes it whole).
+    pub(crate) fn trimmed(&self, key: usize) -> bool {
+        self.cold_trimmed.contains(&key)
+    }
+
+    /// Whether `key`'s copy was made again and its entries still show the copy before it.
+    pub(crate) fn swapping(&self, key: usize) -> bool {
+        !self.swaps.is_empty() && self.swaps.contains(&key)
+    }
+
+    /// `key`'s copy was made again: its entries show it from the sync after it was filled.
+    pub(crate) fn swap_later(&mut self, key: usize) {
+        self.swaps.insert(key);
+    }
 }
 
 /// Takes the marks of heap indices below `limit` from `words` (the read-mark words), in order of
@@ -145,14 +189,15 @@ fn take(words: &[AtomicU32], limit: usize) -> Vec<usize> {
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
-    /// At a sync, before the budget decides: notes the sync's time and, when due, takes the
-    /// shaders' read marks ([`Self::take_read_marks_now`]): at every sync while copies are given
-    /// up (one read again is made for the next submission) or a budget check is due, else every
-    /// [`TAKE_EVERY`].
+    /// At a sync, before the budget decides: shows the copies made again and filled since
+    /// ([`Self::finish_swaps`]), notes the sync's time, takes the shaders' read marks when due
+    /// ([`Self::take_read_marks_now`]: at every sync while copies are given up or trimmed or a
+    /// budget check is due, else every [`TAKE_EVERY`]), and makes trimmed copies used since whole.
     pub(crate) fn take_read_marks(&mut self) {
         if !self.read_marks.on {
             return;
         }
+        self.finish_swaps();
         let now = Instant::now();
         let serial = self.budget.serial.saturating_add(1);
         self.read_marks.note_sync(serial, now);
@@ -160,12 +205,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             && self.budget.live > self.budget.limit
             && serial >= self.budget.next_check;
         let due = check_due
+            || !self.read_marks.cold_trimmed.is_empty()
             || self.host.any_evicted()
             || self.read_marks.taken.is_none_or(|t| now.saturating_duration_since(t) >= TAKE_EVERY);
         if due {
             self.read_marks.taken = Some(now);
             self.take_read_marks_now();
         }
+        self.make_used_trimmed_whole();
         self.trace_read_marks(now);
     }
 
@@ -232,7 +279,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         0
     }
 
-    /// The newest budget serial a copy's last use may be at for the cold path to give it up now
+    /// The newest budget serial a copy's last use may be at for the cold path to take it now
     /// (`None`: no copy may go). With the marks: only while macOS has under
     /// [`COLD_FREE_PERCENT`] free and once a sync [`COLD_AFTER`] old is known. Without them any
     /// serial: `BAREMETAL_COLD_HEAP_EVICT` keeps its own rule.
@@ -246,11 +293,113 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.read_marks.serial_at_least(COLD_AFTER, Instant::now())
     }
 
-    /// The cold path gave up `keys` (`BAREMETAL_TRACE_TEXTURE_SYNC` counts them).
-    pub(crate) fn note_cold_given_up(&self, keys: &[usize]) {
-        let bytes: u64 = keys.iter().filter_map(|k| self.textures.get(k)).map(|t| t.host_bytes).sum();
-        COLD_GIVEN_UP[0].fetch_add(keys.len() as u64, Relaxed);
-        COLD_GIVEN_UP[1].fetch_add(bytes, Relaxed);
+    /// Whether the next sync's budget check runs because memory is short (with the marks and the
+    /// cold path on): the submission's tables are then named first ([`Self::names_wanted`]), so a
+    /// copy it names is not taken.
+    pub(crate) fn pressed_check_due(&self) -> bool {
+        self.read_marks.on
+            && self.cold_heap_evict
+            && self.budget.serial.saturating_add(1) >= self.budget.next_check
+            && self.read_marks.free_percent().is_some_and(|free| free < COLD_FREE_PERCENT)
+    }
+
+    /// The cold path chose `keys` (with the marks on): each copy is made again without
+    /// [`COLD_TRIM_LEVELS`] more of its top levels, filled at this sync and shown from the next
+    /// ([`Self::remake_copy`]). A copy of fewer than three levels stays whole.
+    pub(crate) fn trim_cold_copies(&mut self, keys: Vec<usize>) {
+        for key in keys {
+            let Some(t) = self.textures.get(&key) else { continue };
+            let Some(mips) = t.info.desc().map(|d| d.mips) else { continue };
+            let dropped = t.dropped + COLD_TRIM_LEVELS;
+            if mips < 3 || dropped >= mips {
+                self.read_marks.counts.untrimmable += 1;
+                continue;
+            }
+            let Some(small) = t.info.host_desc_without(dropped) else { continue };
+            let (before, partial) = (t.host_bytes, t.partial);
+            let Ok(tex) = self.host.texture(&small) else { continue };
+            self.remake_copy(key, tex, dropped, &small, false);
+            self.read_marks.cold_trimmed.insert(key);
+            // Its levels are all in title memory still: read as before.
+            let after = self.textures.get_mut(&key).map_or(before, |t| {
+                t.partial = partial;
+                t.host_bytes
+            });
+            COLD_TRIMMED[0].fetch_add(1, Relaxed);
+            COLD_TRIMMED[1].fetch_add(before.saturating_sub(after), Relaxed);
+        }
+    }
+
+    /// Trimmed copies something used since the last sync (a mark, a table, a constant, a copy)
+    /// are made whole again: filled at this sync, shown from the next.
+    fn make_used_trimmed_whole(&mut self) {
+        if self.read_marks.cold_trimmed.is_empty() {
+            return;
+        }
+        let since = self.budget.serial;
+        let used: Vec<usize> = self
+            .read_marks
+            .cold_trimmed
+            .iter()
+            .copied()
+            .filter(|k| self.textures.get(k).is_none_or(|t| t.used >= since))
+            .collect();
+        let pools = self.host.memory();
+        for key in used {
+            self.read_marks.cold_trimmed.remove(&key);
+            let Some(t) = self.textures.get(&key) else { continue };
+            let whole = if self.full.contains(&key) { 0 } else { super::unmapped_leading_mips(&t.info, &pools) };
+            if whole >= t.dropped {
+                continue;
+            }
+            let (Some(desc), floor) = (t.info.host_desc_without(whole), t.info.dropped_levels()) else { continue };
+            let Ok(tex) = self.host.texture(&desc) else {
+                // Tried again at the next sync.
+                self.read_marks.cold_trimmed.insert(key);
+                continue;
+            };
+            self.remake_copy(key, tex, whole, &desc, false);
+            if whole > floor {
+                // Its top levels are not mapped yet: made whole as they are (`upgrade_trimmed_textures`).
+                self.trimmed.insert(key);
+            }
+            self.read_marks.counts.upgraded += 1;
+        }
+    }
+
+    /// Copies made again ([`Self::remake_copy`]) and filled since show from now on. One the GPU
+    /// wrote meanwhile through the copy its entries show (it became a target) keeps that copy.
+    fn finish_swaps(&mut self) {
+        if self.read_marks.swaps.is_empty() {
+            return;
+        }
+        for key in std::mem::take(&mut self.read_marks.swaps) {
+            let Some(t) = self.textures.get(&key) else { continue };
+            if t.gpu_written {
+                if let Some(shown) = self.host.texture_at(key) {
+                    let dropped = self.host.dropped_count(key);
+                    let bytes = match self.host.backend.texture_bytes(&shown) {
+                        0 => t.info.host_desc_without(dropped).map_or(t.host_bytes, |d| super::host_texture_bytes(&d)),
+                        b => b,
+                    };
+                    let t = self.textures.get_mut(&key).expect("looked up above");
+                    self.budget.live = self.budget.live.saturating_sub(t.host_bytes) + bytes;
+                    (t.texture, t.dropped, t.host_bytes) = (shown, dropped, bytes);
+                }
+                self.read_marks.cold_trimmed.remove(&key);
+                self.read_marks.counts.kept_written += 1;
+                continue;
+            }
+            if t.uploads == 0 {
+                // Not filled yet: its entries keep showing the copy before it.
+                self.read_marks.swaps.insert(key);
+                continue;
+            }
+            let (tex, dropped) = (t.texture.clone(), t.dropped);
+            let Some(mips) = t.info.host_desc_without(dropped).map(|d| d.mips) else { continue };
+            self.show_copy(key, &tex, dropped, mips);
+            self.read_marks.counts.swapped += 1;
+        }
     }
 
     /// `BAREMETAL_TRACE_TEXTURE_SYNC`: once a second, what the marks did and how many MiB of
@@ -284,8 +433,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             used_30s_mib = within_cold >> 20,
             copies_mib = all >> 20,
             free_percent = ?self.read_marks.free_percent(),
-            cold_given_up = take(&COLD_GIVEN_UP[0]),
-            cold_given_up_mib = take(&COLD_GIVEN_UP[1]) >> 20,
+            trimmed = take(&COLD_TRIMMED[0]),
+            trimmed_freed_mib = take(&COLD_TRIMMED[1]) >> 20,
+            untrimmable = c.untrimmable,
+            made_whole = c.upgraded,
+            shown_after_fill = c.swapped,
+            kept_written = c.kept_written,
+            trimmed_now = self.read_marks.cold_trimmed.len(),
             cold_heap_evict = self.cold_heap_evict,
             "read marks in the last second"
         );
@@ -300,6 +454,7 @@ mod tests {
     use crate::native::textures::TextureInfo;
     use baremetal_backend::resources::HeapKind;
     use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use std::rc::Rc;
     use std::sync::Arc;
 
     /// A word with marks is swapped for 0; a mark set after the take is the next take's; indices
@@ -337,13 +492,14 @@ mod tests {
         assert_eq!(s.syncs.front().map(|&(s, _)| s), Some(30), "older syncs than the newest 30 s one go");
     }
 
-    fn texture(t: &mut Title<Recording>, key: usize, mem: &mut Vec<Vec<u8>>) {
+    /// A 64x64 texture of `mips` levels made and realized as `key`.
+    fn texture(t: &mut Title<Recording>, key: usize, mips: u32, mem: &mut Vec<Vec<u8>>) {
         let layout = Layout::new(&Desc {
             dimension: Dimension::Tex2d,
             width: 64,
             height: 64,
             depth: 1,
-            mips: 1,
+            mips,
             element_bytes: 4,
             block: 1,
             samples: 1,
@@ -377,51 +533,127 @@ mod tests {
         unsafe { (*words.ptr().cast::<AtomicU32>().add(bit / 32)).fetch_or(1 << (bit % 32), Relaxed) };
     }
 
-    /// A marked entry stamps the copy it shows used and at the newest epoch; with memory short, the
-    /// cold path then keeps it and gives up the copy an entry only shows, once no use of it is
-    /// 30 s recent. With memory to spare, or the marks off, nothing new goes.
-    #[test]
-    fn marked_copies_stay_and_unread_shown_ones_go_only_when_memory_is_short() {
+    /// A title over budget with the cold path and the marks on, a sync 40 s ago at serial 100, the
+    /// budget at serial 399, epochs to 9 retired, and copies `keys` (64x64, `mips` levels) shown at
+    /// heap entries 3, 5, ... and last used at serial 90.
+    fn cold_title(keys: &[usize], mips: u32, mem: &mut Vec<Vec<u8>>) -> Title<Recording> {
         let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
-        let mut mem = Vec::new();
-        texture(&mut t, 1, &mut mem);
-        texture(&mut t, 2, &mut mem);
-        let heap = t.host.heap(HeapKind::Resource, 0x1000, 8).unwrap();
-        heap.shows(3, Some(1));
-        heap.shows(5, Some(2));
+        let heap = t.host.heap(HeapKind::Resource, 0x1000, 16).unwrap();
+        for (i, &key) in keys.iter().enumerate() {
+            texture(&mut t, key, mips, mem);
+            heap.shows(3 + 2 * i, Some(key));
+            t.textures.get_mut(&key).unwrap().used = 90;
+        }
         t.set_texture_budget(1);
         t.cold_heap_evict = true;
         t.read_marks.on = true;
         t.read_marks.free = Some(50);
-        // Two old syncs: one 40 s ago at serial 100, one now at 400.
-        let now = Instant::now();
-        t.read_marks.note_sync(100, now.checked_sub(Duration::from_secs(40)).unwrap());
-        for key in [1, 2] {
-            t.textures.get_mut(&key).unwrap().used = 90;
-        }
-        t.gpu_epoch = 7;
-        t.retired_epoch = 9;
-        t.budget.serial = 399;
+        t.read_marks.note_sync(100, Instant::now().checked_sub(Duration::from_secs(40)).unwrap());
+        (t.gpu_epoch, t.retired_epoch, t.budget.serial) = (7, 9, 399);
+        t
+    }
+
+    /// A marked entry stamps the copy it shows used and at the newest epoch; with memory short, the
+    /// cold path keeps it and takes the copy an entry only shows, once no use of it is 30 s
+    /// recent. With memory to spare nothing is taken.
+    #[test]
+    fn marked_copies_stay_and_unread_shown_ones_go_only_when_memory_is_short() {
+        let mut mem = Vec::new();
+        let mut t = cold_title(&[1, 2], 4, &mut mem);
         mark(&t, 3);
         t.take_read_marks_now();
         assert_eq!(t.textures[&1].used, 400, "marked: used at this sync");
         assert_eq!(t.textures[&1].last_named_epoch, 7, "marked: at the newest submitted epoch");
         assert_eq!(t.textures[&2].used, 90, "not marked: untouched");
 
-        // Plenty free: the cold path gives up nothing.
+        // Plenty free: the cold path takes nothing.
         t.budget.next_check = 0;
         t.keep_to_budget();
-        assert!(t.textures.contains_key(&2), "memory to spare: a shown copy stays");
+        assert_eq!((t.textures[&1].dropped, t.textures[&2].dropped), (0, 0), "memory to spare: copies stay whole");
 
-        // Memory short: the unread shown copy goes, the marked one stays (its epoch retired too).
+        // Memory short: the unread shown copy is trimmed, the marked one stays whole.
         t.read_marks.free = Some(10);
         t.retired_epoch = 20;
         t.budget.serial = 499;
         t.budget.next_check = 0;
         t.keep_to_budget();
-        assert!(!t.textures.contains_key(&2), "unread for 30 s with memory short: given up");
-        assert!(t.host.is_evicted(2));
-        assert!(t.textures.contains_key(&1), "read 0 s ago: kept");
+        assert_eq!(t.textures[&2].dropped, COLD_TRIM_LEVELS, "unused for 30 s with memory short: trimmed");
+        assert!(t.read_marks.trimmed(2) && !t.host.is_evicted(2), "trimmed, not given up");
+        assert_eq!(t.textures[&1].dropped, 0, "used 0 s ago: whole");
+    }
+
+    /// A trimmed copy is filled before its entries show it (they show the whole one meanwhile, and
+    /// `texture_of` answers with that one); read again, it is made whole the same way.
+    #[test]
+    fn a_trimmed_copy_shows_only_once_filled_and_comes_back_whole_when_read() {
+        let mut mem = Vec::new();
+        let mut t = cold_title(&[2], 4, &mut mem);
+        // Weak: a strong reference held here would keep the copy from the cold path (work holds it).
+        let whole = Rc::downgrade(&t.host.texture_at(2).unwrap());
+        t.read_marks.free = Some(10);
+        (t.retired_epoch, t.budget.serial, t.budget.next_check) = (20, 499, 0);
+        t.keep_to_budget();
+        assert_eq!(t.textures[&2].dropped, COLD_TRIM_LEVELS);
+        assert!(t.unloaded.contains(&2), "filled at this sync");
+        assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &whole.upgrade().unwrap()), "entries show the whole copy until it is filled");
+        assert_eq!(t.host.dropped_count(2), 0);
+        // The next sync before the fill: still the whole copy.
+        t.take_read_marks();
+        assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &whole.upgrade().unwrap()));
+        // Filled: from the next sync the entries show the small copy.
+        t.textures.get_mut(&2).unwrap().uploads = 1;
+        t.budget.serial += 1;
+        t.take_read_marks();
+        let small = t.host.texture_at(2).unwrap();
+        assert!(Rc::ptr_eq(&small, &t.textures[&2].texture));
+        assert!(whole.upgrade().is_none(), "the whole copy is let go once the small one shows");
+        assert_eq!(t.host.dropped_count(2), COLD_TRIM_LEVELS);
+        // A shader reads it again: made whole, filled at this sync, shown from the next.
+        mark(&t, 3);
+        t.budget.serial += 1;
+        t.take_read_marks();
+        assert!(!t.read_marks.trimmed(2));
+        assert_eq!(t.textures[&2].dropped, 0, "made whole");
+        assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &small), "the small copy shows until the whole one is filled");
+        // Copies and targets get the shown copy meanwhile, which the host's level count describes.
+        assert!(Rc::ptr_eq(&t.texture_of(2).unwrap(), &small));
+        t.textures.get_mut(&2).unwrap().uploads = 1;
+        t.budget.serial += 1;
+        t.take_read_marks();
+        assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &t.textures[&2].texture));
+        assert_eq!(t.host.dropped_count(2), 0);
+    }
+
+    /// With the marks, memory short runs the cold path under the budget too, and the check asks for
+    /// the submission's table names first; with memory to spare nothing is checked there.
+    #[test]
+    fn memory_short_takes_cold_copies_under_the_budget_too() {
+        let mut mem = Vec::new();
+        let mut t = cold_title(&[2], 4, &mut mem);
+        t.set_texture_budget(1 << 40);
+        (t.retired_epoch, t.budget.serial, t.budget.next_check) = (20, 499, 500);
+        assert!(!t.pressed_check_due(), "memory to spare");
+        t.keep_to_budget();
+        assert_eq!(t.textures[&2].dropped, 0, "under the budget with memory to spare: whole");
+        t.read_marks.free = Some(10);
+        t.budget.next_check = 501;
+        assert!(t.pressed_check_due() && t.names_wanted(), "the tables are named before the check");
+        t.keep_to_budget();
+        assert_eq!(t.textures[&2].dropped, COLD_TRIM_LEVELS, "memory short: trimmed under the budget");
+    }
+
+    /// A copy of fewer than three levels is not trimmed (nor given up) by the cold path.
+    #[test]
+    fn copies_of_one_or_two_levels_stay_whole() {
+        let mut mem = Vec::new();
+        let mut t = cold_title(&[2], 1, &mut mem);
+        let whole = Rc::downgrade(&t.host.texture_at(2).unwrap());
+        t.read_marks.free = Some(10);
+        (t.retired_epoch, t.budget.serial, t.budget.next_check) = (20, 499, 0);
+        t.keep_to_budget();
+        assert!(t.textures.contains_key(&2) && !t.host.is_evicted(2));
+        assert_eq!(t.textures[&2].dropped, 0);
+        assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &whole.upgrade().unwrap()));
     }
 
     /// Without the marks the cold path keeps its own rule (`cold_use_limit` sets no limit); with
