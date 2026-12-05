@@ -256,6 +256,11 @@ pub(crate) struct Archive {
     parts: Mutex<Vec<Part>>,
     /// Lookups that found their pipeline, and those that did not.
     looked: [AtomicU32; 2],
+    /// Pipelines this run found and checked for writing again (by crash key, [`Self::write_again`]).
+    written_again: Mutex<std::collections::HashSet<String>>,
+    /// The loaded files of the newest run: what is found there is kept by the next run too (as its
+    /// second newest), so it need not be written again.
+    safe: Retained<List>,
     /// Of those, the lookups that found `changing` taken and searched `settled` (#108).
     looked_aside: [AtomicU32; 2],
     #[cfg(test)]
@@ -317,6 +322,10 @@ impl Archive {
         let mut loaded = Vec::new();
         let files = archive_files(dir, &prefix, now);
         let kept = keep_files(&files, &prefix, max_bytes, max_files);
+        // Newest first: the first file's run is the newest.
+        let run_name = |p: &std::path::Path| p.file_name().and_then(|n| n.to_str()).map(|n| run_of(n, &prefix).to_string());
+        let newest = files.first().and_then(|(p, _)| run_name(p));
+        let mut safe = Vec::new();
         for ((file, len), dropped) in files.into_iter().zip(kept) {
             let archive = dropped.is_none().then(|| {
                 let d = MTLBinaryArchiveDescriptor::new();
@@ -326,6 +335,9 @@ impl Archive {
             if let Some(Some(a)) = archive {
                 // Not touched: every file that fits is loaded each run, so a stamp would tie them
                 // all and the cap would then keep an arbitrary set rather than the newest.
+                if newest.is_some() && run_name(&file) == newest {
+                    safe.push(a.clone());
+                }
                 loaded.push(a);
             } else {
                 if dropped == Some(Dropped::Bytes) {
@@ -355,6 +367,7 @@ impl Archive {
         let path = dir.join(format!("{prefix}-{secs}-{}-{n}.metalarchive", std::process::id()));
         let list = NSArray::from_retained_slice(&[std::slice::from_ref(&adding), &loaded].concat());
         let loaded = NSArray::from_retained_slice(&loaded);
+        let safe = NSArray::from_retained_slice(&safe);
         let own = Own { adding, added: Vec::new(), since: None, timed: 0, list };
         let archive = Arc::new(Archive {
             dev: dev.clone(),
@@ -367,6 +380,8 @@ impl Archive {
             writes: AtomicU32::new(0),
             parts: Mutex::default(),
             looked: Default::default(),
+            written_again: Default::default(),
+            safe,
             looked_aside: Default::default(),
             #[cfg(test)]
             fault: Mutex::default(),
@@ -448,6 +463,41 @@ impl Archive {
         (make(), reading.is_none())
     }
 
+    /// A pipeline found ([`Self::lookup`]) is written again by this run unless the newest run's
+    /// files hold it ([`Self::safe`]), checked once a run on a `pipeline-compile` thread (no frame or
+    /// start-up waits for it). Each run wrote only the pipelines it compiled, so the warm set was
+    /// spread over many small files, and runs dropped for the file count ([`MAX_ARCHIVE_FILES`])
+    /// took pipelines still in use with them; those were compiled again on the frame that first
+    /// drew with them: after 15 runs in a day, 591 of 1,231 compute pipelines missed at start and
+    /// 218 pipelines compiled in play (5 Dec). A pipeline a run uses is then in the newest run's
+    /// files or in its own, and only runs older than both are dropped.
+    fn write_again<D: objc2::Message + 'static>(
+        self: &Arc<Self>,
+        key: &str,
+        what: &'static str,
+        d: Retained<D>,
+        add: fn(&ProtocolObject<dyn MTLBinaryArchive>, &D) -> bool,
+        found_in: fn(&Dev, &D, &List) -> bool,
+    ) {
+        if !self.written_again.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string()) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let d = Sendable(d);
+        let job = move || {
+            let Some(a) = weak.upgrade() else { return };
+            let d = d;
+            if a.safe.count() > 0 && found_in(&a.dev, &d.0, &a.safe) {
+                return;
+            }
+            a.queue(what, d.0, add);
+        };
+        #[cfg(test)]
+        job();
+        #[cfg(not(test))]
+        crate::metal::compile_later(Box::new(job));
+    }
+
     /// Queues the pipeline of `d` for the next write; `add` puts it in the archive.
     fn queue<D: objc2::Message + 'static>(&self, what: &'static str, d: Retained<D>, add: fn(&ProtocolObject<dyn MTLBinaryArchive>, &D) -> bool) {
         let d = Sendable(d);
@@ -471,6 +521,12 @@ impl Archive {
             || dev.newRenderPipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         ) {
             note(started, "render pipeline from the archive");
+            let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLRenderPipelineDescriptor| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
+            let found_in = |dev: &Dev, d: &MTLRenderPipelineDescriptor, l: &List| {
+                d.setBinaryArchives(Some(l));
+                dev.newRenderPipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).is_ok()
+            };
+            self.write_again(crash_key, "render pipeline written again", objc2_foundation::NSCopying::copy(d), add, found_in);
             return Ok(p);
         }
         // No archive to look in this time: the miss is known, and the compile would read the
@@ -487,12 +543,17 @@ impl Archive {
     /// again on the frame that first draws with it: seconds each at the first frame of the world.
     pub(crate) fn mesh(self: &Arc<Self>, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
         let started = Instant::now();
+        let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLMeshRenderPipelineDescriptor| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
         if let Some(p) = self.archived_mesh(dev, d) {
             note(started, "mesh pipeline from the archive");
+            let found_in = |dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, l: &List| {
+                d.setBinaryArchives(Some(l));
+                dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).is_ok()
+            };
+            self.write_again(crash_key, "mesh pipeline written again", objc2_foundation::NSCopying::copy(d), add, found_in);
             return Ok(p);
         }
         d.setBinaryArchives(None);
-        let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLMeshRenderPipelineDescriptor| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
         let kept = self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), add);
         let p = compile_mesh(dev, d, crash_key, Some(kept))?;
         self.queue("mesh pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
@@ -519,6 +580,12 @@ impl Archive {
             || dev.newComputePipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).ok(),
         ) {
             note(started, "compute pipeline from the archive");
+            let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLComputePipelineDescriptor| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok();
+            let found_in = |dev: &Dev, d: &MTLComputePipelineDescriptor, l: &List| {
+                d.setBinaryArchives(Some(l));
+                dev.newComputePipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None).is_ok()
+            };
+            self.write_again(crash_key, "compute pipeline written again", objc2_foundation::NSCopying::copy(d), add, found_in);
             return Ok(p);
         }
         d.setBinaryArchives(None);
@@ -1568,7 +1635,7 @@ mod tests {
             drop(adding);
             assert_eq!(found, Ok(true), "the lookup waited for the add");
         });
-        // Found in the loaded file, not compiled: nothing to write.
+        // Found in the newest run's file, not compiled: nothing to write.
         a.save();
         assert!(!a.path.exists());
     }
@@ -2029,6 +2096,38 @@ mod tests {
         later.compute(&dev, &compute_descriptor(&dev, "counted"), "a").unwrap();
         later.compute(&dev, &compute_descriptor(&dev, "not_counted_before"), "b").unwrap();
         assert_eq!(looked(&later), [1, 1]);
+    }
+
+    /// A pipeline a run finds only in an older run's files is written again by that run, so it
+    /// outlives the files the caps drop; one found in the newest run's files is not (that run stays
+    /// as the next run's second newest). Four runs, the oldest run's files deleted as the caps do.
+    #[test]
+    fn a_pipeline_used_again_outlives_the_run_that_wrote_it() {
+        let Some(dev) = test_device() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let files = || -> Vec<std::path::PathBuf> { std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path()).collect() };
+        let run = |names: &[&str]| {
+            let a = Archive::open_in(&dev, dir.path()).unwrap();
+            for n in names {
+                a.compute(&dev, &compute_descriptor(&dev, n), n).unwrap();
+            }
+            a.save();
+        };
+        run(&["used_again"]);
+        let first = files();
+        std::thread::sleep(Duration::from_millis(1100));
+        run(&["used_again", "new_in_second"]);
+        let second: Vec<_> = files().into_iter().filter(|f| !first.contains(f)).collect();
+        assert_eq!(second.len(), 1, "the second run wrote what it compiled, not what the newest run held");
+        std::thread::sleep(Duration::from_millis(1100));
+        run(&["used_again"]);
+        assert_eq!(files().len(), 3, "the third run found it only in the oldest run's file: written again");
+        for f in first {
+            std::fs::remove_file(f).unwrap();
+        }
+        let fourth = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&fourth, &dev, "used_again"), "it outlived the first run's file");
+        assert!(archived_compute(&fourth, &dev, "new_in_second"));
     }
 
     /// How many of `names` a later run finds, and the files it has to look in.
