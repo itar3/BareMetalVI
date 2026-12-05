@@ -4362,7 +4362,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 last: t.last,
                 uploaded_mips: t.uploaded_mips,
                 partial: t.partial,
-                skip: self.host.dropped_count(key),
+                // The levels of the copy the sync writes (`t.texture`). A copy made again waits to
+                // show (`remake_copy`), and its entries show another copy, of other levels, meanwhile.
+                skip: t.dropped,
             })
         };
         let out: Vec<Job> = keys.into_iter().filter_map(job).collect();

@@ -665,6 +665,45 @@ mod tests {
         assert_eq!(t.host.dropped_count(2), 0);
     }
 
+    /// The host levels (index, bytes) a sync of `key` uploads into its copy.
+    fn uploaded_levels(t: &mut Title<Recording>, key: usize) -> Vec<(usize, usize)> {
+        let prepared = crate::native::textures::prepare(&t.jobs(vec![key]));
+        let mut levels = Vec::new();
+        t.sync_apply_with(prepared, |_, _, l| levels.extend(l.iter().map(|l| (l.mip, l.texels.len()))));
+        levels.sort_unstable();
+        levels
+    }
+
+    /// While a copy made again waits to show, the sync fills it with its own levels, not with those
+    /// of the copy its entries still show: trimmed, its first level holds the title's third;
+    /// made whole again, every title level lands at its own index.
+    #[test]
+    fn a_copy_waiting_to_show_is_filled_with_its_own_levels() {
+        let mut mem = Vec::new();
+        let mut t = cold_title(&[2], 4, &mut mem);
+        // Not blank: every level is uploaded (64x64 RGBA8: 16384, 4096, 1024, 256 bytes).
+        mem[0].fill(0x5a);
+        t.read_marks.free = Some(10);
+        (t.retired_epoch, t.budget.serial, t.budget.next_check) = (20, 499, 0);
+        t.keep_to_budget();
+        assert_eq!((t.textures[&2].dropped, t.host.dropped_count(2)), (COLD_TRIM_LEVELS, 0), "trimmed, the whole copy shown");
+        assert_eq!(uploaded_levels(&mut t, 2), [(0, 1024), (1, 256)], "title levels 2 and 3 into the trimmed copy's two");
+        t.budget.serial += 1;
+        t.finish_swaps();
+        t.take_read_marks();
+        assert_eq!(t.host.dropped_count(2), COLD_TRIM_LEVELS, "filled: the trimmed copy shows");
+        // Read again: made whole while the trimmed copy shows.
+        mark(&t, 3);
+        t.budget.serial += 1;
+        t.finish_swaps();
+        t.take_read_marks();
+        assert_eq!((t.textures[&2].dropped, t.host.dropped_count(2)), (0, COLD_TRIM_LEVELS), "whole, the trimmed copy shown");
+        assert_eq!(uploaded_levels(&mut t, 2), [(0, 16384), (1, 4096), (2, 1024), (3, 256)], "every title level at its index");
+        t.budget.serial += 1;
+        t.finish_swaps();
+        assert_eq!(t.host.dropped_count(2), 0, "filled: the whole copy shows");
+    }
+
     /// With the marks, memory short runs the cold path under the budget too, and the check asks for
     /// the submission's table names first; with memory to spare nothing is checked there.
     #[test]
