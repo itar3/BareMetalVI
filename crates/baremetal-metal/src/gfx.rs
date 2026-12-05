@@ -3434,7 +3434,7 @@ impl GraphicsBackend for Metal {
                     // SAFETY: title memory the submission resolved; the record's first word only.
                     let x = u64::from(unsafe { (*at as *const u32).read_volatile() });
                     if let Some(line) = by.note(name, x) {
-                        eprintln!("{line}");
+                        stderr_line(format_args!("{line}"));
                     }
                 }
             }
@@ -3444,7 +3444,7 @@ impl GraphicsBackend for Metal {
                     if trace {
                         trace_failure(done, &e);
                     } else {
-                        eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
+                        stderr_line(format_args!("metal: command buffer failed: {e:?} ({})", e.localizedDescription()));
                     }
                 }
                 owed.recover();
@@ -3884,7 +3884,7 @@ impl Metal {
                 if trace {
                     trace_failure(done, e);
                 } else {
-                    eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
+                    stderr_line(format_args!("metal: command buffer failed: {e:?} ({})", e.localizedDescription()));
                 }
             }
             pause_before_paying();
@@ -10114,3 +10114,10 @@ mod unaligned_typed_view_tests {
 #[cfg(test)]
 #[path = "dependency_sync_tests.rs"]
 mod dependency_sync_tests;
+
+/// `eprintln!` that ignores a failed write. In a Metal completion handler a panic cannot unwind
+/// and aborts the process, and `eprintln!` panics when the write fails (a full disk, 5 Dec).
+fn stderr_line(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
