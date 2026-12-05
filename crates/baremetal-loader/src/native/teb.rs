@@ -141,8 +141,11 @@ struct ThreadTeb {
     teb: *mut u8,
     emergency_stack: *mut u8,
     tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]>,
-    /// Initial TLS blocks and, on the lifted path, the guest stack.
+    /// Initial TLS blocks.
     blocks: Vec<(*mut u8, Layout)>,
+    /// The lifted path's guest stack ([`alloc_guest_stack`]): its lowest address and bytes.
+    #[cfg(not(target_arch = "x86_64"))]
+    guest_stack: (*mut u8, usize),
 }
 
 impl ThreadTeb {
@@ -171,7 +174,9 @@ impl ThreadTeb {
         #[cfg(target_arch = "x86_64")]
         let (top, size) = stack_bounds();
         #[cfg(not(target_arch = "x86_64"))]
-        let (top, size) = alloc_guest_stack(&mut blocks);
+        let guest_stack = alloc_guest_stack();
+        #[cfg(not(target_arch = "x86_64"))]
+        let (top, size) = (guest_stack.0 as usize + guest_stack.1, guest_stack.1);
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -201,6 +206,8 @@ impl ThreadTeb {
             });
         drop(modules);
         ThreadTeb {
+            #[cfg(not(target_arch = "x86_64"))]
+            guest_stack,
             teb,
             emergency_stack,
             tls_array,
@@ -227,6 +234,13 @@ impl Drop for ThreadTeb {
         for (block, layout) in self.blocks.drain(..) {
             // SAFETY: allocated in `new` with this layout.
             unsafe { dealloc(block, layout) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let (lo, len) = self.guest_stack;
+            // SAFETY: mapped by `alloc_guest_stack` for this thread alone; the thread is ending and
+            // left `LIVE` above, so nothing runs on it any more.
+            unsafe { munmap(lo.cast(), len) };
         }
         let emerg_layout =
             Layout::from_size_align(EMERGENCY_STACK_SIZE, 0x1000).expect("emergency stack layout");
@@ -288,16 +302,28 @@ fn stack_bounds() -> (usize, usize) {
     }
 }
 
-/// Lifted code uses a separate stack, owned by the thread along with its TEB.
+/// Lifted code uses a separate stack, owned by the thread along with its TEB: anonymous memory
+/// from `mmap`, zero until a page is first touched, so a stack takes only the memory of the depth
+/// it reaches. A zeroed allocation wrote all 16 MiB of every one: 60 threads held about 0.95 GB,
+/// almost all of it soon compressed (headless intro, 5 Dec).
 #[cfg(not(target_arch = "x86_64"))]
-fn alloc_guest_stack(blocks: &mut Vec<(*mut u8, Layout)>) -> (usize, usize) {
+fn alloc_guest_stack() -> (*mut u8, usize) {
     const GUEST_STACK: usize = 16 << 20;
-    let layout = Layout::from_size_align(GUEST_STACK, 0x4000).expect("layout");
-    // SAFETY: a nonzero layout. ThreadTeb::drop frees it after removing the thread from LIVE.
-    let lo = unsafe { alloc_zeroed(layout) };
-    assert!(!lo.is_null(), "out of memory for a guest stack");
-    blocks.push((lo, layout));
-    (lo as usize + GUEST_STACK, GUEST_STACK)
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 0x0002;
+    const MAP_ANON: i32 = 0x1000;
+    // SAFETY: a new anonymous private mapping, which nothing else refers to; ThreadTeb::drop
+    // unmaps it after removing the thread from LIVE.
+    let lo = unsafe { mmap(std::ptr::null_mut(), GUEST_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) };
+    assert!(lo as isize != -1 && !lo.is_null(), "out of memory for a guest stack");
+    (lo.cast(), GUEST_STACK)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
 }
 
 /// Reads `gs:[8 * slot]` of the host's thread-specific data.
