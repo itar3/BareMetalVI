@@ -1669,7 +1669,7 @@ fn a_submission_builds_a_heaps_page_table_at_most_once() {
         let first = h.memory_table(&heap).unwrap();
         assert!(Rc::ptr_eq(&before, &first), "a table still current is kept");
         for page in 1..4 {
-            h.memory.mapped(0x7000_0000 + page * 65536, 65536, &pool, page as usize * 65536);
+            h.memory.mapped(0x7000_0000 + page * 65536, 65536, &pool, page * 65536);
             let again = h.memory_table(&heap).unwrap();
             assert!(Rc::ptr_eq(&first, &again), "a mapping changed inside the submission makes no new table");
         }
@@ -1687,6 +1687,30 @@ fn a_submission_builds_a_heaps_page_table_at_most_once() {
         );
     }
     assert!(Rc::ptr_eq(&next, &h.memory_table(&heap).unwrap()), "and serves the rest of it");
+}
+
+/// An entry that switches between two textures the title keeps does not grow their lists of
+/// entries: they hold a few times the entries showing each texture, not one more a rewrite (leak:
+/// 246 MB in 1,000 s of a scene left standing).
+#[test]
+fn an_entry_switching_between_textures_keeps_their_lists_small() {
+    let h = NativeHost::new(Recording::default());
+    let heap = h.host_heap().unwrap();
+    heap.shows(7, Some(0x200));
+    for _ in 0..5000 {
+        heap.shows(0, Some(0x100));
+        heap.shows(0, Some(0x200));
+    }
+    heap.shows(0, Some(0x100));
+    let images = heap.images.borrow();
+    assert!(images.listed(0x100) <= 8, "texture A lists {} entries", images.listed(0x100));
+    assert!(images.listed(0x200) <= 8, "texture B lists {} entries", images.listed(0x200));
+    drop(images);
+    assert_eq!(heap.entries_of(0x100), vec![0], "entry 0 shows texture A");
+    assert_eq!(heap.entries_of(0x200), vec![7], "entry 7 still shows texture B");
+    assert!(heap.shows_texture(0x200));
+    assert_eq!(heap.take_entries(0x100), vec![0]);
+    assert!(!heap.shows_texture(0x100));
 }
 
 #[test]

@@ -363,6 +363,32 @@ impl Shown {
     pub fn new(count: usize, dense: bool) -> Self {
         Self { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }
     }
+
+    /// How many entries `resource`'s list holds, those that show it no more included.
+    #[cfg(test)]
+    pub fn listed(&self, resource: usize) -> usize {
+        self.entries.get(&resource).map_or(0, Vec::len)
+    }
+}
+
+/// Adds entry `index` to `list`, the entries that came to show one resource. An entry that shows
+/// another one later stays in the list (readers check `showing`), and comes again if it shows this
+/// one again: when the list is full, those that show it no more and the repeats go first, and a
+/// list left mostly empty gives memory back. Otherwise a resource the title keeps (a render target,
+/// a texture shown again every frame) gained an entry at every rewrite until it was released:
+/// 246 MB of lists in 1,000 s of a scene left standing.
+fn push_shown(list: &mut Vec<usize>, index: usize, showing: impl Fn(usize) -> bool) {
+    if !list.is_empty() && list.len() == list.capacity() {
+        let mut seen = std::collections::HashSet::with_capacity(list.len());
+        list.retain(|&i| showing(i) && seen.insert(i));
+        if list.len() < list.capacity() / 4 {
+            list.shrink_to(list.len() * 2);
+        }
+        if seen.contains(&index) {
+            return;
+        }
+    }
+    list.push(index);
 }
 
 /// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each
@@ -385,7 +411,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         match resource {
             Some(r) => {
                 if of.insert(index, r) != Some(r) {
-                    entries.entry(r).or_default().push(index);
+                    push_shown(entries.entry(r).or_default(), index, |i| of.get(&i) == Some(&r));
                 }
             }
             None => {
@@ -462,8 +488,9 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         let mut own = self.own_buffers.borrow_mut();
         match resource {
             Some(r) => {
-                if own.of.insert(index, r) != Some(r) {
-                    own.entries.entry(r).or_default().push(index);
+                let OwnShown { of, entries } = &mut *own;
+                if of.insert(index, r) != Some(r) {
+                    push_shown(entries.entry(r).or_default(), index, |i| of.get(&i) == Some(&r));
                 }
             }
             None => {
