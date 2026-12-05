@@ -4895,7 +4895,12 @@ fn trace_failure(cb: &ProtocolObject<dyn MTLCommandBuffer>, e: &objc2_foundation
                 MTLCommandEncoderErrorState::Affected => "Affected",
                 _ => "Unknown",
             };
-            encoders.push_str(&format!(" | [{st}] {}", i.label()));
+            // An encoder nobody labelled answers nil, though the binding says it cannot: read as
+            // optional (the binding's panic in this completion handler aborted a run).
+            // SAFETY: `label` takes no arguments and returns an NSString or nil.
+            let name: Option<Retained<objc2_foundation::NSString>> = unsafe { objc2::msg_send![&*i, label] };
+            let name = name.map(|l| l.to_string()).unwrap_or_default();
+            encoders.push_str(&format!(" | [{st}] {name}"));
         }
     }
     tracing::warn!(
