@@ -1560,6 +1560,9 @@ pub struct Tracked<B: ResourceBackend> {
     pool_origin: Option<(usize, u64)>,
     /// Last `gpu_epoch` at which this texture was named by a submission or `keep_heap_draw_sources`.
     pub(super) last_named_epoch: u64,
+    /// The submission ([`Budget::serial`]) the copy was made at: one not [`Self::used`] since was
+    /// made for work still to come, which the budget's cold path leaves whole (`read_marks.rs`).
+    pub(super) made_at: u64,
 }
 
 impl<B: ResourceBackend> Tracked<B> {
@@ -2536,6 +2539,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 host_bytes,
                 pool_origin,
                 last_named_epoch: 0,
+                made_at: self.budget.serial,
             },
         );
         self.index_texture(key);
@@ -5537,7 +5541,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if self.cold_heap_evict {
                     if cold_use_limit.is_some_and(|limit| t.used <= limit)
                         && !self.read_marks.trimmed(key)
-                        && (!self.read_marks.on || read_marks::trimmable(t))
+                        && (!self.read_marks.on || read_marks::may_trim(t))
                         && self.holds_only_memory(key, t)
                         && Rc::strong_count(&t.texture) <= 2
                         && !self.texture_paths.aliases.contains_key(&key)
@@ -6858,6 +6862,7 @@ mod tests {
             host_bytes: 0,
             pool_origin: None,
             last_named_epoch: 0,
+            made_at: 0,
         };
 
         // 1. Explicit trace removing entries after wraparound (`cursor = 4` on 6 entries `[0..6]`,
@@ -7021,6 +7026,7 @@ mod tests {
                         host_bytes: 0,
                         pool_origin: None,
                         last_named_epoch: 0,
+                        made_at: 0,
                     },
                 )
             })
@@ -7219,7 +7225,7 @@ mod offlock_probe_tests {
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
             gpu_written: false, barrier_owned: false, used: 0,
-            dropped: 0, host_bytes: 0, pool_origin: None, last_named_epoch: 0,
+            dropped: 0, host_bytes: 0, pool_origin: None, last_named_epoch: 0, made_at: 0,
         }
     }
 

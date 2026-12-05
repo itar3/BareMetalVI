@@ -178,6 +178,15 @@ pub(crate) fn trimmable<B: baremetal_backend::resources::ResourceBackend>(t: &su
         && t.info.desc().is_some_and(|d| d.mips >= 3 && t.dropped + COLD_TRIM_LEVELS < d.mips)
 }
 
+/// Whether the cold path may take copy `t` with the marks on: one it can trim ([`trimmable`]) that
+/// something used after it was made. A copy not used since it was made is the title's for work
+/// still to come (streamed ahead of a shot): trimmed, its first reads would see the small copy,
+/// and a shot's water read it so in its first frames and stayed white after the copy was whole
+/// again (the headless intro's lighthouse shot, 5 Dec).
+pub(crate) fn may_trim<B: baremetal_backend::resources::ResourceBackend>(t: &super::Tracked<B>) -> bool {
+    trimmable(t) && t.used > t.made_at
+}
+
 /// Takes the marks of heap indices below `limit` from `words` (the read-mark words), in order of
 /// index: a word with a mark is swapped for 0 at once, so a mark the GPU sets meanwhile stays for
 /// the next take; a word read as 0 is left alone (a mark it gets now is seen next time).
@@ -681,6 +690,24 @@ mod tests {
         assert!(t.textures.contains_key(&2) && !t.host.is_evicted(2));
         assert_eq!(t.textures[&2].dropped, 0);
         assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &whole.upgrade().unwrap()));
+    }
+
+    /// A copy nothing used since it was made stays whole however long it waits: the title made it
+    /// for work still to come.
+    #[test]
+    fn a_copy_never_used_since_it_was_made_stays_whole() {
+        let mut mem = Vec::new();
+        let mut t = cold_title(&[2], 4, &mut mem);
+        let made = t.textures[&2].made_at;
+        t.textures.get_mut(&2).unwrap().used = made;
+        t.read_marks.free = Some(10);
+        (t.retired_epoch, t.budget.serial, t.budget.next_check) = (20, 499, 0);
+        t.keep_to_budget();
+        assert_eq!(t.textures[&2].dropped, 0, "never used: whole");
+        t.textures.get_mut(&2).unwrap().used = made + 1;
+        t.budget.next_check = 0;
+        t.keep_to_budget();
+        assert_eq!(t.textures[&2].dropped, COLD_TRIM_LEVELS, "used once, then 30 s cold: trimmed");
     }
 
     /// A volume is never trimmed: a smaller copy halves its width and height, not its depth, and
