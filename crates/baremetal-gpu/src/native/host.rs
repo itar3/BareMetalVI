@@ -293,6 +293,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     record_loads: bool,
     /// Counts submission preparations: what a title-placed heap's readability is asked once for.
     prep_scope: Cell<u64>,
+    /// The submission whose commands are being prepared, while one is ([`Self::table_scope`]): in
+    /// it a heap's page table is built at most once.
+    table_scope: Cell<Option<u64>>,
+    /// The last id [`Self::table_scope`] gave.
+    table_scopes: Cell<u64>,
     /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
     quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
     /// `BAREMETAL_ENTRY_CACHE`: what [`Self::mirror_quick`] keeps of a buffer view's resolution.
@@ -482,6 +487,19 @@ struct Span<B: GraphicsBackend> {
     /// shows a buffer since replaced.
     version: u64,
     used: u64,
+}
+
+/// While it lives, the commands being prepared are one submission's: [`NativeHost::memory_table`]
+/// builds a heap's page table at most once in it ([`NativeHost::table_scope`]).
+pub(super) struct TableScope<'a> {
+    current: &'a Cell<Option<u64>>,
+    outer: Option<u64>,
+}
+
+impl Drop for TableScope<'_> {
+    fn drop(&mut self) {
+        self.current.set(self.outer);
+    }
 }
 
 /// How many submissions a replaced span buffer outlives the rewrite of the heap entries that
@@ -886,6 +904,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             dense_entries: std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0"),
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
             prep_scope: Cell::new(0),
+            table_scope: Cell::new(None),
+            table_scopes: Cell::new(0),
             quick: RefCell::default(),
             entry_cache: RefCell::default(),
             entry_mode: Cell::new(match std::env::var("BAREMETAL_ENTRY_CACHE").as_deref() {
@@ -2656,6 +2676,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             count,
             pairs: Default::default(),
             table: Default::default(),
+            table_scope: Default::default(),
             table_words: Default::default(),
             strides: Default::default(),
             addresses: Default::default(),
@@ -4577,6 +4598,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(pages)
     }
 
+    /// Opens one submission's page-table scope ([`TableScope`]).
+    pub(super) fn table_scope(&self) -> TableScope<'_> {
+        let id = self.table_scopes.get() + 1;
+        self.table_scopes.set(id);
+        TableScope { current: &self.table_scope, outer: self.table_scope.replace(Some(id)) }
+    }
+
     /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
     /// rebuilt, into a buffer of its own, when a pool or a mapping changed since it was made.
     pub(super) fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
@@ -4596,9 +4624,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 generation.wrapping_add(self.windows.borrow().version << 32)
             }
         };
+        // One submission builds a heap's table at most once ([`Self::table_scope`]): the table its
+        // first draw found current, or built, serves all of its draws, and mappings the title
+        // changes meanwhile show from its next submission on. A table was already a snapshot of
+        // the mappings as work was prepared, and work can rely only on mappings made before it was
+        // submitted. A table a draw, while the title streams the world in (a mapping change a
+        // draw), made a 4.5 MB buffer a draw, all kept by one frame's command buffers: 3,187 of
+        // them (14 GB) in one frame of a window run, after which the GPU stalled.
+        let scope = self.table_scope.get();
         if let Some((g, t)) = &*heap.table.borrow()
-            && *g == stamp(self.memory.generation())
+            && (scope.is_some_and(|s| heap.table_scope.get() == s) || *g == stamp(self.memory.generation()))
         {
+            heap.table_scope.set(scope.unwrap_or(0));
             return Ok(t.clone());
         }
         #[cfg(target_os = "macos")]
@@ -4659,6 +4696,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && let Some((g, current)) = &mut *heap.table.borrow_mut()
         {
             *g = generation;
+            heap.table_scope.set(scope.unwrap_or(0));
             let current = current.clone();
             *heap.table_words.borrow_mut() = Some((raw, words));
             return Ok(current);
@@ -4668,6 +4706,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // The table it replaces stays with the submissions that read it ([`Pages`]).
         *heap.table.borrow_mut() = Some((generation, table.clone()));
         *heap.table_words.borrow_mut() = Some((raw, words));
+        heap.table_scope.set(scope.unwrap_or(0));
         Ok(table)
     }
 
@@ -4924,6 +4963,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             count: 0,
             pairs: Default::default(),
             table: Default::default(),
+            table_scope: Default::default(),
             table_words: Default::default(),
             strides: Default::default(),
             addresses: Default::default(),
@@ -6016,6 +6056,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
+        let _table_scope = self.table_scope();
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that

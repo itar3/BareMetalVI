@@ -1654,6 +1654,41 @@ fn a_remap_that_leaves_the_table_words_unchanged_keeps_the_table() {
     assert!(!Rc::ptr_eq(&first, &changed), "a changed table is a new buffer");
 }
 
+/// One submission builds a heap's page table at most once: mappings the title changes while the
+/// submission's commands are prepared (it streams the world in) show from the next submission on.
+/// A table a draw made one buffer a draw: 3,187 tables of 4.5 MB in one frame of a window run.
+#[test]
+fn a_submission_builds_a_heaps_page_table_at_most_once() {
+    let h = NativeHost::new(Recording::default());
+    let heap = h.host_heap().unwrap();
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x4_0000, memory_entry: None };
+    h.memory.mapped(0x7000_0000, 65536, &pool, 0);
+    let before = h.memory_table(&heap).unwrap();
+    let first = {
+        let _scope = h.table_scope();
+        let first = h.memory_table(&heap).unwrap();
+        assert!(Rc::ptr_eq(&before, &first), "a table still current is kept");
+        for page in 1..4 {
+            h.memory.mapped(0x7000_0000 + page * 65536, 65536, &pool, page as usize * 65536);
+            let again = h.memory_table(&heap).unwrap();
+            assert!(Rc::ptr_eq(&first, &again), "a mapping changed inside the submission makes no new table");
+        }
+        first
+    };
+    let _next = h.table_scope();
+    let next = h.memory_table(&heap).unwrap();
+    assert!(!Rc::ptr_eq(&first, &next), "the next submission's table is new");
+    let words = heap.table_words.borrow();
+    let (_, words) = words.as_ref().unwrap();
+    for page in 0..4u64 {
+        assert!(
+            super::super::addr::lookup(words, 0x7000_0000 + page * 65536).is_some(),
+            "the next submission's table shows page {page}"
+        );
+    }
+    assert!(Rc::ptr_eq(&next, &h.memory_table(&heap).unwrap()), "and serves the rest of it");
+}
+
 #[test]
 fn forgetting_a_texture_keeps_retained_entries_until_the_resource_is_replaced() {
     let h = NativeHost::new(Recording::default());

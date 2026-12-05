@@ -151,6 +151,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// The page table built for this heap (its view indices are the heap's own) and the pool-table
     /// generation it is current for.
     pub table: std::cell::RefCell<Option<(u64, Rc<super::addr::Pages<B>>)>>,
+    /// The submission's page-table scope (`NativeHost::table_scope`) [`Self::table`] was built or
+    /// found current in; 0 outside one.
+    pub table_scope: std::cell::Cell<u64>,
     /// The words of [`Self::table`] and the pool table's own generation they were built at: what an
     /// incremental rebuild starts from (`BAREMETAL_TABLE_INCREMENTAL`).
     pub table_words: std::cell::RefCell<Option<(u64, Vec<u32>)>>,
