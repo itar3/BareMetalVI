@@ -19,6 +19,7 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     let (spans, bytes) = super::super::host::span_pruning::retired_totals();
     tracing::info!(spans, bytes, "memory by kind: idle spans queued for retirement");
     tracing::info!("memory by kind: blank textures: {}", blank(title));
+    tracing::info!("memory by kind: sampled levels: {}", sampled_levels(title));
     tracing::info!(
         "memory by kind: views: {}; placed shapes named inline: {}",
         crate::descriptor::with_views(census),
@@ -76,6 +77,71 @@ fn blank<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
         "blank at their last upload {count} ({} MiB host, {} MiB title)",
         mib(host),
         mib(bytes)
+    )
+}
+
+/// Memory-only texture copies against the finest level any heap entry may sample
+/// (`host::sampled_levels`): host bytes in levels no view can sample (the title's views clamp them
+/// off; it streamed those mips out), of them in textures whose top side is a power of two, and the
+/// copies no entry shows.
+fn sampled_levels<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
+    let finest = super::super::host::sampled_levels::finest_sampled(&title.host);
+    let (samplers, min_above, max_below, sampler_lods) = super::super::host::sampled_levels::sampler_limits(&title.host);
+    let (mut entries, mut clamped_textures) = (0u64, 0u64);
+    for &(n, level) in finest.values() {
+        entries += u64::from(n);
+        clamped_textures += u64::from(level > 0);
+    }
+    let (mut memory_only, mut memory_bytes) = (0u64, 0u64);
+    let (mut over, mut over_now, mut over_bytes, mut over_pow2) = (0u64, 0u64, 0u64, 0u64);
+    let mut by_levels = [0u64; 4];
+    let mut by_levels_bytes = [0u64; 4];
+    let (mut unshown, mut unshown_bytes) = (0u64, 0u64);
+    for (&key, t) in &title.textures {
+        if !title.holds_only_memory(key, t) || title.texture_paths.aliases.contains_key(&key) {
+            continue;
+        }
+        memory_only += 1;
+        memory_bytes += t.host_bytes;
+        let Some(&(_, level)) = finest.get(&key) else {
+            unshown += 1;
+            unshown_bytes += t.host_bytes;
+            continue;
+        };
+        let levels = t.info.layout.mips.len().max(1);
+        let need = (level as usize).min(levels - 1);
+        if need <= t.dropped {
+            continue;
+        }
+        let bytes = |n: usize| t.info.host_desc_without(n).map_or(0, |d| super::host_texture_bytes(&d));
+        let saved = bytes(t.dropped).saturating_sub(bytes(need));
+        over += 1;
+        over_now += t.host_bytes;
+        over_bytes += saved;
+        let side = 1u32 << need;
+        if t.info.width % side == 0 && t.info.height % side == 0 {
+            over_pow2 += saved;
+        }
+        let b = (need - t.dropped).min(4) - 1;
+        by_levels[b] += 1;
+        by_levels_bytes[b] += saved;
+    }
+    format!(
+        "textures shown by entries {} ({entries} entries, {clamped_textures} clamped finer than level 0); memory-only copies {memory_only} ({} MiB); holding levels no view samples {over} ({} MiB host, {} MiB in those levels, {} MiB of it with sides a multiple of 2^level); by levels over 1/2/3/4+: {}/{}/{}/{} ({}/{}/{}/{} MiB); shown by no entry {unshown} ({} MiB); samplers {samplers}, with a minimum LOD above 0 {min_above}, a maximum below 15 {max_below} (LOD limits: {sampler_lods})",
+        finest.len(),
+        mib(memory_bytes),
+        mib(over_now),
+        mib(over_bytes),
+        mib(over_pow2),
+        by_levels[0],
+        by_levels[1],
+        by_levels[2],
+        by_levels[3],
+        mib(by_levels_bytes[0]),
+        mib(by_levels_bytes[1]),
+        mib(by_levels_bytes[2]),
+        mib(by_levels_bytes[3]),
+        mib(unshown_bytes),
     )
 }
 
@@ -149,23 +215,26 @@ fn union_bytes(mut ranges: Vec<(usize, usize)>) -> usize {
     total
 }
 
-/// Bytes of `[base, base + len)` in memory now (`mincore`, 4 KiB pages as a Rosetta process sees
-/// them); 0 where it cannot tell.
+/// Bytes of `[base, base + len)` in memory now (`mincore`, one byte per page of the process's own
+/// size: 4 KiB under Rosetta, 16 KiB native on arm64); 0 where it cannot tell.
 fn resident_bytes(base: usize, len: usize) -> u64 {
     unsafe extern "C" {
-        fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut std::ffi::c_char) -> i32;
+        // The signature `windows.rs` declares it with (one declaration per symbol in a crate).
+        fn mincore(addr: *mut u8, len: usize, vec: *mut i8) -> i32;
+        fn getpagesize() -> i32;
     }
-    const PAGE: usize = 4096;
+    // SAFETY: no arguments, no state.
+    let page = usize::try_from(unsafe { getpagesize() }).unwrap_or(4096).max(4096);
     if base == 0 || len == 0 {
         return 0;
     }
-    let mut vec = vec![0 as std::ffi::c_char; len.div_ceil(PAGE)];
-    // SAFETY: the pool's own mapping, which stays while the host holds the pool; vec has one byte
-    // per page.
-    if unsafe { mincore(base as *const _, len, vec.as_mut_ptr()) } != 0 {
+    let mut vec = vec![0i8; len.div_ceil(page)];
+    // SAFETY: the pool's own mapping, which stays while the host holds the pool (mincore only
+    // reads its residency); vec has one byte per page.
+    if unsafe { mincore(base as *mut u8, len, vec.as_mut_ptr()) } != 0 {
         return 0;
     }
-    vec.iter().filter(|&&v| v & 1 != 0).count() as u64 * PAGE as u64
+    vec.iter().filter(|&&v| v & 1 != 0).count() as u64 * page as u64
 }
 
 #[cfg(test)]
