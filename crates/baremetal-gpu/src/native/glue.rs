@@ -1005,6 +1005,9 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
     let mut packets = super::packet_prep::prepare(lists);
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
+        // Copies made again at this sync and filled by its uploads show before this submission
+        // is encoded (`textures/read_marks.rs`, `finish_swaps`).
+        t.finish_swaps();
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
             if !unlocked {

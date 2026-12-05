@@ -209,15 +209,13 @@ fn take(words: &[AtomicU32], limit: usize) -> Vec<usize> {
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
-    /// At a sync, before the budget decides: shows the copies made again and filled since
-    /// ([`Self::finish_swaps`]), notes the sync's time, takes the shaders' read marks when due
+    /// At a sync, before the budget decides: notes the sync's time, takes the shaders' read marks when due
     /// ([`Self::take_read_marks_now`]: at every sync while copies are given up or trimmed or a
     /// budget check is due, else every [`TAKE_EVERY`]), and makes trimmed copies used since whole.
     pub(crate) fn take_read_marks(&mut self) {
         if !self.read_marks.on {
             return;
         }
-        self.finish_swaps();
         let now = Instant::now();
         let serial = self.budget.serial.saturating_add(1);
         self.read_marks.note_sync(serial, now);
@@ -397,9 +395,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
-    /// Copies made again ([`Self::remake_copy`]) and filled since show from now on. One the GPU
-    /// wrote meanwhile through the copy its entries show (it became a target) keeps that copy.
-    fn finish_swaps(&mut self) {
+    /// Copies made again ([`Self::remake_copy`]) and filled since show from now on: at each sync,
+    /// and before a submission is encoded, after its uploads ran (the glue's submit), so the
+    /// submission that named a trimmed copy draws the whole one and work still running never reads
+    /// a copy not filled yet. One the GPU wrote meanwhile through the copy its entries show (it
+    /// became a target) keeps that copy.
+    pub(crate) fn finish_swaps(&mut self) {
         if self.read_marks.swaps.is_empty() {
             return;
         }
@@ -634,11 +635,13 @@ mod tests {
         assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &whole.upgrade().unwrap()), "entries show the whole copy until it is filled");
         assert_eq!(t.host.dropped_count(2), 0);
         // The next sync before the fill: still the whole copy.
+        t.finish_swaps();
         t.take_read_marks();
         assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &whole.upgrade().unwrap()));
         // Filled: from the next sync the entries show the small copy.
         t.textures.get_mut(&2).unwrap().uploads = 1;
         t.budget.serial += 1;
+        t.finish_swaps();
         t.take_read_marks();
         let small = t.host.texture_at(2).unwrap();
         assert!(Rc::ptr_eq(&small, &t.textures[&2].texture));
@@ -647,6 +650,7 @@ mod tests {
         // A shader reads it again: made whole, filled at this sync, shown from the next.
         mark(&t, 3);
         t.budget.serial += 1;
+        t.finish_swaps();
         t.take_read_marks();
         assert!(!t.read_marks.trimmed(2));
         assert_eq!(t.textures[&2].dropped, 0, "made whole");
@@ -655,6 +659,7 @@ mod tests {
         assert!(Rc::ptr_eq(&t.texture_of(2).unwrap(), &small));
         t.textures.get_mut(&2).unwrap().uploads = 1;
         t.budget.serial += 1;
+        t.finish_swaps();
         t.take_read_marks();
         assert!(Rc::ptr_eq(&t.host.texture_at(2).unwrap(), &t.textures[&2].texture));
         assert_eq!(t.host.dropped_count(2), 0);

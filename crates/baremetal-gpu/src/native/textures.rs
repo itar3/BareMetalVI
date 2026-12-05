@@ -4085,6 +4085,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for key in self.host.take_wanted() {
             self.realize(key);
         }
+        self.finish_swaps();
         self.take_read_marks();
         let timed = lock_traced();
         let t = std::time::Instant::now();
