@@ -2387,6 +2387,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let placed = (!is_placed_key(key) && info.format == 42)
             .then(|| self.placed.get(&(info.memory as u64)).map(|&(k, _)| k))
             .flatten();
+        // A texture made over memory copies cover: the title placed it where their levels were,
+        // which it does only once no view samples them (`sampled_levels`). Those copies are checked
+        // at the next sync ([`Self::follow_title_levels`]): a level no view samples goes then, not
+        // after the steady time of the views' own check (at the headless intro's peak, 780 MiB of
+        // levels lay in memory the title had given other textures, 6 Dec).
+        if self.budget.follow_levels || crate::native::shaders::sampled_levels_on() {
+            let (at, len) = (info.memory as usize, info.size.max(1));
+            self.ensure_range_index();
+            let mut covered = Vec::new();
+            self.range_index.touching(range_index::Space::Title, at, at.saturating_add(len), &mut covered);
+            self.budget.follow_later.extend(covered.into_iter().filter(|&k| k != key && self.textures.contains_key(&k)));
+        }
         self.pending.insert(key, info);
         if let Some(placed) = placed {
             self.alias_placed_late(placed, key);
@@ -4047,19 +4059,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let pools = self.host.memory();
         let generation = pools.generation();
-        if generation == self.budget.follow_gen {
+        if generation == self.budget.follow_gen && self.budget.follow_later.is_empty() {
             return;
         }
         let since = std::mem::replace(&mut self.budget.follow_gen, generation);
         let mut keys = std::mem::take(&mut self.budget.follow_later);
-        match pools.changed_since(since) {
-            Some(ranges) => {
-                self.ensure_range_index();
-                for (start, end) in ranges {
-                    self.range_index.touching(range_index::Space::Title, start, end.max(start + 1), &mut keys);
+        if since != generation {
+            match pools.changed_since(since) {
+                Some(ranges) => {
+                    self.ensure_range_index();
+                    for (start, end) in ranges {
+                        self.range_index.touching(range_index::Space::Title, start, end.max(start + 1), &mut keys);
+                    }
                 }
+                None => keys.extend(self.textures.keys().copied()),
             }
-            None => keys.extend(self.textures.keys().copied()),
         }
         keys.sort_unstable();
         keys.dedup();

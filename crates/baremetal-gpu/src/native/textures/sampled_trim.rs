@@ -217,6 +217,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             }
         }
         self.sampled.seen.remove(&key);
+        // A filled copy made smaller keeps levels it already holds: copied on the GPU from it
+        // ([`Title::shrink_copies`]), not read from title memory and converted again.
+        if want > dropped && t.uploads > 0 {
+            let after = t.info.host_desc_without(want).map_or(before, |d| super::host_texture_bytes(&d));
+            self.shrink_copies(vec![(key, want)]);
+            let c = &mut self.sampled.counts;
+            c.trimmed += 1;
+            c.freed += before.saturating_sub(after);
+            self.sampled.trimmed_at.insert(key, Instant::now());
+            return;
+        }
         let Some(desc) = t.info.host_desc_without(want) else { return };
         let (partial, info_floor) = (t.partial, t.info.dropped_levels());
         let Ok(tex) = self.host.texture(&desc) else { return };
@@ -320,6 +331,42 @@ mod tests {
         assert!(t.realize(KEY));
     }
 
+    /// The GPU copies of copies made smaller have run (the recording backend signals nothing): the
+    /// smaller copies show.
+    fn finish_gpu_copies(t: &mut Title<Recording>) {
+        use baremetal_backend::backend::ComputeBackend as _;
+        if let Some((fence, value)) = t.shrink_queue.as_ref().map(|(_, f, v)| (f.clone(), *v)) {
+            t.host.backend.signal(&fence, value);
+        }
+        t.finish_shrinks();
+    }
+
+    /// A texture made over memory a copy covers, whose only view no longer samples the levels
+    /// there: the copy is made smaller at the next sync, not after the steady time.
+    #[test]
+    fn a_copy_whose_memory_the_title_reuses_drops_the_levels_no_view_samples_at_once() {
+        let _on = crate::native::shaders::force_sampled_levels();
+        let mut mem = Vec::new();
+        let records = [0u32; 8 * 4];
+        let start = records.as_ptr() as u64;
+        let mut t = Title::new(Recording::default(), Arc::new(crate::native::memory::PoolTable::default()));
+        let _heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+        texture(&mut t, 4, &mut mem);
+        t.textures.get_mut(&KEY).unwrap().uploads = 1;
+        crate::descriptor::record(start, srv(2.0));
+        assert!(t.host.mirror(start).unwrap());
+        t.keep_sampled_levels();
+        t.follow_title_levels();
+        assert_eq!(t.textures[&KEY].dropped, 0, "not for the steady time yet, nothing placed over it");
+        // The title places another texture in the copy's memory.
+        let info = t.textures[&KEY].info.clone();
+        t.texture_created(KEY + 0x100, TextureInfo { size: 4096, ..info });
+        t.follow_title_levels();
+        finish_gpu_copies(&mut t);
+        assert_eq!(t.textures[&KEY].dropped, 2, "the levels no view samples go at once");
+        crate::descriptor::forget(KEY);
+    }
+
     /// With the switch, a copy whose only view is clamped at level 2 is made again without its top
     /// two levels once that held for the steady time, and shown once filled; a view written later
     /// that may sample level 1 has it made again with level 1 at the next sync.
@@ -340,10 +387,9 @@ mod tests {
         assert_eq!(t.textures[&KEY].dropped, 0, "not for the steady time yet");
         t.sampled.steady_for_tests(Duration::ZERO);
         t.keep_sampled_levels();
-        assert_eq!(t.textures[&KEY].dropped, 2, "made again without the two levels no view samples");
         assert_eq!(t.host.dropped_count(KEY), 0, "the whole copy shows until the small one is filled");
-        t.textures.get_mut(&KEY).unwrap().uploads = 1;
-        t.finish_swaps();
+        finish_gpu_copies(&mut t);
+        assert_eq!(t.textures[&KEY].dropped, 2, "made again without the two levels no view samples");
         assert_eq!(t.host.dropped_count(KEY), 2, "filled: the small copy shows");
         // A view that may sample level 1 (clamp 1.5): noted when written, made again at the next sync.
         crate::descriptor::record(start + 32, srv(1.5));
@@ -379,6 +425,7 @@ mod tests {
         assert_eq!(t.textures[&KEY].dropped, 0, "250 ms seen, but only 100 ms at clamp 2: left whole");
         std::thread::sleep(Duration::from_millis(150));
         t.keep_sampled_levels();
+        finish_gpu_copies(&mut t);
         assert_eq!(t.textures[&KEY].dropped, 2, "clamp 2 for 250 ms: made without two levels");
         crate::descriptor::forget(KEY);
     }
@@ -402,7 +449,7 @@ mod tests {
         crate::descriptor::record(start, srv(2.0));
         assert!(t.host.mirror(start).unwrap());
         t.keep_sampled_levels();
-        t.keep_sampled_levels();
+        finish_gpu_copies(&mut t);
         assert_eq!(t.textures[&KEY].dropped, 2);
         assert!(t.trimmed.contains(&KEY));
         // No entry shows it any more; then the pool table changes.
