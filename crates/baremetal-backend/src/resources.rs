@@ -328,6 +328,10 @@ pub trait ResourceBackend: ComputeBackend {
     fn create_heap(&self, kind: HeapKind, count: usize) -> Result<Self::Heap, String>;
     /// The GPU address of entry `index`: what a root descriptor table holds.
     fn heap_address(&self, heap: &Self::Heap, index: usize) -> u64;
+
+    /// Work prepared from now until the next `submit_passes` runs on `queue`: table addresses
+    /// ([`Self::heap_address`]) are into what that queue's work reads.
+    fn begin_submission(&self, _queue: &Self::Queue) {}
     /// A raw buffer SRV or UAV over `size` bytes at `title` inside `buffer`.
     fn write_buffer(
         &self,

@@ -576,6 +576,19 @@ pub struct Heap {
     /// Weak reference to [`Metal::kept_until_done`] so dropping a heap while command buffers
     /// referencing its residency set are in flight defers teardown until `work_done`.
     kept: std::rc::Weak<RefCell<std::collections::VecDeque<KeptEntry>>>,
+    /// [`heap_copies_on`]: allocations no entry names any more that stay in `set` until the work
+    /// committed before has finished (a queue's copy of the entries may still name them), by raw
+    /// pointer, with their state ([`HeldRemovals`]).
+    held_removals: RefCell<HashMap<usize, Rc<Cell<u8>>>>,
+    /// [`heap_copies_on`]: the copies of the entries shaders read, one per queue that encoded work
+    /// with the heap ([`Metal::queue_heap`]). The entries are written here in place while the GPU may
+    /// still run work committed before, which reads them only when it runs (much later behind a full
+    /// queue); each queue's copy takes those writes at the start of that queue's next submission,
+    /// after the queue's earlier work ([`Metal::update_queue_heaps`]).
+    copies: RefCell<Vec<HeapCopy>>,
+    /// Per [`COPY_PAGE`] bytes of the entries, the write count when they last changed; the count.
+    page_writes: RefCell<Vec<u64>>,
+    writes: Cell<u64>,
 }
 
 pub(crate) struct KeptEntry {
@@ -583,6 +596,36 @@ pub(crate) struct KeptEntry {
     resources: Vec<Res>,
     views: Vec<TextureObject>,
     heaps: Vec<RetiredHeap>,
+    /// Allocations a heap's entries stopped naming while this work was in flight: out of the
+    /// heap's set once it has finished (on drop).
+    #[allow(dead_code)]
+    removals: Vec<HeldRemovals>,
+}
+
+/// [`heap_copies_on`]: allocations that left a heap's entries while work committed before was in
+/// flight, with the heap's set; each leaves the set once that work has finished (on drop, with its
+/// [`KeptEntry`]) unless an entry named it again meanwhile. State: 0 held, 1 called off, 2 gone.
+pub(crate) struct HeldRemovals {
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    items: Vec<(Res, Rc<Cell<u8>>)>,
+}
+
+impl Drop for HeldRemovals {
+    fn drop(&mut self) {
+        let Some(_changes) = RESIDENCY.changes() else { return };
+        let mut gone = false;
+        for (allocation, state) in &self.items {
+            if state.get() == 0 {
+                self.set.removeAllocation(ProtocolObject::from_ref(&**allocation));
+                state.set(2);
+                gone = true;
+            }
+        }
+        if gone {
+            let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
+            crate::metal::residency_timed("heap_commit", Some(&self.set), || self.set.commit());
+        }
+    }
 }
 
 pub(crate) type KeptQueue = Rc<RefCell<std::collections::VecDeque<KeptEntry>>>;
@@ -658,14 +701,48 @@ impl Heap {
                 set.addAllocation(ProtocolObject::from_ref(&**self.buf()));
                 adds += 1;
             }
-            let add = |allocation: &Res| set.addAllocation(ProtocolObject::from_ref(&**allocation));
-            let remove = |allocation: &Res| set.removeAllocation(ProtocolObject::from_ref(&**allocation));
+            // `HEAP_COPIES`: an allocation no entry names any more stays in the set until the work
+            // committed before has finished (a queue's copy of the entries may still name it): it is
+            // kept with that work ([`HeldRemovals`]); named again meanwhile, it stays and the held
+            // removal is called off. With no such work in flight it leaves now.
+            let hold = heap_copies_on() && !work_done(work_mark());
+            let held = {
+                let mut held = self.held_removals.borrow_mut();
+                held.retain(|_, state| state.get() == 0);
+                std::cell::RefCell::new(held)
+            };
+            let batch: std::cell::RefCell<Vec<(Res, Rc<Cell<u8>>)>> = std::cell::RefCell::new(Vec::new());
+            let add = |allocation: &Res| {
+                let id = Retained::as_ptr(allocation) as *const u8 as usize;
+                if let Some(state) = held.borrow_mut().remove(&id)
+                    && state.get() == 0
+                {
+                    // Still in the set: its removal is called off.
+                    state.set(1);
+                    return;
+                }
+                set.addAllocation(ProtocolObject::from_ref(&**allocation));
+            };
+            let remove = |allocation: &Res| {
+                if hold {
+                    let id = Retained::as_ptr(allocation) as *const u8 as usize;
+                    let state = Rc::new(Cell::new(0u8));
+                    held.borrow_mut().insert(id, state.clone());
+                    batch.borrow_mut().push((allocation.clone(), state));
+                } else {
+                    set.removeAllocation(ProtocolObject::from_ref(&**allocation));
+                }
+            };
             let (more_adds, more_removes) = match &mut dense {
                 Some(dense) => dense.reconcile(add, remove),
                 None => crate::residency::reconcile(&counts, &mut in_set, &retired, add, remove),
             };
             adds += more_adds;
-            removes += more_removes;
+            removes += if hold { 0 } else { more_removes };
+            let batch = batch.into_inner();
+            if !batch.is_empty() {
+                metal.keep_removals_until_done(HeldRemovals { set: set.clone(), items: batch });
+            }
             metal.count(|c| {
                 c.set_adds += adds;
                 c.set_removes += removes;
@@ -861,6 +938,7 @@ impl Drop for Heap {
                     resources: Vec::new(),
                     views: Vec::new(),
                     heaps: vec![retired],
+                    removals: Vec::new(),
                 }),
             }
         }
@@ -1677,6 +1755,7 @@ impl Metal {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 return;
             }
+            heap.note_write(index);
             // SAFETY: same live slot, with descriptor-write exclusion as above.
             unsafe { for (i, w) in words.iter().enumerate() { p.add(i).write_volatile(*w); } }
             self.count(|c| c.entry_writes += 1);
@@ -1728,6 +1807,7 @@ impl Metal {
             if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
             return;
         }
+        heap.note_write(index);
         // SAFETY: same live slot, with descriptor-write exclusion as above.
         unsafe { for (i, w) in words.iter().enumerate() { p.add(i).write_volatile(*w); } }
         self.count(|c| c.entry_writes += 1);
@@ -1829,6 +1909,10 @@ impl Metal {
             retired_views: RefCell::default(),
             set_commits: Cell::new(0),
             kept: Rc::downgrade(&self.kept_until_done),
+            held_removals: RefCell::new(HashMap::new()),
+            copies: RefCell::new(Vec::new()),
+            page_writes: RefCell::new(Vec::new()),
+            writes: Cell::new(0),
         };
         heap.commit_set(self);
         if let Some(set) = &heap.set { self.request(set); }
@@ -2002,7 +2086,8 @@ impl Metal {
         }
 
         for (sh, st) in samplers {
-            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**sh.buf()));
+            let sb = self.queue_heap(sh);
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&*sb));
             use_batch(std::slice::from_ref(&buf_ptr), MTLResourceUsage::Read, st);
             self.count(|c| c.heap_resources += 1);
         }
@@ -2016,7 +2101,8 @@ impl Metal {
                 .ranges
                 .iter()
                 .fold(plan.full_stages, |acc, r| acc | r.3);
-            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**rh.buf()));
+            let rb = self.queue_heap(rh);
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&*rb));
             let refs_len = rh.named_entries() as u64;
             let allocs_len = rh.named_allocations() as u64;
 
@@ -2158,10 +2244,11 @@ impl Metal {
         .enumerate()
         {
             if let Some(h) = h {
-                let key = Retained::as_ptr(h.buf()) as *const u8 as usize;
+                let hb = self.queue_heap(h);
+                let key = Retained::as_ptr(&hb) as *const u8 as usize;
                 if bound_heaps[i] != Some(key) {
                     // SAFETY: a live buffer at an in-range slot.
-                    unsafe { e.setBuffer_offset_atIndex(Some(h.buf()), 0, slot) };
+                    unsafe { e.setBuffer_offset_atIndex(Some(&hb), 0, slot) };
                     bound_heaps[i] = Some(key);
                 }
             }
@@ -2223,17 +2310,18 @@ impl Metal {
         .zip(&mut sent.bound_heaps)
         {
             if let Some(h) = h
-                && set_if_changed(bound, (Retained::as_ptr(h.buf()) as *const u8 as usize, stages))
+                && let Some(hb) = Some(self.queue_heap(h))
+                && set_if_changed(bound, (Retained::as_ptr(&hb) as *const u8 as usize, stages))
             {
                 // SAFETY: a live buffer at an in-range slot.
                 unsafe {
                     if let Some(m) = mesh {
-                        e.setMeshBuffer_offset_atIndex(Some(h.buf()), 0, slot);
-                        if m.object { e.setObjectBuffer_offset_atIndex(Some(h.buf()), 0, slot); }
+                        e.setMeshBuffer_offset_atIndex(Some(&hb), 0, slot);
+                        if m.object { e.setObjectBuffer_offset_atIndex(Some(&hb), 0, slot); }
                     } else {
-                        e.setVertexBuffer_offset_atIndex(Some(h.buf()), 0, slot);
+                        e.setVertexBuffer_offset_atIndex(Some(&hb), 0, slot);
                     }
-                    e.setFragmentBuffer_offset_atIndex(Some(h.buf()), 0, slot);
+                    e.setFragmentBuffer_offset_atIndex(Some(&hb), 0, slot);
                 }
             }
         }
@@ -2314,8 +2402,12 @@ impl ResourceBackend for Metal {
         self.create_heap_as(kind, count, std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0"))
     }
 
+    fn begin_submission(&self, queue: &Queue) {
+        self.heap_queue.set(queue_key(queue));
+    }
+
     fn heap_address(&self, heap: &Heap, index: usize) -> u64 {
-        heap.buf().gpuAddress() + (index * ENTRY) as u64
+        self.queue_heap(heap).gpuAddress() + (index * ENTRY) as u64
     }
 
     fn write_buffer(
@@ -2348,6 +2440,7 @@ impl ResourceBackend for Metal {
             if same && unsafe { p.read_volatile() } == words {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
             } else {
+                heap.note_write(index);
                 unsafe { p.write_volatile(words); }
                 self.count(|c| c.entry_writes += 1);
                 if heap.trace_mirrors { frame_time::count(kind, 1); }
@@ -2374,6 +2467,7 @@ impl ResourceBackend for Metal {
                 if unsafe { p.read_volatile() } == words {
                     if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 } else {
+                    heap.note_write(index);
                     unsafe { p.write_volatile(words); }
                     self.count(|c| c.entry_writes += 1);
                     if heap.trace_mirrors { frame_time::count(kind, 1); }
@@ -2996,6 +3090,9 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        // `HEAP_COPIES`: the passes read this queue's copies of their heaps (restored on return, as a
+        // submission of another queue may be made while one is prepared).
+        let _heap_queue = HeapQueue::enter(self, queue);
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
         self.let_go_of_done();
@@ -3090,6 +3187,9 @@ impl GraphicsBackend for Metal {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let order = order.as_ref();
+        // `HEAP_COPIES`: after every wait above (the queue's earlier work, which reads its copies), and
+        // before any pass, the copies take the entries written since this queue's last submission.
+        self.update_queue_heaps(&cb, work.passes);
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -4439,6 +4539,23 @@ impl Metal {
                 resources,
                 views,
                 heaps: Vec::new(),
+                removals: Vec::new(),
+            }),
+        }
+    }
+
+    /// [`HeldRemovals`]: out of their set once the work committed before has finished.
+    fn keep_removals_until_done(&self, held: HeldRemovals) {
+        let mark = work_mark();
+        let mut kept = self.kept_until_done.borrow_mut();
+        match kept.back_mut() {
+            Some(entry) if entry.mark == mark => entry.removals.push(held),
+            _ => kept.push_back(KeptEntry {
+                mark,
+                resources: Vec::new(),
+                views: Vec::new(),
+                heaps: Vec::new(),
+                removals: vec![held],
             }),
         }
     }
@@ -9210,6 +9327,76 @@ mod heap_set_tests {
         unsafe { std::alloc::dealloc(mem, layout) };
     }
 
+    /// `HEAP_COPIES`: work already committed reads a heap entry as it was when it was committed,
+    /// however late the GPU runs it; an in-place write reaches only work committed after it. (A draw
+    /// reads its descriptors when it runs: behind a full queue, in-place writes made for later work
+    /// showed textures not filled yet, black for a frame.)
+    #[test]
+    fn queued_work_reads_the_entry_it_was_committed_with() {
+        use objc2_foundation::NSString;
+        if !heap_copies_on() {
+            eprintln!("skipped: HEAP_COPIES=0");
+            return;
+        }
+        let m = Metal::new().unwrap();
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct Entry { ulong words[3]; };
+            kernel void copy_entry(device const Entry* heap [[buffer(0)]], constant ulong* root [[buffer(2)]]) {
+                device ulong* out = (device ulong*)root[0];
+                for (uint i = 0; i < 3; i++) { out[i] = heap[0].words[i]; }
+            }
+        "#,
+                ),
+                None,
+            )
+            .expect("compile the entry copy");
+        let function = library.newFunctionWithName(&NSString::from_str("copy_entry")).unwrap();
+        let pipeline = crate::metal::Pipeline(m.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), None);
+        let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
+        let (a, a_at) = m.host_buffer(256).unwrap();
+        let (b, b_at) = m.host_buffer(256).unwrap();
+        let (out, out_at) = m.host_buffer(64).unwrap();
+        // SAFETY: entry 0 is inside the heap; read on this thread, which writes it.
+        let entry = |heap: &Heap| unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().read_volatile() };
+        m.write_buffer(&heap, 0, &a, a_at, 256);
+        let first = entry(&heap);
+        let q = m.create_queue().unwrap();
+        let (gate, done) = (m.create_fence(0).unwrap(), m.create_fence(0).unwrap());
+        let dispatch = |at: usize| baremetal_backend::backend::Dispatch {
+            pipeline: &pipeline,
+            // SAFETY: inside `out`.
+            root: RootArgs(Vec::new()).address(m.gpu_address(&out, unsafe { out_at.add(at) })),
+            resources: vec![&out],
+            heaps: Heaps { resource: Some(&heap), sampler: None },
+            heap_access: HeapAccess { all_stages: baremetal_backend::backend::STAGE_FIRST, all_writes: false, ranges: &[] },
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: false,
+        };
+        let held = [dispatch(0)];
+        m.submit_passes(&q, &PassSubmission { waits: &[(&gate, 1)], passes: &[Pass::Compute(&held)], signals: &[] }).unwrap();
+        // While that dispatch waits on the GPU, the entry is written in place to name another buffer.
+        m.write_buffer(&heap, 0, &b, b_at, 256);
+        let second = entry(&heap);
+        assert_ne!(first, second);
+        let after = [dispatch(32)];
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[Pass::Compute(&after)], signals: &[(&done, 1)] }).unwrap();
+        m.signal(&gate, 1);
+        assert!(m.wait(&done, 1, 10_000), "GPU did not finish");
+        // SAFETY: inside `out`, written by the finished work.
+        let read = |at: usize| unsafe { out_at.add(at).cast::<[u64; 3]>().read_volatile() };
+        assert_eq!(read(0), first, "the dispatch committed first read the entry it was committed with");
+        assert_eq!(read(32), second, "the dispatch committed after the write read the new entry");
+    }
+
     #[test]
     fn each_command_buffer_attaches_each_heap_once_and_commits_later_changes() {
         let m = Metal::new().unwrap().with_heap_sets();
@@ -10125,4 +10312,206 @@ mod dependency_sync_tests;
 fn stderr_line(line: std::fmt::Arguments<'_>) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// `HEAP_COPIES`: the descriptor heap entries shaders read are a copy per queue, brought up to date at
+// the start of each submission of that queue. The host writes entries in place (the title's descriptor
+// writes, and its own when a copy of a texture is made again or its levels change) while the GPU may
+// still run work committed before; a draw reads its descriptors only when it runs, so behind a full
+// queue it read entries written for later work: a texture that was not filled yet (one-frame black)
+// or another one. The console's GPU reads what the title wrote before it submitted. Each queue's
+// submissions run one after another (an ordered queue's event, or with dependency sync the waits for
+// every earlier submission a draw or dispatch makes), so a copy taken at a submission's start is read
+// only by that submission. One copy per queue, not one for all: a queue may wait on the GPU for a fence
+// a later submission of another queue signals, and a shared copy's update would wait for it.
+
+/// One queue's copy of a heap's entries: the queue ([`queue_key`]), the buffer and the write count
+/// it was brought up to (see [`Heap::writes`]).
+pub(crate) struct HeapCopy {
+    queue: usize,
+    buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    synced: u64,
+}
+
+/// The bytes of entries whose writes are counted together: a copy takes the pages written since it
+/// was last brought up to date.
+const COPY_PAGE: usize = 1 << 14;
+
+/// `HEAP_COPIES` (on unless 0).
+pub fn heap_copies_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::HEAP_COPIES.on())
+}
+
+/// A queue's key for its copies: its command queue object.
+pub(crate) fn queue_key(queue: &Queue) -> usize {
+    Retained::as_ptr(&queue.0) as *const u8 as usize
+}
+
+/// Sets the queue whose copies are read ([`Metal::heap_queue`]) for a submission, and the one before
+/// back when it ends.
+struct HeapQueue<'a> {
+    metal: &'a Metal,
+    before: usize,
+}
+
+impl<'a> HeapQueue<'a> {
+    fn enter(metal: &'a Metal, queue: &Queue) -> Self {
+        Self { metal, before: metal.heap_queue.replace(queue_key(queue)) }
+    }
+}
+
+impl Drop for HeapQueue<'_> {
+    fn drop(&mut self) {
+        self.metal.heap_queue.set(self.before);
+    }
+}
+
+impl Heap {
+    /// Entry `index` is written in place: the copies take it at their queues' next submissions.
+    fn note_write(&self, index: usize) {
+        if !heap_copies_on() {
+            return;
+        }
+        let n = self.writes.get() + 1;
+        self.writes.set(n);
+        let pages = (self.count * ENTRY).div_ceil(COPY_PAGE);
+        let mut written = self.page_writes.borrow_mut();
+        if written.len() != pages {
+            written.resize(pages, 0);
+        }
+        let first = index * ENTRY / COPY_PAGE;
+        let last = (((index + 1) * ENTRY - 1) / COPY_PAGE).min(pages - 1);
+        for p in first..=last {
+            written[p] = n;
+        }
+    }
+
+    /// The byte ranges of the entries written since write count `synced` (whole pages, adjacent ones
+    /// merged).
+    fn written_since(&self, synced: u64) -> Vec<(usize, usize)> {
+        let len = self.count * ENTRY;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (p, &n) in self.page_writes.borrow().iter().enumerate() {
+            if n <= synced {
+                continue;
+            }
+            let at = p * COPY_PAGE;
+            let end = (at + COPY_PAGE).min(len);
+            match runs.last_mut() {
+                Some((a, l)) if *a + *l == at => *l = end - *a,
+                _ => runs.push((at, end - at)),
+            }
+        }
+        runs
+    }
+}
+
+impl Metal {
+    /// The buffer of `heap`'s entries the work of the queue being prepared or encoded reads: that
+    /// queue's copy (made, from the entries as they are, at its first use), or the entries themselves
+    /// without `HEAP_COPIES`.
+    pub(crate) fn queue_heap(&self, heap: &Heap) -> Retained<ProtocolObject<dyn MTLBuffer>> {
+        if !heap_copies_on() {
+            return heap.buf().clone();
+        }
+        let key = self.heap_queue.get();
+        if let Some(c) = heap.copies.borrow().iter().find(|c| c.queue == key) {
+            return c.buf.clone();
+        }
+        let len = heap.count * ENTRY;
+        let Some(buf) = self
+            .dev
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeTracked)
+        else {
+            tracing::error!(len, "no copy of a descriptor heap for a queue: its work reads the entries in place");
+            return heap.buf().clone();
+        };
+        // SAFETY: both are `len` bytes; no work reads the new copy yet, and the entries are written
+        // only on this thread.
+        unsafe {
+            std::ptr::copy_nonoverlapping(heap.buf().contents().as_ptr().cast::<u8>(), buf.contents().as_ptr().cast::<u8>(), len);
+        }
+        heap.copies.borrow_mut().push(HeapCopy { queue: key, buf: buf.clone(), synced: heap.writes.get() });
+        // Resident as the entries are: in the heap's set, which holds the entries' own buffer and is
+        // given to every command buffer that uses the heap (a binding alone does not keep it resident
+        // for work encoded through an indirect command buffer).
+        if let Some(set) = &heap.set
+            && let Some(_changes) = RESIDENCY.changes()
+        {
+            set.addAllocation(ProtocolObject::from_ref(&*buf));
+            heap.publish_set(set);
+        }
+        buf
+    }
+
+    /// Before `passes` run on the queue being encoded (after its earlier work, waited for by the
+    /// caller): that queue's copy of each heap they read takes the entries written since its last
+    /// submission, staged now and blitted on the GPU in `cb` ahead of the passes (the copies are
+    /// tracked, so Metal orders the passes that read them after the blit).
+    fn update_queue_heaps(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, passes: &[Pass<'_, Metal>]) {
+        if !heap_copies_on() {
+            return;
+        }
+        let mut heaps: Vec<&Heap> = Vec::new();
+        for p in passes {
+            let used: Vec<Option<&Heap>> = match p {
+                Pass::Compute(ds) => ds.iter().flat_map(|d| [d.heaps.resource, d.heaps.sampler]).collect(),
+                Pass::Render(rp) => rp.draws.iter().flat_map(|d| [d.heaps.resource, d.heaps.sampler]).collect(),
+                _ => Vec::new(),
+            };
+            for h in used.into_iter().flatten() {
+                if !heaps.iter().any(|x| std::ptr::eq(*x, h)) {
+                    heaps.push(h);
+                }
+            }
+        }
+        let key = self.heap_queue.get();
+        let mut blit: Option<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>> = None;
+        for h in heaps {
+            let mut copies = h.copies.borrow_mut();
+            // None yet: made whole from the entries at its first use, during encoding.
+            let Some(copy) = copies.iter_mut().find(|c| c.queue == key) else { continue };
+            let now = h.writes.get();
+            if copy.synced == now {
+                continue;
+            }
+            let runs = h.written_since(copy.synced);
+            let total: usize = runs.iter().map(|r| r.1).sum();
+            if total == 0 {
+                copy.synced = now;
+                continue;
+            }
+            let Some(staging) = self.dev.newBufferWithLength_options(total, MTLResourceOptions::StorageModeShared) else {
+                tracing::error!(total, "no staging buffer for a descriptor heap copy: its queue reads the entries late");
+                continue;
+            };
+            let src = h.buf().contents().as_ptr().cast::<u8>();
+            let dst = staging.contents().as_ptr().cast::<u8>();
+            let mut at = 0;
+            for &(off, len) in &runs {
+                // SAFETY: inside the entries and the staging buffer; written only on this thread.
+                unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(at), len) };
+                at += len;
+            }
+            if blit.is_none() {
+                blit = cb.blitCommandEncoder();
+            }
+            let Some(e) = &blit else {
+                tracing::error!("no blit encoder for a descriptor heap copy: its queue reads the entries late");
+                continue;
+            };
+            let mut at = 0;
+            for &(off, len) in &runs {
+                // SAFETY: both ranges are inside their buffers.
+                unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&staging, at, &copy.buf, off, len) };
+                at += len;
+            }
+            copy.synced = now;
+        }
+        if let Some(e) = blit {
+            e.endEncoding();
+        }
+    }
 }

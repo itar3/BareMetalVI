@@ -165,6 +165,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// entry, see `NativeHost::view_addresses`), made the first time a shader reads them and kept
     /// current by every mirrored write after that.
     pub addresses: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
+    /// `HEAP_COPIES`: the copies of [`Self::strides`] and [`Self::addresses`] each queue's work reads
+    /// (`NativeHost::queue_side`).
+    pub side_copies: std::cell::RefCell<Vec<super::addr::SideCopy<B>>>,
     /// Successful mirrors, including the mappings/resource identities they resolved against.
     pub mirrored: std::cell::RefCell<MirrorStamps>,
     /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`

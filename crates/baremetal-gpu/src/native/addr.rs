@@ -425,7 +425,24 @@ pub struct Pages<B: ComputeBackend> {
     pub buf: Rc<B::Buffer>,
     ptr: *mut u8,
     len: usize,
+    /// `HEAP_COPIES` ([`Self::count_writes`]): per 16 KiB page, the write count when it last
+    /// changed (empty: not counted), and the count.
+    page_writes: std::cell::RefCell<Vec<u64>>,
+    writes: std::cell::Cell<u64>,
 }
+
+/// `HEAP_COPIES`: one queue's copy of a heap's side table (`which`: 0 the view strides, 1 the view
+/// addresses), which that queue's work reads: the queue's key, the table it copies, the copy and the
+/// write count it was brought up to ([`Pages::writes`]).
+pub struct SideCopy<B: ComputeBackend> {
+    pub queue: usize,
+    pub which: usize,
+    pub master: Rc<Pages<B>>,
+    pub pages: Rc<Pages<B>>,
+    pub synced: u64,
+}
+
+
 
 impl<B: ComputeBackend> Pages<B> {
     pub fn new(backend: &B, bytes: usize) -> Result<Pages<B>, String> {
@@ -435,10 +452,57 @@ impl<B: ComputeBackend> Pages<B> {
             buf: Rc::new(buf),
             ptr,
             len,
+            page_writes: Default::default(),
+            writes: Default::default(),
         })
     }
 
     pub fn ptr(&self) -> *mut u8 { self.ptr }
+
+    /// The buffer's length in bytes.
+    pub fn len(&self) -> usize { self.len }
+
+    /// From now on, writes are counted per 16 KiB page ([`Self::written_since`]).
+    pub fn count_writes(&self) {
+        let mut w = self.page_writes.borrow_mut();
+        if w.is_empty() {
+            w.resize(self.len.div_ceil(1 << 14), 0);
+        }
+    }
+
+    fn note_written(&self, from: usize, to: usize) {
+        let mut w = self.page_writes.borrow_mut();
+        if w.is_empty() || to <= from {
+            return;
+        }
+        let n = self.writes.get() + 1;
+        self.writes.set(n);
+        let last = ((to - 1) >> 14).min(w.len() - 1);
+        for p in (from >> 14)..=last {
+            w[p] = n;
+        }
+    }
+
+    /// The write count ([`Self::count_writes`]).
+    pub fn writes(&self) -> u64 { self.writes.get() }
+
+    /// The byte ranges written since write count `synced` (whole pages, adjacent ones merged).
+    pub fn written_since(&self, synced: u64) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (p, &n) in self.page_writes.borrow().iter().enumerate() {
+            if n <= synced {
+                continue;
+            }
+            let at = p << 14;
+            let end = (at + (1 << 14)).min(self.len);
+            match runs.last_mut() {
+                Some((a, l)) if *a + *l == at => *l = end - *a,
+                _ => runs.push((at, end - at)),
+            }
+        }
+        runs
+    }
+
 
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees the old
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees each
@@ -449,6 +513,7 @@ impl<B: ComputeBackend> Pages<B> {
             // SAFETY: inside the buffer `buf` keeps, which is dword aligned.
             unsafe { self.ptr.cast::<u32>().add(at + i).write_volatile(w) };
         }
+        self.note_written(at * 4, (at + words.len()) * 4);
     }
 
     /// Writes `words` from the start.
@@ -456,6 +521,7 @@ impl<B: ComputeBackend> Pages<B> {
         assert!(words.len() * 4 <= self.len);
         // SAFETY: inside the buffer `buf` keeps; the GPU does not read a table before it is bound.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast(), words.len()) };
+        self.note_written(0, words.len() * 4);
     }
 }
 

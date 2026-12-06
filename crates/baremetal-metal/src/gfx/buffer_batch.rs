@@ -112,6 +112,10 @@ impl Metal {
                 (w + written, s + same, n + null)
             })
         });
+        // `HEAP_COPIES`: the queues' copies take these writes at their next submissions.
+        for &(index, ..) in &writes {
+            heap.note_write(index);
+        }
         self.count(|c| c.entry_writes += written);
         if heap.trace_mirrors {
             frame_time::count(Metric::EntrySame, entries.len() as u64 - written);

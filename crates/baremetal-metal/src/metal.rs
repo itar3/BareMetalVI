@@ -26,6 +26,9 @@ pub struct Metal {
     /// buffers only after the earlier work whose resources they may conflict with (fences and a
     /// shared event per submission), instead of one chain through every earlier one.
     pub(crate) dependency_sync: bool,
+    /// `HEAP_COPIES`: the queue whose work is being prepared or encoded ([`crate::gfx::queue_key`]):
+    /// the copy of each descriptor heap that work reads.
+    pub(crate) heap_queue: std::cell::Cell<usize>,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
@@ -597,6 +600,7 @@ impl Metal {
             residency_sets,
             pool_sets,
             dependency_sync: baremetal_core::env_on("BAREMETAL_NATIVE_DEPENDENCY_SYNC"),
+            heap_queue: Default::default(),
             pool_set: Default::default(),
             counts: Default::default(),
             archive: Default::default(),

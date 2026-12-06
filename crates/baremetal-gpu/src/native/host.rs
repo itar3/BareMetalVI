@@ -446,6 +446,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Host-memory allocations whose `Memory::drop` arrived while overlapping `own_buffer` wraps
     /// were still live in Metal. Declared last so all host-held buffers, caches, and heaps drop
     /// before [`HeldMemories::drop`] frees any backing memory.
+    /// `HEAP_COPIES`: the queue whose work is being prepared (its key: the queue's address), and the
+    /// side-table copies that work reads (heap, which), brought up to date when it is submitted.
+    side_queue: std::cell::Cell<usize>,
+    sides_used: RefCell<Vec<(Rc<NativeHeap<B>>, usize)>>,
     #[cfg(target_os = "macos")]
     held_memory: RefCell<HeldMemories>,
 }
@@ -985,6 +989,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             held_memory: RefCell::default(),
             #[cfg(target_os = "macos")]
             texture_gpu_writes: RefCell::default(),
+            side_queue: Default::default(),
+            sides_used: RefCell::default(),
         }
     }
 
@@ -2680,6 +2686,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             table_words: Default::default(),
             strides: Default::default(),
             addresses: Default::default(),
+            side_copies: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
@@ -4479,6 +4486,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 };
                 let pages = self.view_strides(&heap)?;
+                let pages = self.queue_side(&heap, 0, &pages)?;
                 let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
                 p.bufs.push(pages.buf.clone());
                 args = args.address(gpu);
@@ -4891,6 +4899,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (None, None) => self.host_heap()?,
         };
         let table = self.view_addresses(&heap)?;
+        let table = self.queue_side(&heap, 1, &table)?;
         let gpu = self.backend.gpu_address(&table.buf, table.ptr());
         p.bufs.push(table.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
@@ -4951,6 +4960,77 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(pages)
     }
 
+    /// `HEAP_COPIES`: the copy of `heap`'s side table `which` (0 the view strides, 1 the view addresses,
+    /// `master`) the work of the queue being prepared reads: made from `master` as it is at its first use,
+    /// then brought up to date at each submission of the queue ([`Self::update_side_copies`]).
+    fn queue_side(&self, heap: &Rc<NativeHeap<B>>, which: usize, master: &Rc<Pages<B>>) -> Result<Rc<Pages<B>>, String> {
+        #[cfg(target_os = "macos")]
+        if baremetal_metal::gfx::heap_copies_on() {
+            let queue = self.side_queue.get();
+            let mut copies = heap.side_copies.borrow_mut();
+            // A copy of a table the heap no longer has goes (the table was made again).
+            copies.retain(|c| !(c.queue == queue && c.which == which && !Rc::ptr_eq(&c.master, master)));
+            let found = copies.iter().find(|c| c.queue == queue && c.which == which).map(|c| c.pages.clone());
+            let pages = match found {
+                Some(pages) => pages,
+                None => {
+                    master.count_writes();
+                    let pages = Rc::new(Pages::new(&self.backend, master.len())?);
+                    // SAFETY: both are at least `master.len()` bytes of host memory; no work reads the
+                    // new copy yet.
+                    unsafe { std::ptr::copy_nonoverlapping(master.ptr(), pages.ptr(), master.len()) };
+                    copies.push(super::addr::SideCopy { queue, which, master: master.clone(), pages: pages.clone(), synced: master.writes() });
+                    pages
+                }
+            };
+            drop(copies);
+            let mut used = self.sides_used.borrow_mut();
+            if !used.iter().any(|(h, w)| Rc::ptr_eq(h, heap) && *w == which) {
+                used.push((heap.clone(), which));
+            }
+            return Ok(pages);
+        }
+        let _ = (heap, which);
+        Ok(master.clone())
+    }
+
+    /// `HEAP_COPIES`: the side-table copies the submission's work reads take the writes made since the
+    /// queue's last submission: staged now (kept in `keep`) and copied on the GPU by the blits this
+    /// returns, which run first in the submission, after the queue's earlier work.
+    #[allow(clippy::type_complexity)]
+    fn update_side_copies(&self, keep: &mut Vec<(Rc<Pages<B>>, Rc<Pages<B>>, Vec<(usize, usize, usize)>)>) -> Result<(), String> {
+        let queue = self.side_queue.get();
+        for (heap, which) in std::mem::take(&mut *self.sides_used.borrow_mut()) {
+            let master = if which == 0 { heap.strides.borrow().clone() } else { heap.addresses.borrow().clone() };
+            let Some(master) = master else { continue };
+            let mut copies = heap.side_copies.borrow_mut();
+            let Some(copy) = copies.iter_mut().find(|c| c.queue == queue && c.which == which && Rc::ptr_eq(&c.master, &master)) else {
+                continue;
+            };
+            let now = master.writes();
+            if copy.synced == now {
+                continue;
+            }
+            let runs = master.written_since(copy.synced);
+            let total: usize = runs.iter().map(|r| r.1).sum();
+            copy.synced = now;
+            if total == 0 {
+                continue;
+            }
+            let staging = Rc::new(Pages::new(&self.backend, total)?);
+            let mut ranges = Vec::with_capacity(runs.len());
+            let mut at = 0;
+            for (off, len) in runs {
+                // SAFETY: inside both buffers; host memory written only on this thread.
+                unsafe { std::ptr::copy_nonoverlapping(master.ptr().add(off), staging.ptr().add(at), len) };
+                ranges.push((at, off, len));
+                at += len;
+            }
+            keep.push((staging, copy.pages.clone(), ranges));
+        }
+        Ok(())
+    }
+
     /// A resource heap of the host's own, for work that needs the view pairs and has no heap.
     fn host_heap(&self) -> Result<Rc<NativeHeap<B>>, String> {
         if let Some(h) = &self.contract.borrow().heap {
@@ -4967,6 +5047,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             table_words: Default::default(),
             strides: Default::default(),
             addresses: Default::default(),
+            side_copies: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
@@ -6028,6 +6109,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
+        // `HEAP_COPIES`: what this submission's work reads is this queue's copies.
+        self.backend.begin_submission(queue);
+        self.side_queue.set(queue as *const B::Queue as usize);
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
         self.pay_held_fills();
@@ -6378,6 +6462,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let depth = request.depth.and_then(|at| self.ambient_image(root, at, false));
             Some(AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true })
         }).collect();
+        // `HEAP_COPIES`: the side-table copies' staged writes, declared before the passes that copy them.
+        #[allow(clippy::type_complexity)]
+        let mut side_writes: Vec<(Rc<Pages<B>>, Rc<Pages<B>>, Vec<(usize, usize, usize)>)> = Vec::new();
         let mut passes: Vec<Pass<'_, B>> = vec![];
         for (n, g) in groups.iter().enumerate() {
             let first = match g {
@@ -6595,6 +6682,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
+        // `HEAP_COPIES`: the side-table copies take this submission's writes first.
+        self.update_side_copies(&mut side_writes)?;
+        if !side_writes.is_empty() {
+            let mut ops = Vec::new();
+            for (staging, copy, ranges) in &side_writes {
+                for &(from, to, len) in ranges {
+                    // SAFETY: inside both buffers (staged above, the copy as long as its master).
+                    let (src, dst) = unsafe { (staging.ptr().add(from).cast_const(), copy.ptr().add(to).cast_const()) };
+                    ops.push(BlitOp::Copy { src: (&*staging.buf, src), dst: (&*copy.buf, dst), len });
+                }
+            }
+            passes.insert(0, Pass::Blit(ops));
+        }
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {

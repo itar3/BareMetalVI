@@ -301,6 +301,8 @@ super::switches! {
         "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
+    HEAP_COPIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: shaders read descriptor heaps and their side tables where the host writes them, so work already committed can read a later entry (one-frame black or wrong textures; expires 7 days after merge)";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     HOLD_UNTIL_FENCE: Bool = "off", Gpu, Experimental, OnlyOne,

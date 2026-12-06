@@ -2123,8 +2123,11 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
-    assert_eq!(p.root.0, (table.ptr() as u64).to_le_bytes());
-    assert!(Rc::ptr_eq(&p.bufs[0], &table.buf), "the submission retains the address table");
+    // `HEAP_COPIES`: the submission reads its queue's copy of the table, which takes the table's
+    // writes when it is submitted; the host writes the table itself.
+    let bound = bound_side_table(&heap, &table);
+    assert_eq!(p.root.0, (bound.ptr() as u64).to_le_bytes());
+    assert!(Rc::ptr_eq(&p.bufs[0], &bound.buf), "the submission retains the copy of the address table");
     // SAFETY: the table owns two 32-byte entries and no backend work reads or writes it.
     let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 16).to_vec() };
     // #545's entries: the texture's address (placed at 0) and texture bit, size and array fields;
@@ -2213,7 +2216,7 @@ fn view_addresses_never_dereference_native_resource_keys() {
                 crate::descriptor::record(start, view.clone());
                 let prepared = h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
                 let table = heap.addresses.borrow().as_ref().unwrap().clone();
-                assert_eq!(prepared.root.0, (table.ptr() as u64).to_le_bytes());
+                assert_eq!(prepared.root.0, (bound_side_table(&heap, &table).ptr() as u64).to_le_bytes());
                 // SAFETY: the CPU backend owns eight initialized dwords; no GPU work is run.
                 let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
                 assert_eq!(words(), [0; 8], "an opaque key has no Resource description");
@@ -4517,3 +4520,18 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
     assert_eq!(prepared_again.root.0, (second.base as u64).to_le_bytes());
     assert!(!Rc::ptr_eq(&prepared.bufs[0], &prepared_again.bufs[0]));
 }
+
+/// The table a submission binds for heap side table `master`: with `HEAP_COPIES`, the copy of it the
+/// queue being prepared reads; else the table itself.
+fn bound_side_table<B: baremetal_backend::resources::GraphicsBackend>(
+    heap: &NativeHeap<B>,
+    master: &Rc<super::addr::Pages<B>>,
+) -> Rc<super::addr::Pages<B>> {
+    if !baremetal_metal::gfx::heap_copies_on() {
+        return master.clone();
+    }
+    let copies = heap.side_copies.borrow();
+    let copy = copies.iter().find(|c| Rc::ptr_eq(&c.master, master)).expect("a copy of the side table");
+    copy.pages.clone()
+}
+
