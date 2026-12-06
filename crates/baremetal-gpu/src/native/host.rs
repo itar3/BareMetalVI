@@ -3806,6 +3806,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
                     self.unordered.borrow_mut().insert(resource);
+                    // `UAV_VIEWS_GPU_WRITTEN`: a texture shown for unordered access is the GPU's from now on.
+                    // A shader that indexes the heap itself, or a pixel shader, may write it, which
+                    // `note_written` (the bound tables of prepared dispatches) does not see; filled again
+                    // from title memory (which the GPU's writes never reach) whenever the scanner saw that
+                    // memory change, what such a shader wrote was replaced by stale bytes (in the cell, a
+                    // dozen such textures every ~15 frames: screen-space buffers, 1x1 reductions). Its first
+                    // upload still comes from title memory.
+                    if uav_views_gpu_written() {
+                        self.gpu_written.borrow_mut().insert(resource);
+                    }
                 }
                 let format = format.or_else(|| info_format(resource));
                 // A view with an explicit dimension, slice range or component mapping but no mip
@@ -7291,4 +7301,10 @@ pub(super) mod mirror_tests;
 fn mirror_ranges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_RANGES").as_deref() == Ok("1"))
+}
+
+/// `UAV_VIEWS_GPU_WRITTEN` (on unless 0).
+fn uav_views_gpu_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::UAV_VIEWS_GPU_WRITTEN.on())
 }

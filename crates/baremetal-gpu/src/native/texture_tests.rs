@@ -1016,6 +1016,42 @@ fn memory_read_for_a_texture_a_copy_writes_meanwhile_is_dropped() {
     });
 }
 
+/// A texture shown through an unordered access view is the GPU's from then on (`UAV_VIEWS_GPU_WRITTEN`): a
+/// shader that indexes the heap itself, or a pixel shader, may write it, which the bound-table check does not
+/// see. After its first upload, a change of its title memory is not read for it again: that replaced what such
+/// a shader wrote with stale bytes.
+#[test]
+fn a_texture_shown_for_unordered_access_is_not_filled_from_title_memory_again() {
+    let Some(pool) = pool(9190, 8) else { return };
+    // Allowed unordered access (flag 4), as a texture a shader writes is.
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::LINEAR.0, 4);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![7u8; info.size]);
+    let slots = [0u32; 8];
+    let handle = slots.as_ptr() as u64;
+    // Recorded outside the title's lock, which recording a descriptor takes: a 2D view (dimension 4) of level 0.
+    let uav = [28, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+    crate::descriptor::create_uav(std::ptr::null(), res, std::ptr::null(), &uav, handle);
+    with_title(|t| {
+        assert!(t.realize(key));
+        // Its first upload, from title memory.
+        let prepared = crate::native::textures::prepare(&t.jobs(vec![key]));
+        t.sync_apply(prepared);
+        assert_eq!(t.uploads_of(key), 1);
+        let heap = t.host.heap(HeapKind::Resource, handle, 1).unwrap();
+        assert_eq!(t.host.mirror(handle), Ok(true));
+        assert!(t.host.ever_unordered(key));
+        // What a submission does with the textures its work may write.
+        for k in t.host.take_gpu_written() {
+            t.gpu_written(k);
+        }
+        pool.write(0, &vec![8u8; info.size]);
+        assert!(t.jobs(vec![key]).is_empty(), "its title memory is not read for it again");
+        drop(heap);
+    });
+}
+
 /// A texture just uploaded is not read whole again until its memory changes: neither its first
 /// probe as a hot texture nor the scanner's next round reports what the submission read.
 #[test]
