@@ -5079,11 +5079,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(pages) => pages,
                 None => {
                     master.count_writes();
-                    let pages = Rc::new(Pages::new(&self.backend, master.len())?);
-                    // SAFETY: both are at least `master.len()` bytes of host memory; no work reads the
-                    // new copy yet.
-                    unsafe { std::ptr::copy_nonoverlapping(master.ptr(), pages.ptr(), master.len()) };
-                    copies.push(super::addr::SideCopy { queue, which, master: master.clone(), pages: pages.clone(), synced: master.writes() });
+                    let (pages, live) = self.side_copy(heap, which, master)?;
+                    copies.push(super::addr::SideCopy { queue, which, master: master.clone(), pages: pages.clone(), synced: master.writes(), live });
                     pages
                 }
             };
@@ -5096,6 +5093,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let _ = (heap, which);
         Ok(master.clone())
+    }
+
+    /// `HEAP_COPIES`: a new queue copy of `heap`'s side table `which`, and the byte ranges of it that
+    /// are the table's own pages (`HEAP_LIVE_RANGE`: those of the title's per-frame ring, read as
+    /// they are when the work runs, as the entries are; see `baremetal_metal::live_pages`).
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::type_complexity)]
+    fn side_copy(&self, heap: &NativeHeap<B>, which: usize, master: &Pages<B>) -> Result<(Rc<Pages<B>>, Vec<(usize, usize)>), String> {
+        if let Some((first, end)) = baremetal_metal::gfx::heap_live_range()
+            && heap.kind == HeapKind::Resource
+            && first < heap.count
+        {
+            let share = side_live_ranges(which, first, end.min(heap.count));
+            // SAFETY: the table is `master.len()` bytes of host memory, mapped while `master` lives.
+            if let Some((buf, ptr, live)) = unsafe { self.backend.shared_copy(master.ptr(), master.len(), &share) } {
+                return Ok((Rc::new(Pages::from_wrapped(buf, ptr, master.len())), live));
+            }
+        }
+        let pages = Rc::new(Pages::new(&self.backend, master.len())?);
+        // SAFETY: both are at least `master.len()` bytes of host memory; no work reads the new copy yet.
+        unsafe { std::ptr::copy_nonoverlapping(master.ptr(), pages.ptr(), master.len()) };
+        Ok((pages, Vec::new()))
     }
 
     /// `HEAP_COPIES`: the side-table copies the submission's work reads take the writes made since the
@@ -5115,7 +5134,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if copy.synced == now {
                 continue;
             }
-            let runs = master.written_since(copy.synced);
+            // `HEAP_LIVE_RANGE`: the pages shared are the table itself.
+            let (runs, _) = baremetal_backend::shared_pages::clip_runs(master.written_since(copy.synced), &copy.live);
             let total: usize = runs.iter().map(|r| r.1).sum();
             copy.synced = now;
             if total == 0 {
@@ -7441,6 +7461,19 @@ fn heap_eager_on() -> bool {
 fn heap_eager_entries() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| baremetal_core::switches::HEAP_EAGER_ENTRIES.var().ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 18))
+}
+
+/// `HEAP_LIVE_RANGE`: the byte ranges of side table `which` that hold entries `first..end`: for 0
+/// the view strides and, `HEAP_VIEWS` words on, the image words (a word each); for 1 the view
+/// addresses (32 bytes each).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn side_live_ranges(which: usize, first: usize, end: usize) -> Vec<(usize, usize)> {
+    if which == 0 {
+        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+        vec![(4 * first, 4 * end), (4 * (views + first), 4 * (views + end))]
+    } else {
+        vec![(32 * first, 32 * end)]
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

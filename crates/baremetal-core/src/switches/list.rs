@@ -307,6 +307,8 @@ super::switches! {
         "0: queue copies keep index-read heap entries as last mirrored, a frame old (lighting dips; expires 7 days after merge)";
     HEAP_EAGER_ENTRIES: Int = "262144", Gpu, Experimental, Value,
         "Resource-heap entries, from the start, that HEAP_EAGER keeps current: the title reads its index-read descriptors there";
+    HEAP_LIVE_RANGE: String = "327680-1245184", Gpu, Experimental, Value,
+        "<first>-<end>: resource-heap entries queue copies share with the heap: the title's per-frame ring (0: none; lamps dip)", requires HEAP_COPIES;
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     HOLD_UNTIL_FENCE: Bool = "off", Gpu, Experimental, OnlyOne,

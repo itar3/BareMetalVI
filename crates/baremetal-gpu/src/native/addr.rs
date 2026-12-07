@@ -440,6 +440,8 @@ pub struct SideCopy<B: ComputeBackend> {
     pub master: Rc<Pages<B>>,
     pub pages: Rc<Pages<B>>,
     pub synced: u64,
+    /// `HEAP_LIVE_RANGE`: the byte ranges of the copy that are the table's own pages, never staged.
+    pub live: Vec<(usize, usize)>,
 }
 
 
@@ -455,6 +457,11 @@ impl<B: ComputeBackend> Pages<B> {
             page_writes: Default::default(),
             writes: Default::default(),
         })
+    }
+
+    /// A table of `len` bytes at `ptr`, which `buf` holds ([`ComputeBackend::shared_copy`]).
+    pub fn from_wrapped(buf: B::Buffer, ptr: *mut u8, len: usize) -> Pages<B> {
+        Pages { buf: Rc::new(buf), ptr, len, page_writes: Default::default(), writes: Default::default() }
     }
 
     pub fn ptr(&self) -> *mut u8 { self.ptr }

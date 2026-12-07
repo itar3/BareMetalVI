@@ -4591,3 +4591,12 @@ fn an_entry_read_by_index_takes_the_record_written_before_the_submission() {
     // SAFETY: the mapping made above, which nothing else names.
     assert_eq!(unsafe { munmap(memory, LEN) }, 0);
 }
+
+/// `HEAP_LIVE_RANGE`: the side tables share the bytes of the live range's entries: the strides and
+/// the image words of the view table, the addresses of the address table.
+#[test]
+fn the_side_tables_share_the_bytes_of_the_live_entries() {
+    let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+    assert_eq!(super::side_live_ranges(0, 10, 20), vec![(40, 80), (4 * (views + 10), 4 * (views + 20))]);
+    assert_eq!(super::side_live_ranges(1, 10, 20), vec![(320, 640)]);
+}

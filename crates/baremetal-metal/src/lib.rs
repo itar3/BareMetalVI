@@ -22,6 +22,8 @@ pub mod self_sample;
 #[cfg(target_os = "macos")]
 pub mod gfx;
 #[cfg(target_os = "macos")]
+pub mod live_pages;
+#[cfg(target_os = "macos")]
 pub mod mem;
 #[cfg(target_os = "macos")]
 pub mod metal;

@@ -8,3 +8,6 @@ pub mod dxil;
 pub mod resources;
 #[cfg(test)]
 mod resources_tests;
+pub mod shared_pages;
+#[cfg(test)]
+mod shared_pages_tests;

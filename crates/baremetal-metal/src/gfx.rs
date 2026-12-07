@@ -9397,6 +9397,95 @@ mod heap_set_tests {
         assert_eq!(read(32), second, "the dispatch committed after the write read the new entry");
     }
 
+    /// `HEAP_LIVE_RANGE`: an entry of the live range is read as it is when the work runs (the
+    /// title's per-frame ring, which it rewrites for the work it is about to submit), while the
+    /// others are read as the work was committed with them.
+    #[test]
+    fn queued_work_reads_the_live_range_as_it_runs() {
+        use objc2_foundation::NSString;
+        if !heap_copies_on() {
+            eprintln!("skipped: HEAP_COPIES=0");
+            return;
+        }
+        let m = Metal::new().unwrap();
+        // Entries 16384..49152: bytes 393216..1179648, whole pages.
+        m.heap_live.set(Some((16384, 49152)));
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct Entry { ulong words[3]; };
+            kernel void copy_entries(device const Entry* heap [[buffer(0)]], constant ulong* root [[buffer(2)]]) {
+                device ulong* out = (device ulong*)root[0];
+                for (uint i = 0; i < 3; i++) { out[i] = heap[0].words[i]; out[3 + i] = heap[32768].words[i]; }
+            }
+        "#,
+                ),
+                None,
+            )
+            .expect("compile the entry copy");
+        let function = library.newFunctionWithName(&NSString::from_str("copy_entries")).unwrap();
+        let pipeline = crate::metal::Pipeline(m.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), None);
+        let heap = m.create_heap(HeapKind::Resource, 65536).unwrap();
+        assert!(
+            (heap.buf().contents().as_ptr() as usize).is_multiple_of(baremetal_backend::shared_pages::PAGE),
+            "a large heap's entries start on a page boundary"
+        );
+        let (a, a_at) = m.host_buffer(256).unwrap();
+        let (b, b_at) = m.host_buffer(256).unwrap();
+        let (out, out_at) = m.host_buffer(128).unwrap();
+        // SAFETY: inside the heap; read on this thread, which writes it.
+        let entry = |heap: &Heap, i: usize| unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(i).read_volatile() };
+        m.write_buffer(&heap, 0, &a, a_at, 256);
+        m.write_buffer(&heap, 32768, &a, a_at, 256);
+        let first = entry(&heap, 0);
+        let q = m.create_queue().unwrap();
+        let (gate, done) = (m.create_fence(0).unwrap(), m.create_fence(0).unwrap());
+        let dispatch = |at: usize| baremetal_backend::backend::Dispatch {
+            pipeline: &pipeline,
+            // SAFETY: inside `out`.
+            root: RootArgs(Vec::new()).address(m.gpu_address(&out, unsafe { out_at.add(at) })),
+            resources: vec![&out],
+            heaps: Heaps { resource: Some(&heap), sampler: None },
+            heap_access: HeapAccess { all_stages: baremetal_backend::backend::STAGE_FIRST, all_writes: false, ranges: &[] },
+            groups: [1, 1, 1],
+            threads_per_group: [1, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: false,
+        };
+        let held = [dispatch(0)];
+        m.submit_passes(&q, &PassSubmission { waits: &[(&gate, 1)], passes: &[Pass::Compute(&held)], signals: &[] }).unwrap();
+        // While that dispatch waits on the GPU, both entries are written in place to name another buffer.
+        m.write_buffer(&heap, 0, &b, b_at, 256);
+        m.write_buffer(&heap, 32768, &b, b_at, 256);
+        let second = entry(&heap, 0);
+        assert_ne!(first, second);
+        assert_eq!(entry(&heap, 32768), second);
+        let after = [dispatch(64)];
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[Pass::Compute(&after)], signals: &[(&done, 1)] }).unwrap();
+        m.signal(&gate, 1);
+        assert!(m.wait(&done, 1, 10_000), "GPU did not finish");
+        // SAFETY: inside `out`, written by the finished work.
+        let read = |at: usize| unsafe { out_at.add(at).cast::<[u64; 3]>().read_volatile() };
+        assert_eq!(read(0), first, "an entry outside the live range: as the work was committed with it");
+        assert_eq!(read(24), second, "an entry of the live range: as it is when the work runs");
+        assert_eq!((read(64), read(88)), (second, second), "the work committed after the writes reads both new");
+    }
+
+    #[test]
+    fn the_live_range_is_first_dash_end() {
+        assert_eq!(parse_live_range("327680-1245184"), Some((327680, 1245184)));
+        assert_eq!(parse_live_range(" 1 - 2 "), Some((1, 2)));
+        assert_eq!(parse_live_range("0"), None);
+        assert_eq!(parse_live_range("5-5"), None);
+        assert_eq!(parse_live_range("9-3"), None);
+        assert_eq!(parse_live_range("a-b"), None);
+    }
+
     #[test]
     fn each_command_buffer_attaches_each_heap_once_and_commits_later_changes() {
         let m = Metal::new().unwrap().with_heap_sets();
@@ -10332,6 +10421,8 @@ pub(crate) struct HeapCopy {
     queue: usize,
     buf: Retained<ProtocolObject<dyn MTLBuffer>>,
     synced: u64,
+    /// `HEAP_LIVE_RANGE`: the byte ranges of the copy that are the entries' own pages, never staged.
+    live: Vec<(usize, usize)>,
 }
 
 /// The bytes of entries whose writes are counted together: a copy takes the pages written since it
@@ -10342,6 +10433,90 @@ const COPY_PAGE: usize = 1 << 14;
 pub fn heap_copies_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| baremetal_core::switches::HEAP_COPIES.on())
+}
+
+/// `HEAP_LIVE_RANGE`: the resource-heap entries `first..end` whose part of each queue copy is the
+/// entries' own pages, read as they are when the work runs ([`crate::live_pages`]): the title's
+/// per-frame ring. None when it is 0 or empty (or not `<first>-<end>`, with a warning).
+pub fn heap_live_range() -> Option<(usize, usize)> {
+    static RANGE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let switch = &baremetal_core::switches::HEAP_LIVE_RANGE;
+        let raw = switch.var().unwrap_or_else(|_| switch.default.to_owned());
+        let range = parse_live_range(&raw);
+        if range.is_none() && !matches!(raw.trim(), "" | "0" | "off") {
+            tracing::warn!(value = raw, "HEAP_LIVE_RANGE is not <first>-<end>: queue copies share no entries");
+        }
+        range
+    })
+}
+
+/// `<first>-<end>` (decimal entries, `first < end`).
+fn parse_live_range(raw: &str) -> Option<(usize, usize)> {
+    let (a, b) = raw.trim().split_once('-')?;
+    let (a, b): (usize, usize) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (a < b).then_some((a, b))
+}
+
+/// `pages` as a buffer with `options`; its memory is unmapped when Metal lets the buffer go. None
+/// when Metal refuses it (the memory is unmapped then too).
+pub(crate) fn wrap_shared(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    pages: crate::live_pages::SharedPages,
+    options: MTLResourceOptions,
+) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+    let (base, size) = (pages.base.as_ptr() as usize, pages.size);
+    // Wait-free: Metal may call it on a thread of its own.
+    let unmap = block2::RcBlock::new(move |_: NonNull<std::ffi::c_void>, _: usize| {
+        // SAFETY: the region this buffer wrapped, which nothing reads once Metal let the buffer go.
+        unsafe { crate::live_pages::free(base, size) };
+    });
+    // SAFETY: `base..base+size` is mapped, and stays mapped until the deallocator unmaps it.
+    let buf = unsafe { dev.newBufferWithBytesNoCopy_length_options_deallocator(pages.base.cast(), size, options, Some(&unmap)) };
+    if buf.is_none() {
+        tracing::warn!(size, "HEAP_LIVE_RANGE: Metal refused a copy's memory; a plain copy");
+        // SAFETY: Metal did not take the region.
+        unsafe { crate::live_pages::free(base, size) };
+    }
+    buf
+}
+
+/// `HEAP_LIVE_RANGE`: entry bytes the queue copies took since the last line, read live (shared) and
+/// staged; a line a minute. A warning when for five minutes in a row many were staged and few read
+/// live: the title's per-frame ring may lie outside the range (lamps dark for a frame again; see
+/// docs/switches/BAREMETAL_HEAP_LIVE_RANGE.md).
+fn note_copy_bytes(live: usize, staged: usize) {
+    struct Minute {
+        since: Option<std::time::Instant>,
+        live: u64,
+        staged: u64,
+        odd: u32,
+        warned: bool,
+    }
+    static MINUTE: std::sync::Mutex<Minute> = std::sync::Mutex::new(Minute { since: None, live: 0, staged: 0, odd: 0, warned: false });
+    let mut m = MINUTE.lock().unwrap_or_else(|e| e.into_inner());
+    m.live += live as u64;
+    m.staged += staged as u64;
+    let now = std::time::Instant::now();
+    let since = *m.since.get_or_insert(now);
+    if now.duration_since(since) < std::time::Duration::from_secs(60) {
+        return;
+    }
+    let (live_mb, staged_mb) = (m.live >> 20, m.staged >> 20);
+    tracing::info!(live_mb, staged_mb, "heap copies: entry bytes rewritten in the last minute, read live (HEAP_LIVE_RANGE) and staged");
+    let odd = heap_live_range().is_some() && staged_mb >= 64 && m.live * 16 < m.staged;
+    m.odd = if odd { m.odd + 1 } else { 0 };
+    if m.odd >= 5 && !m.warned {
+        m.warned = true;
+        tracing::warn!(
+            live_mb,
+            staged_mb,
+            "heap copies: for five minutes few rewritten entries were in HEAP_LIVE_RANGE: the title's per-frame ring may lie elsewhere (lamps dark for a frame)"
+        );
+    }
+    m.since = Some(now);
+    m.live = 0;
+    m.staged = 0;
 }
 
 /// A queue's key for its copies: its command queue object.
@@ -10421,19 +10596,25 @@ impl Metal {
             return c.buf.clone();
         }
         let len = heap.count * ENTRY;
-        let Some(buf) = self
-            .dev
-            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeTracked)
-        else {
-            tracing::error!(len, "no copy of a descriptor heap for a queue: its work reads the entries in place");
-            return heap.buf().clone();
+        let (buf, live) = match self.shared_heap_copy(heap, len) {
+            Some(shared) => shared,
+            None => {
+                let Some(buf) = self
+                    .dev
+                    .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeTracked)
+                else {
+                    tracing::error!(len, "no copy of a descriptor heap for a queue: its work reads the entries in place");
+                    return heap.buf().clone();
+                };
+                // SAFETY: both are `len` bytes; no work reads the new copy yet, and the entries are
+                // written only on this thread.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(heap.buf().contents().as_ptr().cast::<u8>(), buf.contents().as_ptr().cast::<u8>(), len);
+                }
+                (buf, Vec::new())
+            }
         };
-        // SAFETY: both are `len` bytes; no work reads the new copy yet, and the entries are written
-        // only on this thread.
-        unsafe {
-            std::ptr::copy_nonoverlapping(heap.buf().contents().as_ptr().cast::<u8>(), buf.contents().as_ptr().cast::<u8>(), len);
-        }
-        heap.copies.borrow_mut().push(HeapCopy { queue: key, buf: buf.clone(), synced: heap.writes.get() });
+        heap.copies.borrow_mut().push(HeapCopy { queue: key, buf: buf.clone(), synced: heap.writes.get(), live });
         // Resident as the entries are: in the heap's set, which holds the entries' own buffer and is
         // given to every command buffer that uses the heap (a binding alone does not keep it resident
         // for work encoded through an indirect command buffer).
@@ -10444,6 +10625,21 @@ impl Metal {
             heap.publish_set(set);
         }
         buf
+    }
+
+    /// `HEAP_LIVE_RANGE`: a copy of `heap`'s `len` bytes of entries whose live range is the entries'
+    /// own pages, and the byte ranges that are; None for a heap the range misses (a plain copy).
+    fn shared_heap_copy(&self, heap: &Heap, len: usize) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, Vec<(usize, usize)>)> {
+        let (first, end) = self.heap_live.get()?;
+        if heap.kind != HeapKind::Resource || first >= heap.count {
+            return None;
+        }
+        let share = [(first * ENTRY, end.min(heap.count) * ENTRY)];
+        // SAFETY: the entries' buffer is `len` bytes of this process's memory.
+        let pages = unsafe { crate::live_pages::SharedPages::new(heap.buf().contents().as_ptr().cast::<u8>(), len, &share) }?;
+        let live = pages.shared.clone();
+        let buf = wrap_shared(&self.dev, pages, MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeTracked)?;
+        Some((buf, live))
     }
 
     /// Before `passes` run on the queue being encoded (after its earlier work, waited for by the
@@ -10477,8 +10673,10 @@ impl Metal {
             if copy.synced == now {
                 continue;
             }
-            let runs = h.written_since(copy.synced);
+            // `HEAP_LIVE_RANGE`: the pages shared are the entries themselves.
+            let (runs, live) = baremetal_backend::shared_pages::clip_runs(h.written_since(copy.synced), &copy.live);
             let total: usize = runs.iter().map(|r| r.1).sum();
+            note_copy_bytes(live, total);
             if total == 0 {
                 copy.synced = now;
                 continue;

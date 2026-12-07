@@ -29,6 +29,8 @@ pub struct Metal {
     /// `HEAP_COPIES`: the queue whose work is being prepared or encoded ([`crate::gfx::queue_key`]):
     /// the copy of each descriptor heap that work reads.
     pub(crate) heap_queue: std::cell::Cell<usize>,
+    /// `HEAP_LIVE_RANGE` ([`crate::gfx::heap_live_range`]; tests set their own).
+    pub(crate) heap_live: std::cell::Cell<Option<(usize, usize)>>,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
@@ -601,6 +603,7 @@ impl Metal {
             pool_sets,
             dependency_sync: baremetal_core::env_on("BAREMETAL_NATIVE_DEPENDENCY_SYNC"),
             heap_queue: Default::default(),
+            heap_live: std::cell::Cell::new(crate::gfx::heap_live_range()),
             pool_set: Default::default(),
             counts: Default::default(),
             archive: Default::default(),
@@ -1192,6 +1195,23 @@ impl ComputeBackend for Metal {
             views: Default::default(),
         };
         Ok((buffer, base))
+    }
+
+    unsafe fn shared_copy(&self, master: *const u8, len: usize, share: &[(usize, usize)]) -> Option<(Buffer, *mut u8, Vec<(usize, usize)>)> {
+        // SAFETY: the caller's contract: `master..master+len` is mapped memory of this process.
+        let pages = unsafe { crate::live_pages::SharedPages::new(master, len, share) }?;
+        let (base, shared) = (pages.base.as_ptr(), pages.shared.clone());
+        let buf = crate::gfx::wrap_shared(&self.dev, pages, MTLResourceOptions::StorageModeShared)?;
+        let buffer = Buffer {
+            buf,
+            base,
+            pool: false,
+            title: false,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        };
+        Some((buffer, base, shared))
     }
 
     fn make_resident(&self, queue: &Queue, buffers: &[&Buffer]) -> Result<(), String> {

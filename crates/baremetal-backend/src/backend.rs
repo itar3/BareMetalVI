@@ -229,6 +229,18 @@ pub trait ComputeBackend {
     /// while the caller or work submitted with it holds it: memory the GPU reads after the
     /// caller let go (a page table that was replaced) must not be the caller's to free.
     fn host_buffer(&self, len: usize) -> Result<(Self::Buffer, *mut u8), String>;
+    /// `HEAP_LIVE_RANGE`: a buffer of the host's own holding a copy of `master`'s `len` bytes whose
+    /// `share` byte ranges, rounded inward to whole pages ([`crate::shared_pages::whole_pages`]), are
+    /// `master`'s own pages (a write through either is read at once through the other); where the
+    /// CPU reaches it, and the ranges shared. None where the backend cannot share pages or no range
+    /// covers a whole page: the caller copies it whole. The memory lives as [`Self::host_buffer`]'s.
+    ///
+    /// # Safety
+    /// `master..master+len` is host memory of this process, mapped at the call.
+    unsafe fn shared_copy(&self, master: *const u8, len: usize, share: &[(usize, usize)]) -> Option<(Self::Buffer, *mut u8, Vec<(usize, usize)>)> {
+        let _ = (master, len, share);
+        None
+    }
     /// Makes `buffers` resident for everything submitted to `queue` from now on, so that dispatches
     /// and draws need not name them one by one (Metal: an `MTLResidencySet` of the title's pools,
     /// made once, committed when a pool joins, added to each queue once). Idempotent; a buffer
