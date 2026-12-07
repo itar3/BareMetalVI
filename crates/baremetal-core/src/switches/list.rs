@@ -303,6 +303,10 @@ super::switches! {
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HEAP_COPIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: shaders read descriptor heaps and their side tables where the host writes them, so work already committed can read a later entry (one-frame black or wrong textures; expires 7 days after merge)";
+    HEAP_EAGER: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: queue copies keep index-read heap entries as last mirrored, a frame old (lighting dips; expires 7 days after merge)";
+    HEAP_EAGER_ENTRIES: Int = "262144", Gpu, Experimental, Value,
+        "Resource-heap entries, from the start, that HEAP_EAGER keeps current: the title reads its index-read descriptors there";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     HOLD_UNTIL_FENCE: Bool = "off", Gpu, Experimental, OnlyOne,

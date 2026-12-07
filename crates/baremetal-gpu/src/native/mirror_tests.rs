@@ -4535,3 +4535,59 @@ fn bound_side_table<B: baremetal_backend::resources::GraphicsBackend>(
     copy.pages.clone()
 }
 
+
+/// `HEAP_EAGER`: an entry no bound table reaches (a shader reads it by index) takes the record the
+/// title wrote before the next submission: at once in a region that changed lately, at the next
+/// full pass in a quiet one; what was there at the first look is left to the tables.
+#[test]
+fn an_entry_read_by_index_takes_the_record_written_before_the_submission() {
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+    const LEN: usize = 2 << 14;
+    // SAFETY: an anonymous private mapping (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON).
+    let memory = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x1002, -1, 0) };
+    assert!(!memory.is_null() && memory as isize != -1);
+    let start = memory as u64;
+    let mut h = NativeHost::new(Recording::default());
+    (h.dense_entries, h.record_loads, h.fast_buffers) = (true, true, true);
+    h.memory.mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
+    let heap = h.heap(HeapKind::Resource, start, LEN / 32).unwrap();
+    let write = |index: usize, n: u64| {
+        crate::descriptor::record(start + (index * 32) as u64, crate::descriptor::View::Constant(0x7000_0000 + n * 256, 256))
+    };
+    let look = |h: &NativeHost<Recording>, submissions: u64| {
+        h.submissions.set(h.submissions.get() + submissions);
+        h.prep_scope.set(h.prep_scope.get() + 1);
+        h.mirror_changed_records();
+    };
+    // The first look takes what is there as it is.
+    write(900, 9);
+    look(&h, 0);
+    assert!(!heap.heap.borrow().contains_key(&900));
+    // A record written into a quiet region is mirrored at the next full pass...
+    write(700, 1);
+    look(&h, 1);
+    assert!(!heap.heap.borrow().contains_key(&700));
+    look(&h, EAGER_FULL);
+    assert_eq!(heap.heap.borrow()[&700], (0x3000_0100, 256));
+    // ... and its region, changed lately, is read at every submission: a rewrite is taken at once.
+    write(700, 2);
+    look(&h, 1);
+    assert_eq!(heap.heap.borrow()[&700], (0x3000_0200, 256));
+    // What was there at the first look stays the tables' (it has not changed since).
+    look(&h, EAGER_FULL);
+    assert!(!heap.heap.borrow().contains_key(&900));
+    // A record naming memory not mapped yet is put off, then tried again: once mapped, the next
+    // pass shows it, the record unchanged.
+    crate::descriptor::record(start + 701 * 32, crate::descriptor::View::Constant(0x9000_0100, 256));
+    look(&h, 1);
+    assert_ne!(heap.heap.borrow().get(&701).map(|e| e.0), Some(0x4000_0100));
+    h.memory.mapped(0x9000_0000, 65536, &PoolInfo { id: 2, base: 0x4000_0000, len: 65536, memory_entry: None }, 0);
+    look(&h, 1);
+    assert_eq!(heap.heap.borrow()[&701], (0x4000_0100, 256));
+    h.drop_heap(start);
+    // SAFETY: the mapping made above, which nothing else names.
+    assert_eq!(unsafe { munmap(memory, LEN) }, 0);
+}

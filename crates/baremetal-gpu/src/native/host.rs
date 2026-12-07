@@ -298,6 +298,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     table_scope: Cell<Option<u64>>,
     /// The last id [`Self::table_scope`] gave.
     table_scopes: Cell<u64>,
+    /// `HEAP_EAGER`: per title resource heap (by start), the records [`Self::mirror_changed_records`]
+    /// last saw.
+    #[cfg(target_os = "macos")]
+    eager: RefCell<std::collections::HashMap<u64, EagerHeap>>,
     /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
     quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
     /// `BAREMETAL_ENTRY_CACHE`: what [`Self::mirror_quick`] keeps of a buffer view's resolution.
@@ -910,6 +914,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             prep_scope: Cell::new(0),
             table_scope: Cell::new(None),
             table_scopes: Cell::new(0),
+            #[cfg(target_os = "macos")]
+            eager: RefCell::default(),
             quick: RefCell::default(),
             entry_cache: RefCell::default(),
             entry_mode: Cell::new(match std::env::var("BAREMETAL_ENTRY_CACHE").as_deref() {
@@ -3338,6 +3344,94 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// over the heap's whole range in this preparation scope (one query a heap and scope instead
     /// of a kernel read a table). Otherwise records are read through the kernel, which cannot
     /// fault.
+    /// `HEAP_EAGER`: mirrors the entries of each title resource heap, among its first
+    /// `HEAP_EAGER_ENTRIES`, whose record changed since this last saw it. The title copies descriptor
+    /// records into its heaps with plain stores, so the host sees a record only when it reads it: a
+    /// submission's preparation mirrors what its bound tables reach, and an entry a shader reads by
+    /// index waited for a later preparation that reached it. In place, that later mirror still came
+    /// before the GPU ran the queued work; a queue copy (`HEAP_COPIES`), taken when the work is
+    /// encoded, kept the old entry: the tiled lighting read the last frame's views and the picture
+    /// lost its light for one frame. A region of [`EAGER_REGION`] entries changed in the last
+    /// [`EAGER_HOT`] submissions is read at every submission, every region every [`EAGER_FULL`].
+    /// The first look at a heap takes its records as they are (what the title wrote before is left
+    /// to the tables, as before). A changed record the host cannot mirror yet (a placed view not
+    /// made, memory not mapped) is tried again at the next [`EAGER_RETRY_PASSES`] passes: put off,
+    /// it would wait for a table again, which in the walk the lighting read before.
+    #[cfg(target_os = "macos")]
+    fn mirror_changed_records(&self) {
+        let now = self.submissions.get();
+        let heaps: Vec<Rc<NativeHeap<B>>> =
+            self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource).cloned().collect();
+        for heap in heaps {
+            if !self.records_readable(&heap) {
+                continue;
+            }
+            let count = heap.count.min(heap_eager_entries());
+            let step = Self::step(heap.kind);
+            let mut changed = Vec::new();
+            let mut retries: Vec<(usize, u32)> = Vec::new();
+            {
+                let mut eager = self.eager.borrow_mut();
+                let seen = eager.entry(heap.start).or_insert_with(|| EagerHeap::new(count));
+                if seen.records.len() != count {
+                    *seen = EagerHeap::new(count);
+                }
+                let first = seen.full_at.is_none();
+                let full = seen.full_at.is_none_or(|at| now.saturating_sub(at) >= EAGER_FULL);
+                if full {
+                    seen.full_at = Some(now);
+                }
+                // Records a pass could not mirror (a placed view not made yet, memory not mapped) are
+                // tried again now, each at most EAGER_RETRY_PASSES times.
+                for (index, left) in std::mem::take(&mut seen.retry) {
+                    changed.push(index);
+                    retries.push((index, left));
+                }
+                for region in 0..count.div_ceil(EAGER_REGION) {
+                    if !full && seen.changed_at[region].is_none_or(|at| now.saturating_sub(at) > EAGER_HOT) {
+                        continue;
+                    }
+                    let mut any = false;
+                    for index in region * EAGER_REGION..((region + 1) * EAGER_REGION).min(count) {
+                        // SAFETY: the heap's whole range is readable (checked above) and `index` is
+                        // inside it.
+                        let record = unsafe { record_loaded(heap.start + index as u64 * step) };
+                        if seen.records[index] != record {
+                            seen.records[index] = record;
+                            if !first {
+                                changed.push(index);
+                                any = true;
+                            }
+                        }
+                    }
+                    if any {
+                        seen.changed_at[region] = Some(now);
+                    }
+                }
+            }
+            changed.sort_unstable();
+            changed.dedup();
+            retries.sort_unstable();
+            let mut retry = Vec::new();
+            for index in changed {
+                if !matches!(self.mirror(heap.start + index as u64 * step), Ok(true)) {
+                    // A record tried again keeps its count; a new one starts it.
+                    let left = match retries.binary_search_by_key(&index, |&(i, _)| i) {
+                        Ok(k) => retries[k].1.saturating_sub(1),
+                        Err(_) => EAGER_RETRY_PASSES,
+                    };
+                    if left > 0 {
+                        retry.push((index, left));
+                    }
+                }
+            }
+            if let Some(seen) = self.eager.borrow_mut().get_mut(&heap.start) {
+                retry.truncate(EAGER_RETRY);
+                seen.retry = retry;
+            }
+        }
+    }
+
     fn records_readable(&self, heap: &NativeHeap<B>) -> bool {
         use super::list::Records;
         if !self.record_loads || !self.dense_entries { return false; }
@@ -6692,6 +6786,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
+        // `HEAP_EAGER`: the records the title changed since they were last seen are mirrored before
+        // this submission's queue copies are taken (the side tables here, the entries when the
+        // backend encodes it), so the copies hold what the title wrote before it submitted.
+        #[cfg(target_os = "macos")]
+        if baremetal_metal::gfx::heap_copies_on() && heap_eager_on() {
+            self.mirror_changed_records();
+        }
         // `HEAP_COPIES`: the side-table copies take this submission's writes first.
         self.update_side_copies(&mut side_writes)?;
         if !side_writes.is_empty() {
@@ -7290,6 +7391,56 @@ mod tests {
         assert!(h.resolve_pool_followed(0x7000_fff8, 16).unwrap().is_none());
         assert!(h.maps.borrow().is_none());
     }
+}
+
+/// `HEAP_EAGER`: entries a region of [`NativeHost::mirror_changed_records`]'s reads holds.
+#[cfg(target_os = "macos")]
+const EAGER_REGION: usize = 512;
+/// `HEAP_EAGER`: submissions a region that changed stays read at every submission.
+#[cfg(target_os = "macos")]
+const EAGER_HOT: u64 = 600;
+/// `HEAP_EAGER`: submissions between reads of every region.
+#[cfg(target_os = "macos")]
+const EAGER_FULL: u64 = 60;
+
+/// `HEAP_EAGER`: a title resource heap's records as [`NativeHost::mirror_changed_records`] last saw
+/// them, the submission each region last changed at, and the last read of every region.
+#[cfg(target_os = "macos")]
+struct EagerHeap {
+    records: Vec<[u8; 12]>,
+    changed_at: Vec<Option<u64>>,
+    full_at: Option<u64>,
+    /// Changed records the last pass could not mirror, tried again at the next, with the passes they
+    /// have left.
+    retry: Vec<(usize, u32)>,
+}
+
+/// `HEAP_EAGER`: at most this many records a pass could not mirror are kept for the next.
+#[cfg(target_os = "macos")]
+const EAGER_RETRY: usize = 16384;
+/// `HEAP_EAGER`: passes a record that could not be mirrored is tried again at (then the tables have it).
+#[cfg(target_os = "macos")]
+const EAGER_RETRY_PASSES: u32 = 30;
+
+#[cfg(target_os = "macos")]
+impl EagerHeap {
+    fn new(count: usize) -> Self {
+        Self { records: vec![[0; 12]; count], changed_at: vec![None; count.div_ceil(EAGER_REGION)], full_at: None, retry: Vec::new() }
+    }
+}
+
+/// `HEAP_EAGER` (on unless 0).
+#[cfg(target_os = "macos")]
+fn heap_eager_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::HEAP_EAGER.on())
+}
+
+/// `HEAP_EAGER_ENTRIES` (default 262,144): the entries, from a heap's start, `HEAP_EAGER` keeps current.
+#[cfg(target_os = "macos")]
+fn heap_eager_entries() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| baremetal_core::switches::HEAP_EAGER_ENTRIES.var().ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 18))
 }
 
 #[cfg(all(test, target_os = "macos"))]
