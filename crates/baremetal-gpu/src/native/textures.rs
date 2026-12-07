@@ -3401,6 +3401,50 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    /// Placed views that entries name but the host never made ([`NativeHost::take_unmade_placed`]),
+    /// made now. A view is made when the title makes or copies its record ([`Self::placed_view`]),
+    /// and not if its memory was not mapped yet then (nothing tried again once it was), or if a
+    /// placement that was itself never made held its address. Shaders kept reading those entries,
+    /// blank: about 120 reads a second of 85 views in the cell (7 Dec, PF2: 1D colour ramps and 2D
+    /// block-compressed materials). An entry naming the view is the evidence it is in use; a view
+    /// merely found in a record is not, so [`Self::placed_view`] keeps its owner rule. A covered
+    /// view stays given up, and one whose description the host cannot make or whose memory is
+    /// still not mapped is asked for again when an entry names it next.
+    #[cfg(target_os = "macos")]
+    pub(super) fn realize_named_placed(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        for (address, res) in self.host.take_unmade_placed() {
+            let key = placed_key(address, &res);
+            if self.pending.contains_key(&key) {
+                self.realize(key);
+                continue;
+            }
+            if self.host.knows(key) || self.host.is_covered(key) {
+                continue;
+            }
+            let Some(info) = crate::resource::placed_info(address, &res) else { continue };
+            let Some((pool, _)) = self.host.memory().resolve(address, 1) else { continue };
+            MADE[0].fetch_add(1, Relaxed);
+            MADE[1].fetch_add(info.size as u64, Relaxed);
+            self.placed.entry(address).or_insert((key, pool.id));
+            self.placed_reach = self.placed_reach.max(info.size as u64);
+            if !self.alias_placed(address, key, &info) {
+                self.texture_created(key, info);
+                self.realize(key);
+            }
+        }
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
+            *last = Some(std::time::Instant::now());
+            let (n, bytes) = (MADE[0].swap(0, Relaxed), MADE[1].swap(0, Relaxed));
+            if n > 0 {
+                tracing::info!(views = n, mib = bytes >> 20, "placed views made because an entry named them, in the last 30 s");
+            }
+        }
+    }
+
     /// The title copied the record of placed view `key` into another heap entry
     /// (`CopyDescriptors`). A copy another placement covers that is still resident stays: the
     /// title uses the view, so both are live and the pair is exempt from now on. `false` (nothing
@@ -4261,6 +4305,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for key in self.host.take_wanted() {
             self.realize(key);
         }
+        #[cfg(target_os = "macos")]
+        self.realize_named_placed();
         self.finish_swaps();
         self.take_read_marks();
         self.keep_sampled_levels();

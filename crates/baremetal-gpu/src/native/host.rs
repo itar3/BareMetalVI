@@ -427,6 +427,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     covered: RefCell<std::collections::HashSet<usize>>,
     /// Evicted textures an entry's record named since the last [`Self::take_wanted`].
     wanted: RefCell<Vec<usize>>,
+    /// Placed views an entry's record named that the host never made, by address and description,
+    /// since the last [`Self::take_unmade_placed`] (each key once).
+    unmade_placed: RefCell<(Vec<(u64, [u32; 14])>, std::collections::HashSet<usize>)>,
     /// Textures an entry may sample levels of that their copy was made without, since the last
     /// [`Self::take_finer`] (`sampled_levels`).
     finer: RefCell<Vec<usize>>,
@@ -984,6 +987,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             evicted: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
+            unmade_placed: Default::default(),
             finer: Default::default(),
             unordered: Default::default(),
             depths: RefCell::default(),
@@ -3149,6 +3153,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         std::mem::take(&mut self.wanted.borrow_mut())
     }
 
+    /// Placed views an entry's record named that the host never made, by address and description,
+    /// since the last call ([`Self::mirror_record`]).
+    pub(crate) fn take_unmade_placed(&self) -> Vec<(u64, [u32; 14])> {
+        let mut unmade = self.unmade_placed.borrow_mut();
+        unmade.1.clear();
+        std::mem::take(&mut unmade.0)
+    }
+
     /// Whether an entry ever showed texture `key` for unordered access.
     pub(crate) fn ever_unordered(&self, key: usize) -> bool {
         self.unordered.borrow().contains(&key)
@@ -3886,6 +3898,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.pending_mirror.borrow_mut().remove(&index);
                         heap.mirrored.borrow_mut().insert(index, stamp);
                         return Ok(true);
+                    }
+                    // A placed view the host never made: made at the next sync now that an entry
+                    // names it (`Title::realize_named_placed`); until then the entry is put off.
+                    if let crate::descriptor::View::Placed(_, res, d) = &view
+                        && placed_named_on()
+                        && !self.evicted.borrow().contains(&resource)
+                    {
+                        let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                        let mut unmade = self.unmade_placed.borrow_mut();
+                        if unmade.1.insert(resource) {
+                            unmade.0.push((address, *res));
+                        }
                     }
                     return Ok(false);
                 };
@@ -7447,6 +7471,13 @@ impl EagerHeap {
     fn new(count: usize) -> Self {
         Self { records: vec![[0; 12]; count], changed_at: vec![None; count.div_ceil(EAGER_REGION)], full_at: None, retry: Vec::new() }
     }
+}
+
+/// `PLACED_NAMED` (on unless 0): a placed view an entry names that the host never made is made at
+/// the next sync ([`NativeHost::take_unmade_placed`]).
+fn placed_named_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::PLACED_NAMED.on())
 }
 
 /// `HEAP_EAGER` (on unless 0).

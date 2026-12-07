@@ -369,6 +369,8 @@ super::switches! {
         "File path: logs each pipeline key created, used or built, to compare with the pre-build (Windows host only)";
     PLACED_AGAIN: Bool = "off", Gpu, Experimental, OnlyOne,
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
+    PLACED_NAMED: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: placed views are made only when the title makes or copies their record (views whose memory came later stay blank)";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
     PLAIN_READS: Bool = "off", Gpu, Experimental, Number,

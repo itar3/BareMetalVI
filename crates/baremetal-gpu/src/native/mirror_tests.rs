@@ -4600,3 +4600,35 @@ fn the_side_tables_share_the_bytes_of_the_live_entries() {
     assert_eq!(super::side_live_ranges(0, 10, 20), vec![(40, 80), (4 * (views + 10), 4 * (views + 20))]);
     assert_eq!(super::side_live_ranges(1, 10, 20), vec![(320, 640)]);
 }
+
+/// A placed view whose memory the title mapped only after making the view was never made (a view
+/// is made when its record is made or copied, and nothing tried again once its memory was mapped),
+/// and the entries naming it stayed blank while shaders read them (7 Dec, PF2). Mirroring such an
+/// entry asks for the view, and the next sync makes it: the entry then shows a texture.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_placed_view_an_entry_names_is_made_though_its_memory_came_after_the_view() {
+    use crate::native::textures::placed_key;
+    let mut title = crate::native::title::Title::new(Recording::default(), Default::default());
+    let memory = vec![0x44u32; 16384];
+    let base = memory.as_ptr() as u64;
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let _heap = title.host.heap(HeapKind::Resource, start, 1).unwrap();
+    // A 16x16 RGBA8 2D texture, linear (layout 1), one mip.
+    let res = [3, 0, 0, 0, 16, 0, 16, 0x0001_0001, 28, 1, 0, 1, 0, 0];
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[5], view[10], view[11]) = (28, 4, 1, base as u32, (base >> 32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &res, &view, start);
+    let key = placed_key(base, &res);
+    assert!(crate::resource::placed_info(base, &res).is_some(), "a description the host can make");
+    // The title made the view before mapping its memory: nothing was made then.
+    assert!(!title.host.mirror(start).unwrap());
+    let pool = PoolInfo { id: 1, base: base as usize, len: memory.len() * 4, memory_entry: None };
+    title.host.memory.mapped(base as usize, pool.len, &pool, 0);
+    assert!(!title.host.mirror(start).unwrap(), "put off: the host has no texture for it");
+    assert!(!title.host.knows(key));
+    title.realize_named_placed();
+    assert!(title.host.knows(key), "the view an entry named was made");
+    assert!(title.host.mirror(start).unwrap(), "the entry shows it");
+}
