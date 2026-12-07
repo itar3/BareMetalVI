@@ -197,6 +197,16 @@ pub fn save_pipeline_archives(budget: Duration) -> usize {
     open.iter().map(|a| a.save_within(budget)).sum()
 }
 
+/// `PIPELINE_ARCHIVE_READ_ONLY`, or shader read marks on (`SHADER_READ_MARKS`, which change every
+/// shader): this run's archive reads the files that fit the caps, deletes none and adds none. A
+/// run whose shaders differ compiles a second set of pipelines; written, it pushed the normal set
+/// past the caps, and the next normal runs compiled 300-400 pipelines in play with 2-10 s stalls
+/// (7 Dec: PF1, FN1).
+fn read_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::PIPELINE_ARCHIVE_READ_ONLY.on() || baremetal_core::switches::SHADER_READ_MARKS.on())
+}
+
 /// `BAREMETAL_TRACE_ARCHIVE=1`: one line per writer round, with what was added and what is left.
 fn trace_archive() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -227,6 +237,8 @@ impl Part {
 }
 
 pub(crate) struct Archive {
+    /// Reads only ([`read_only`]): nothing is added, written or deleted.
+    read_only: bool,
     dev: Dev,
     /// The files loaded at start-up.
     loaded: Retained<List>,
@@ -316,6 +328,10 @@ impl Archive {
     }
 
     fn open_in_most(dev: &Dev, dir: &std::path::Path, max_bytes: u64, max_files: usize, most: usize) -> Option<Arc<Archive>> {
+        Self::open_in_mode(dev, dir, max_bytes, max_files, most, read_only())
+    }
+
+    fn open_in_mode(dev: &Dev, dir: &std::path::Path, max_bytes: u64, max_files: usize, most: usize, read_only: bool) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
         let prefix = format!("pipelines-{}", &gpu[..8]);
         let now = SystemTime::now();
@@ -339,6 +355,8 @@ impl Archive {
                     safe.push(a.clone());
                 }
                 loaded.push(a);
+            } else if read_only {
+                // Read only: a file past the caps stays for the runs that write.
             } else {
                 if dropped == Some(Dropped::Bytes) {
                     eprintln!(
@@ -369,7 +387,11 @@ impl Archive {
         let loaded = NSArray::from_retained_slice(&loaded);
         let safe = NSArray::from_retained_slice(&safe);
         let own = Own { adding, added: Vec::new(), since: None, timed: 0, list };
+        if read_only {
+            eprintln!("metal: pipeline archives read only ({} files loaded): this run adds and deletes none", loaded.count());
+        }
         let archive = Arc::new(Archive {
+            read_only,
             dev: dev.clone(),
             settled: Mutex::new(loaded.clone()),
             loaded,
@@ -386,6 +408,9 @@ impl Archive {
             #[cfg(test)]
             fault: Mutex::default(),
         });
+        if read_only {
+            return Some(archive);
+        }
         let weak = Arc::downgrade(&archive);
         {
             // Archives dropped since (tests open many) leave dead entries: drop them here.
@@ -479,6 +504,9 @@ impl Archive {
         add: fn(&ProtocolObject<dyn MTLBinaryArchive>, &D) -> bool,
         found_in: fn(&Dev, &D, &List) -> bool,
     ) {
+        if self.read_only {
+            return;
+        }
         if !self.written_again.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string()) {
             return;
         }
@@ -500,6 +528,9 @@ impl Archive {
 
     /// Queues the pipeline of `d` for the next write; `add` puts it in the archive.
     fn queue<D: objc2::Message + 'static>(&self, what: &'static str, d: Retained<D>, add: fn(&ProtocolObject<dyn MTLBinaryArchive>, &D) -> bool) {
+        if self.read_only {
+            return;
+        }
         let d = Sendable(d);
         let add: Add = Box::new(move |a| {
             let d = &d;
@@ -612,6 +643,9 @@ impl Archive {
             let (archive, d) = job.0;
             // A backend dropped since has written its archive; nothing to add to.
             let Some(a) = archive.upgrade() else { return };
+            if a.read_only {
+                return;
+            }
             a.queue("late pipeline added to the archive", d, add);
             eprintln!("metal: a {what} pipeline that compiled past its deadline is kept in the archive for the next run");
         })
@@ -625,6 +659,9 @@ impl Archive {
     /// Adds the queued pipelines for at most about `budget`, and writes every one added and not
     /// yet written. Returns how many are still queued.
     fn save_within(&self, budget: Duration) -> usize {
+        if self.read_only {
+            return 0;
+        }
         self.round(budget, Duration::ZERO)
     }
 
@@ -1521,6 +1558,36 @@ mod tests {
         }
         let ordered: Vec<_> = archive_files(dir.path(), &prefix, tied).into_iter().map(|(p, _)| p).collect();
         assert_eq!(ordered, vec![seq_10, seq_9, secs_999, legacy]);
+    }
+
+    /// A run whose shaders differ for a diagnosis reads the archives and leaves them as they are:
+    /// it deletes none past the caps and writes none of its own (`PIPELINE_ARCHIVE_READ_ONLY`).
+    #[test]
+    fn a_read_only_run_neither_deletes_nor_adds() {
+        let Some(dev) = test_device() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        for kernel in ["ro_kernel_a", "ro_kernel_b"] {
+            let a = Archive::open_in_limited(&dev, dir.path(), u64::MAX, usize::MAX).unwrap();
+            a.compute(&dev, &compute_descriptor(&dev, kernel), kernel).unwrap();
+            a.save();
+        }
+        let names = || {
+            let mut n: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            n.sort();
+            n
+        };
+        let before = names();
+        assert!(before.len() >= 2, "two runs' files: {before:?}");
+        // A cap of one byte: every file is past it, and a writing run would delete them all.
+        let ro = Archive::open_in_mode(&dev, dir.path(), 1, usize::MAX, MAX_WRITE, true).unwrap();
+        assert_eq!(names(), before, "files past the caps stay");
+        ro.compute(&dev, &compute_descriptor(&dev, "ro_kernel_c"), "ro_kernel_c").unwrap();
+        ro.save();
+        drop(ro);
+        assert_eq!(names(), before, "nothing written");
+        // A normal run with the same cap deletes them (the control).
+        drop(Archive::open_in_limited(&dev, dir.path(), 1, usize::MAX).unwrap());
+        assert!(names().len() < before.len(), "the writing run applies the cap");
     }
 
     /// Two archives open at once (an offline warm beside a game run) keep each other's pipelines.
