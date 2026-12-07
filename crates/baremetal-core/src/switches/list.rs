@@ -357,6 +357,8 @@ super::switches! {
         "Turns off translating registered shaders ahead of use on the prewarm threads";
     NO_SYNC_LOOPS: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the translator's synchronized-loop fallback; part of the shader cache key";
+    ORDERED_UPLOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: texture uploads are CPU writes made at once, while work committed before may still sample them (undefined in Metal)";
     PACKET_PREP: Enum = "off", Gpu, Experimental, Value,
         "1 prepares recorded list payloads off the title lock; check compares them to ordered list preparation (#609, expires 2026-12-15)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,

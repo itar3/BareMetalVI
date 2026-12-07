@@ -13,6 +13,7 @@ use crate::resources::*;
 
 pub(crate) mod ambient;
 mod buffer_batch;
+pub(crate) mod upload_order;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -956,6 +957,15 @@ pub struct Texture {
     /// Fitted format/type/mip/slice views. A view retains the Metal parent; that parent does
     /// not retain the view. Heap entries retain views independently when this cache is cleared.
     views: RefCell<std::collections::HashMap<TextureViewKey, TextureObject>>,
+    /// GPU work may read or write it: a heap entry named it, a blit used it, or it is a target, a
+    /// UAV texture or memory of a buffer. Until then the CPU may write it at once ([`upload_order`]).
+    /// Shared with its views.
+    seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A new [`Texture::seen`] flag.
+fn seen_flag(seen: bool) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(seen))
 }
 
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
@@ -1035,6 +1045,9 @@ pub(crate) fn stage_private(
         static QUEUE: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>> = const { std::cell::OnceCell::new() };
     }
     frame_time::count(Metric::PrivateStages, 1);
+    if matches!(stage, Stage::Read(_)) {
+        upload_order::wait_written(tex);
+    }
     let dev = tex.device();
     let bytes = row_pitch * h;
     let buf = match &stage {
@@ -1079,11 +1092,48 @@ pub(crate) fn stage_private(
     }
 }
 
+/// [`upload_order::upload`] of a region of `tex` at `origin` (x, y) of `dims` texels, with the
+/// pitches a buffer-to-texture blit takes (as the backend's `CopyBufferToTexture`): true when it
+/// was staged for the GPU, false when the caller writes it from the CPU now.
+#[allow(clippy::too_many_arguments)]
+fn staged_upload(
+    seen: bool,
+    tex: &ProtocolObject<dyn MTLTexture>,
+    format: Format,
+    at: (usize, usize),
+    origin: [usize; 2],
+    dims: [usize; 3],
+    data: &[u8],
+    row_pitch: usize,
+    slice_pitch: usize,
+) -> bool {
+    let ty = tex.textureType();
+    let is_1d = matches!(ty, MTLTextureType::Type1D | MTLTextureType::Type1DArray);
+    // A depth and stencil texture takes its 4-byte depth plane.
+    let plane = format == Format::D32FloatS8;
+    let align = if plane { 4 } else { format.block().1 };
+    let row = if is_1d { 0 } else { row_pitch };
+    let image = if !is_1d && (dims[2] > 1 || ty == MTLTextureType::Type3D) { slice_pitch } else { 0 };
+    let option = if plane { MTLBlitOption::DepthFromDepthStencil } else { MTLBlitOption::None };
+    upload_order::upload(
+        seen,
+        row % align == 0 && image % align == 0,
+        tex,
+        at,
+        MTLOrigin { x: origin[0], y: origin[1], z: 0 },
+        size(dims),
+        data,
+        (row, image),
+        option,
+    )
+}
+
 /// `replaceRegion` of a whole mip of one slice: [`ResourceBackend::upload_texture`]'s transfer,
 /// also run through an [`UploadTarget`] without the backend.
 fn replace_region(
     tex: &ProtocolObject<dyn MTLTexture>,
     format: Format,
+    seen: bool,
     mip: usize,
     slice: usize,
     data: &[u8],
@@ -1096,6 +1146,9 @@ fn replace_region(
         (tex.depth() >> mip).max(1),
     );
     if !transfer_fits_as("upload_texture", format, tex, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
+        return;
+    }
+    if staged_upload(seen, tex, format, (mip, slice), [0, 0], [w, h, d], data, row_pitch, slice_pitch) {
         return;
     }
     if tex.storageMode() == MTLStorageMode::Private {
@@ -1129,6 +1182,7 @@ fn replace_region(
 fn replace_rows(
     tex: &ProtocolObject<dyn MTLTexture>,
     format: Format,
+    seen: bool,
     (mip, slice): (usize, usize),
     rows: std::ops::Range<usize>,
     data: &[u8],
@@ -1141,6 +1195,9 @@ fn replace_rows(
         || (rows.end != height && !rows.end.is_multiple_of(block))
         || !transfer_fits_as("upload_texture_rows", format, tex, mip, [width, rows.len(), 1], row_pitch, data.len(), data.len())
     {
+        return;
+    }
+    if staged_upload(seen, tex, format, (mip, slice), [0, rows.start], [width, rows.len(), 1], data, row_pitch, data.len()) {
         return;
     }
     if tex.storageMode() == MTLStorageMode::Private {
@@ -1165,24 +1222,35 @@ fn replace_rows(
 pub struct UploadTarget {
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     format: Format,
+    seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl UploadTarget {
     /// [`ResourceBackend::upload_texture`] into this texture.
     pub fn upload(&self, mip: usize, slice: usize, data: &[u8], row_pitch: usize, slice_pitch: usize) {
-        replace_region(&self.tex, self.format, mip, slice, data, row_pitch, slice_pitch);
+        replace_region(&self.tex, self.format, self.seen.load(std::sync::atomic::Ordering::Acquire), mip, slice, data, row_pitch, slice_pitch);
     }
 
     /// [`ResourceBackend::upload_texture_rows`] into this texture.
     pub fn upload_rows(&self, at: (usize, usize), rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize) {
-        replace_rows(&self.tex, self.format, at, rows, data, row_pitch);
+        replace_rows(&self.tex, self.format, self.seen.load(std::sync::atomic::Ordering::Acquire), at, rows, data, row_pitch);
     }
 }
 
 impl Texture {
     /// What [`UploadTarget::upload`] needs of this texture.
     pub fn upload_target(&self) -> UploadTarget {
-        UploadTarget { tex: self.tex.clone(), format: self.format }
+        UploadTarget { tex: self.tex.clone(), format: self.format, seen: self.seen.clone() }
+    }
+
+    /// [`Texture::seen`].
+    pub(crate) fn seen(&self) -> bool {
+        self.seen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// From now on GPU work may read or write it ([`Texture::seen`]).
+    pub(crate) fn mark_seen(&self) {
+        self.seen.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// The texture as the bytes it holds when it is sRGB (a view in the plain format), else itself.
@@ -1921,14 +1989,16 @@ impl Metal {
 
     /// A command buffer of `queue`, with encoder execution status when tracing failures.
     fn new_command_buffer(&self, queue: &Queue) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
-        if self.trace_fails && self.encoder_status {
+        let cb = if self.trace_fails && self.encoder_status {
             let d = MTLCommandBufferDescriptor::new();
             d.setErrorOptions(MTLCommandBufferErrorOption::EncoderExecutionStatus);
             queue.0.commandBufferWithDescriptor(&d)
         } else {
             queue.0.commandBuffer()
         }
-        .ok_or_else(|| "no command buffer".to_string())
+        .ok_or_else(|| "no command buffer".to_string())?;
+        upload_order::wait_in(&cb);
+        Ok(cb)
     }
 
     /// The command buffer for the next piece of a split submission (`BAREMETAL_PASSES_PER_BUFFER`).
@@ -2607,6 +2677,7 @@ impl ResourceBackend for Metal {
 
     fn write_texture(&self, heap: &Heap, index: usize, t: &Texture, min_lod: f32) {
         debug_assert_eq!(heap.kind, HeapKind::Resource);
+        t.mark_seen();
         let id = resource_id(t.tex.gpuResourceID());
         let can_write = t.tex.usage().contains(MTLTextureUsage::ShaderWrite);
         let keep: Res = ProtocolObject::from_ref(&*t.tex).retain();
@@ -2717,7 +2788,7 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default(), seen: seen_flag(d.render_target || d.unordered_access) })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2880,7 +2951,7 @@ impl ResourceBackend for Metal {
             views.insert(key, tex.clone());
             tex
         };
-        Ok(Texture { tex, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default(), seen: t.seen.clone() })
     }
 
     fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
@@ -2923,7 +2994,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default(), seen: seen_flag(true) })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -2940,7 +3011,7 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
-        replace_region(&t.tex, t.format, mip, slice, data, row_pitch, slice_pitch);
+        replace_region(&t.tex, t.format, t.seen(), mip, slice, data, row_pitch, slice_pitch);
     }
 
     const UPLOAD_TEXTURE_ROWS: bool = true;
@@ -2949,7 +3020,7 @@ impl ResourceBackend for Metal {
         &self, t: &Texture, (mip, slice): (usize, usize),
         rows: std::ops::Range<usize>, data: &[u8], row_pitch: usize,
     ) {
-        replace_rows(&t.tex, t.format, (mip, slice), rows, data, row_pitch);
+        replace_rows(&t.tex, t.format, t.seen(), (mip, slice), rows, data, row_pitch);
     }
 
     fn read_texture(
@@ -2961,6 +3032,7 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
+        upload_order::wait_written(&t.tex);
         let (w, h, d) = (
             (t.tex.width() >> mip).max(1),
             (t.tex.height() >> mip).max(1),
@@ -3563,6 +3635,7 @@ impl GraphicsBackend for Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        upload_order::note_commit(&cb, &self.dev, serial);
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
@@ -3887,6 +3960,7 @@ impl Metal {
         let event = Self::end_dependencies(queue, cb, pending);
         let owed = std::sync::Arc::new(Owed::of(vec![event], &[], 0));
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        upload_order::note_commit(cb, &self.dev, serial);
         let queue = Retained::as_ptr(&queue.0) as *const u8 as usize;
         flights().push_back(Flight { serial, queue, since: std::time::Instant::now(), owed: owed.clone() });
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
@@ -4007,6 +4081,7 @@ impl Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        upload_order::note_commit(cb, &self.dev, serial);
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
@@ -4642,6 +4717,7 @@ fn pause_before_paying() {
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
 fn landed(serial: u64, queue: usize, failed: bool) {
     flights().retain(|f| f.serial != serial);
+    upload_order::landed(serial, failed);
     if let Some(pipes) = CB_PIPES.lock().unwrap_or_else(|e| e.into_inner()).remove(&serial)
         && failed
     {
@@ -4681,7 +4757,10 @@ const LOST_ANYWAY: std::time::Duration = std::time::Duration::from_secs(30);
 /// this is our recovery, not console behaviour: the title goes on and the lost frames' draws are
 /// missing.
 pub fn recover_lost() -> usize {
-    recover_lost_after(LOST_BEHIND_A_FAILURE, LOST_ANYWAY)
+    let lost = recover_lost_after(LOST_BEHIND_A_FAILURE, LOST_ANYWAY);
+    // An upload command buffer unreported as long (`ORDERED_UPLOADS`): the work behind it goes on.
+    upload_order::recover_lost(LOST_ANYWAY);
+    lost
 }
 
 fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::Duration) -> usize {
@@ -4698,6 +4777,7 @@ fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::
     };
     for f in &lost {
         f.owed.recover();
+        upload_order::landed(f.serial, true);
     }
     if !lost.is_empty() {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -5162,6 +5242,19 @@ impl Metal {
             };
             (slice_bytes % align == 0).then_some((buf_off, row_bytes, slice_bytes))
         };
+        // From now on GPU work reads or writes these textures ([`upload_order`]).
+        for op in ops {
+            match op {
+                BlitOp::CopyTexture { src, dst, .. } => {
+                    src.mark_seen();
+                    dst.mark_seen();
+                }
+                BlitOp::CopyBufferToTexture { dst, .. } => dst.mark_seen(),
+                BlitOp::CopyTextureToBuffer { src, .. } => src.mark_seen(),
+                BlitOp::CopyDepthPlane { texture, .. } => texture.mark_seen(),
+                BlitOp::Copy { .. } | BlitOp::Fill { .. } => {}
+            }
+        }
         for op in ops.iter().filter(|op| nonzero(op)) {
             match op {
                 BlitOp::Copy { src, dst, len } => {
@@ -6140,6 +6233,7 @@ impl Metal {
             target_layers: 1,
             present_view: Default::default(),
             views: Default::default(),
+            seen: seen_flag(true),
         };
         self.encode_render(
             cb,

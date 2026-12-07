@@ -507,6 +507,9 @@ impl PresentBackend for Metal {
                 .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
                 .collect::<Result<Vec<_>, _>>()?;
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+            // After the texture uploads committed before (`ORDERED_UPLOADS`). It reads only the swap
+            // chain's targets, which take no uploads, so later uploads need not wait for it.
+            crate::gfx::upload_order::wait_in(&cb);
             let pending = self.begin_present_dependencies(queue, &cb)?;
             let e = Encoding::new(
                 cb.renderCommandEncoderWithDescriptor(&pass)
