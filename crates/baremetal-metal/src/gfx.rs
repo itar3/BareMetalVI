@@ -350,9 +350,16 @@ fn buffer_key(buffer: &ProtocolObject<dyn MTLBuffer>) -> Resource {
 }
 
 fn buffer_access(buffer: &Buffer) -> Resource {
-    // Separate no-copy wrappers of title memory may alias the same pages: a pool or window
-    // buffer and a stitched span or alias over the same bytes order as one resource.
-    if buffer.title { Resource::TitleMemory } else { buffer_key(&buffer.buf) }
+    static WRAPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    buffer_access_as(buffer, *WRAPS.get_or_init(|| baremetal_core::env_on("BAREMETAL_TITLE_WRAPS_ORDER")))
+}
+
+/// [`buffer_access`]: with `wraps` (`BAREMETAL_TITLE_WRAPS_ORDER=1`), every no-copy wrapper of
+/// title memory (a pool, an alias, a stitched span, a tracked wrap) orders as title memory, since
+/// separate wrappers may alias the same pages; without, only pool buffers do (aliases and spans
+/// are named by their encoders and keyed by their own identity), as before.
+fn buffer_access_as(buffer: &Buffer, wraps: bool) -> Resource {
+    if if wraps { buffer.title } else { buffer.pool } { Resource::TitleMemory } else { buffer_key(&buffer.buf) }
 }
 
 fn texture_access(access: &mut Accesses, texture: &Texture, write: bool) {
@@ -8725,12 +8732,12 @@ mod heap_set_tests {
         let (host, _) = m.host_buffer(1024).unwrap();
         for other in [&alias, &span, &tracked] {
             let (mut write, mut read) = (Accesses::default(), Accesses::default());
-            write.write(buffer_access(other));
-            read.read(buffer_access(&pool));
+            write.write(buffer_access_as(other, true));
+            read.read(buffer_access_as(&pool, true));
             assert!(read.conflicts(&write), "a read through the pool buffer waits for a write through another wrapper");
             assert!(write.conflicts(&read), "and the other way round");
         }
-        assert_eq!(buffer_access(&host), buffer_key(&host.buf), "host buffers keep their own identity");
+        assert_eq!(buffer_access_as(&host, true), buffer_key(&host.buf), "host buffers keep their own identity");
         drop((pool, alias, span, tracked, host));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !released.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < until {
