@@ -186,10 +186,11 @@ fn save_pipelines_at_exit() {
     unsafe { atexit(at_exit) };
 }
 
-/// Adds and writes what the pipeline archives still have queued, waiting at most 8 s (5 s of adds,
-/// then the write) on a thread of its own, so an exit cannot hang on it (#217). Pipelines still
-/// queued after that are lost and compiled again next run. Once per process, whichever exit path
-/// gets there first.
+/// Adds and writes what the pipeline archives still have queued, waiting at most 60 s (45 s of adds,
+/// then the write) on a thread of its own, so an exit cannot hang on it for good (#217). Pipelines
+/// still queued after that are lost and compiled again next run. 8 s (5 s of adds) lost the queue
+/// of a first run with switches that change shaders (about 1,000 pipelines): every later launch
+/// compiled them again. Once per process, whichever exit path gets there first.
 #[cfg(target_os = "macos")]
 fn save_pipelines_before_exit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -200,12 +201,12 @@ fn save_pipelines_before_exit() {
 fn save_pipelines_now() {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("save-pipelines".into()).spawn(move || {
-        let _ = tx.send(baremetal_gpu::save_pipeline_archives(std::time::Duration::from_secs(5)));
+        let _ = tx.send(baremetal_gpu::save_pipeline_archives(std::time::Duration::from_secs(45)));
     });
-    match spawned.ok().map(|_| rx.recv_timeout(std::time::Duration::from_secs(8))) {
+    match spawned.ok().map(|_| rx.recv_timeout(std::time::Duration::from_secs(60))) {
         Some(Ok(0)) => {}
         Some(Ok(left)) => tracing::warn!(left, "pipelines still queued for the archive at exit"),
-        _ => tracing::warn!("the pipeline archive was not written within 8 s; exiting without it"),
+        _ => tracing::warn!("the pipeline archive was not written within 60 s; exiting without it"),
     }
 }
 
