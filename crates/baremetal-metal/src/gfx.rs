@@ -148,6 +148,24 @@ fn same_pipe_free() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_HAZARD_SAME_PIPE_FREE").is_ok_and(|v| v == "1"))
 }
 
+/// `BAREMETAL_SAME_PIPE_ORDERED=<hash>[,<hash>...]` (unset: none): compute programs, by the shader hash in their
+/// name, whose back-to-back dispatches keep the overlap barrier under `COMPUTE_HAZARD_SAME_PIPE_FREE`. #56: the
+/// distant trees flicker (one look every third frame for seconds after a camera turn) and `DIAG_SAME_PIPE` shows
+/// `CS_ComputeImposterTransform` (e30970f1727063fd) as the program the rule frees most: ~300 back-to-back dispatches
+/// a frame, every one overlapping the wave, with no title barrier between them.
+pub(crate) fn same_pipe_ordered_name(name: &str) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("BAREMETAL_SAME_PIPE_ORDERED")
+            .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+            .unwrap_or_default()
+    });
+    !list.is_empty() && {
+        let name = name.to_ascii_lowercase();
+        list.iter().any(|h| name.contains(h.as_str()))
+    }
+}
+
 /// LOCAL DIAG: `BAREMETAL_DIAG_RAW_BARRIERS=1` (item 2 phase 3a safety).
 fn diag_raw_barriers_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -7220,7 +7238,7 @@ impl Metal {
                         // Back-to-back dispatches of one pipeline: only the title's barriers order them.
                         let same_pipe = active.last().is_some_and(|(p, _)| {
                             Retained::as_ptr(&p.pipeline.0) == Retained::as_ptr(&d.pipeline.0)
-                        });
+                        }) && !self.same_pipe_ordered.borrow().contains(&(Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
                         let title_barrier = barrier;
                         barrier = barrier
                             || wave_ranges.ranges.len() >= SAME_PIPE_WAVE_MAX

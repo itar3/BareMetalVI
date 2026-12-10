@@ -74,6 +74,9 @@ pub struct Metal {
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// Compute programs that keep the overlap barrier between their back-to-back dispatches under
+    /// `COMPUTE_HAZARD_SAME_PIPE_FREE` ([`crate::gfx::same_pipe_ordered_name`]), by pipeline pointer.
+    pub(crate) same_pipe_ordered: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
     /// The sample buffer of the command buffer `submit_passes` is encoding, when timed.
@@ -638,6 +641,7 @@ impl Metal {
             committed: Default::default(),
             ambient: Default::default(),
             pipe_names: Default::default(),
+            same_pipe_ordered: Default::default(),
             pass_timing,
             samples: Default::default(),
             trace_enc: Default::default(),
@@ -1309,6 +1313,9 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
+        if crate::gfx::same_pipe_ordered_name(name) {
+            self.same_pipe_ordered.borrow_mut().insert(Retained::as_ptr(&p.0) as *const u8 as usize);
+        }
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() || crate::gfx::diag_same_pipe_on() || crate::gfx::diag_gate_hazard_on() || crate::gfx::diag_grid_on() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
