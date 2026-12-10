@@ -32,6 +32,8 @@ pub fn report() {
         system_wired_mib = ?wired_mib(),
         "memory by kind: shader activity"
     );
+    let (sets, set_bytes) = residency_sets();
+    tracing::info!("memory by kind: residency sets {sets} alive holding {} MiB (a texture in several sets counts in each)", set_bytes >> 20);
     let (pages, bytes) = crate::dense::pages_live();
     tracing::info!("memory by kind: dense pages {pages} ({} MiB)", bytes >> 20);
     if let Some(task) = task_memory() {
@@ -69,6 +71,9 @@ fn task_memory() -> Option<String> {
     }
     let page = u64::from((info[1] >> 32) as u32).max(4096);
     let mib = |b: u64| b >> 20;
+    // `task_vm_info` from revision 4 on (76 words): the graphics ledgers, what Metal charges this
+    // process: footprint and compressed (slots 34, 35), and not in the footprint (36).
+    let graphics = (count >= 76).then(|| format!(", graphics {}+{} compressed (+{} not in the footprint) MiB", mib(info[34]), mib(info[35]), mib(info[36])));
     // tag -> (resident, swapped out, dirtied) pages
     let mut tags: std::collections::HashMap<u32, (u64, u64, u64)> = std::collections::HashMap::new();
     let (mut address, mut depth) = (0u64, 0u32);
@@ -114,12 +119,13 @@ fn task_memory() -> Option<String> {
     let malloc = unsafe { mstats() };
     let crt = &baremetal_core::trace_counters::TITLE_CRT_HEAP;
     Some(format!(
-        "footprint {} MiB, compressed or swapped {} MiB, internal {} MiB, external {} MiB, device {} MiB, page {page}; malloc in use {} MiB in {} blocks (the title's C runtime heap {} MiB in {} blocks), held {} MiB; by VM tag (resident/swapped/dirty MiB): {}",
+        "footprint {} MiB, compressed or swapped {} MiB, internal {} MiB, external {} MiB, device {} MiB{}, page {page}; malloc in use {} MiB in {} blocks (the title's C runtime heap {} MiB in {} blocks), held {} MiB; by VM tag (resident/swapped/dirty MiB): {}",
         mib(info[18]),
         mib(info[15]),
         mib(info[6]),
         mib(info[8]),
         mib(info[4]),
+        graphics.unwrap_or_default(),
         mib(malloc.bytes_used as u64),
         malloc.chunks_used,
         crt[1].load(Relaxed) >> 20,
@@ -127,6 +133,15 @@ fn task_memory() -> Option<String> {
         mib(malloc.bytes_total as u64),
         tags.join(", "),
     ))
+}
+
+/// The residency sets alive and the bytes they keep resident between command buffers
+/// (`allocatedSize`, summed over sets).
+fn residency_sets() -> (usize, u64) {
+    use objc2_metal::MTLResidencySet as _;
+    let sets = crate::gfx::SETS.lock().unwrap_or_else(|e| e.into_inner());
+    let live: Vec<_> = sets.0.iter().filter_map(|w| w.load()).collect();
+    (live.len(), live.iter().map(|s| s.allocatedSize()).sum())
 }
 
 fn take_activity(counters: &[AtomicU64; 4]) -> [u64; 4] {
@@ -207,6 +222,7 @@ fn the_process_memory_line_counts_this_process() {
     let line = task_memory().expect("TASK_VM_INFO of the own task");
     assert!(!line.starts_with("footprint 0 MiB"), "{line}");
     assert!(line.contains("by VM tag"), "{line}");
+    assert!(line.contains("MiB, graphics "), "the graphics ledgers: {line}");
 }
 
 #[test]

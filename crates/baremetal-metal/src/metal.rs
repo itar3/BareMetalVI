@@ -33,6 +33,9 @@ pub struct Metal {
     pub(crate) heap_live: std::cell::Cell<Option<(usize, usize)>>,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// Shared blocks of memory made without the queues' residency set ([`crate::gfx::Block`]):
+    /// every encoder that names heap entries names them too (`useHeap`), so they stay resident.
+    pub(crate) shared_blocks: std::cell::RefCell<Vec<std::rc::Weak<crate::gfx::Block>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -96,6 +99,12 @@ pub struct Metal {
     /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
     /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
     pub(crate) kept_until_done: crate::gfx::KeptQueue,
+    /// Fences and gate buffers command buffers used, by the work mark then: reused once that work
+    /// has finished (`gfx.rs`, [`crate::gfx::Recycled`]), and the ones ready for reuse.
+    pub(crate) recycle: crate::gfx::RecycleQueue,
+    pub(crate) fence_pool: std::cell::RefCell<Vec<Retained<ProtocolObject<dyn MTLFence>>>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) gate_pool: std::cell::RefCell<std::collections::HashMap<usize, Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>>,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -470,6 +479,7 @@ impl Drop for Buffer {
         if let Some(set) = self.resident.get_mut().take() {
             let Some(_changes) = crate::gfx::RESIDENCY.changes() else { return };
             set.removeAllocation(ProtocolObject::from_ref(&*self.buf));
+            crate::gfx::diag_wait_earlier("set", "pool_drop", crate::gfx::next_serial()); // LOCAL DIAG
             residency_timed("pool_commit", Some(&set), || set.commit());
         }
     }
@@ -605,6 +615,7 @@ impl Metal {
             heap_queue: Default::default(),
             heap_live: std::cell::Cell::new(crate::gfx::heap_live_range()),
             pool_set: Default::default(),
+            shared_blocks: Default::default(),
             counts: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
@@ -639,6 +650,9 @@ impl Metal {
             fill_notes: Default::default(),
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
+            recycle: Default::default(),
+            fence_pool: Default::default(),
+            gate_pool: Default::default(),
             samplers: Default::default(),
             default_depth,
             texbuf_window,
@@ -706,6 +720,32 @@ impl Metal {
     }
 
     /// The heaps' sets alone, whatever the Mac's memory: what [`Metal::new`] chooses on a large one.
+    /// The queues' residency set ([`Self::make_resident`]), made if need be; `None` without pool
+    /// sets (`pool_sets` off: nothing holds an allocation there for every queue).
+    pub(crate) fn pool_residency_set(&self) -> Result<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>, String> {
+        if !self.pool_sets {
+            return Ok(None);
+        }
+        let mut slot = self.pool_set.borrow_mut();
+        if let Some(s) = &*slot {
+            return Ok(Some(s.clone()));
+        }
+        let s = crate::gfx::track_residency_set(
+            self.dev
+                .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+                .map_err(|e| e.localizedDescription().to_string())?,
+        );
+        *slot = Some(s.clone());
+        Ok(Some(s))
+    }
+
+    /// The live shared blocks encoders name ([`Self::shared_blocks`]); the dead are forgotten.
+    pub(crate) fn live_blocks(&self) -> Vec<Retained<ProtocolObject<dyn MTLHeap>>> {
+        let mut blocks = self.shared_blocks.borrow_mut();
+        blocks.retain(|b| b.strong_count() > 0);
+        blocks.iter().filter_map(|b| b.upgrade().and_then(|b| b.heap().cloned())).collect()
+    }
+
     pub fn with_heap_sets(mut self) -> Metal {
         self.residency_sets = sets_supported(&self.dev);
         self.pool_sets = false;
@@ -1065,6 +1105,7 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        crate::ledger::track(&*buf, crate::ledger::Site::PoolWrap, len as u64);
         Ok(Buffer {
             buf,
             base: ptr,
@@ -1100,6 +1141,7 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        crate::ledger::track(&*buf, crate::ledger::Site::AliasWrap, len as u64);
         Ok(Buffer {
             buf,
             base: ptr,
@@ -1137,6 +1179,7 @@ impl ComputeBackend for Metal {
             unsafe { crate::mem::Stitch::free(ptr, len) };
             return Err("newBufferWithBytesNoCopy refused a stitched range".into());
         };
+        crate::ledger::track(&*buf, crate::ledger::Site::SpanWrap, len as u64);
         Ok((
             Buffer {
                 buf,
@@ -1166,6 +1209,7 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the alias range (alignment or size)")?;
+        crate::ledger::track(&*buf, crate::ledger::Site::AliasWrap, len as u64);
         Ok(Buffer {
             buf,
             base: ptr,
@@ -1184,6 +1228,7 @@ impl ComputeBackend for Metal {
             .dev
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
             .ok_or("no host buffer")?;
+        crate::ledger::track(&*buf, crate::ledger::Site::HostBuffer, len as u64);
         let base = buf.contents().as_ptr().cast::<u8>();
         let buffer = Buffer {
             buf,
@@ -1244,6 +1289,7 @@ impl ComputeBackend for Metal {
             joined = true;
         }
         if joined {
+            crate::gfx::diag_wait_earlier("set", "pool_join", crate::gfx::next_serial()); // LOCAL DIAG
             set.commit();
         }
         if !queue.1.replace(true) {
@@ -1263,7 +1309,7 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() || crate::gfx::diag_same_pipe_on() || crate::gfx::diag_gate_hazard_on() || crate::gfx::diag_grid_on() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }

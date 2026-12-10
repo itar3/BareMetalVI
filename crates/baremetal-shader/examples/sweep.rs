@@ -38,6 +38,8 @@ fn main() {
         .unwrap_or_else(|e| panic!("BAREMETAL_BARRIER_FENCE: {e}"));
     options.bvh_no_hit = !baremetal_core::switches::BVH_BUILDER.on();
     options.particle_local_waves = baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on();
+    // BAREMETAL_CBV_FROM_MEMORY as the game reads it (`native::shaders::options`).
+    options.cbv_from_memory = baremetal_core::switches::CBV_FROM_MEMORY.on();
     options.shadow_occlusion = baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on();
     options.lds_bounds = baremetal_core::switches::LDS_BOUNDS.on();
     options.native_f16 = baremetal_core::switches::NATIVE_F16.on();
@@ -342,6 +344,10 @@ fn work<F: Fn(&[u8]) -> Result<HostShader, ShaderError>>(st: &State<F>) {
                 let ms = began.elapsed().as_millis();
                 match r {
                     Ok(Ok(h)) => {
+                        // SWEEP_SIZES=1: each translation's DXIL size on stderr (`size <file> <bytes>`).
+                        if std::env::var_os("SWEEP_SIZES").is_some() {
+                            eprintln!("size\t{name}\t{}", h.dxil.len());
+                        }
                         let (hash, rest) = fingerprint(h);
                         if st.show { format!("{name}\tok\t{}\t{ms}", clean(rest)) } else { format!("{name}\tok\t{hash:016x}\t{ms}") }
                     }

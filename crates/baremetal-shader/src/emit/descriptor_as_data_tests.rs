@@ -103,6 +103,7 @@ fn lowered(native: &NativeProgram, descriptor_as_data: bool) -> Result<lower::Lo
         copy_params: [0; 32],
         bvh_no_hit: false,
         descriptor_as_data,
+        cbv_from_memory: false,
     })
     .map_err(|e| e.to_string())
 }

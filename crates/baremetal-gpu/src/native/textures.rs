@@ -43,6 +43,7 @@ mod attachments;
 pub(crate) mod bake;
 pub(super) mod read_marks;
 pub(super) mod sampled_trim;
+pub(super) mod windows_out;
 mod staging;
 
 #[cfg(target_os = "macos")]
@@ -830,7 +831,10 @@ fn detile_changed_keeping(
         if keep & bit != 0 {
             continue;
         }
-        if bit != 0 && uploaded_mips & bit == 0 && mip < layout.first_tail_mip {
+        // LOCAL DIAG (not for commit): BAREMETAL_DIAG_UPLOAD_ZERO_LEVELS=1 uploads a level never
+        // uploaded even when its title memory is all zeros: a new host texture's memory is not
+        // known to be zero (Metal leaves it undefined; freed textures' memory comes back).
+        if bit != 0 && uploaded_mips & bit == 0 && mip < layout.first_tail_mip && !env_set!("BAREMETAL_DIAG_UPLOAD_ZERO_LEVELS") {
             let mip_start = layout.mips[mip as usize].offset as usize;
             let mip_end = if mip > 0 {
                 layout.mips[mip as usize - 1].offset as usize
@@ -1564,6 +1568,9 @@ pub struct Tracked<B: ResourceBackend> {
     /// The submission ([`Budget::serial`]) the copy was made at: one not [`Self::used`] since was
     /// made for work still to come, which the budget's cold path leaves whole (`read_marks.rs`).
     pub(super) made_at: u64,
+    /// LOCAL DIAG (not for commit): the budget serial a shader mark, a table, the bake scan or a copy
+    /// last read it at (0: never), unlike `used`, which the budget also stamps for copies merely listed.
+    pub(super) diag_read: u64,
 }
 
 impl<B: ResourceBackend> Tracked<B> {
@@ -1659,8 +1666,29 @@ fn trace_movie_planes() -> bool {
 /// registered) rewrites its planes every video frame, mostly in places a probe's samples miss on
 /// a sparse illustration, so a plane could show an old or blank frame (solid green) for seconds.
 fn movie_whole() -> bool {
+    #[cfg(test)]
+    if MOVIE_WHOLE_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_MOVIE_WHOLE").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+thread_local! { static MOVIE_WHOLE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// [`movie_whole`] off for this thread until the guard goes: tests of glyph caches and planes as
+/// they are without it (the play configuration sets `BAREMETAL_MOVIE_WHOLE=1`, which keeps such
+/// planes hot for good and probes small UI masks whole as movie planes; 9 Dec).
+#[cfg(test)]
+pub(super) fn movie_whole_off() -> impl Drop {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            MOVIE_WHOLE_OFF.with(|f| f.set(self.0));
+        }
+    }
+    Guard(MOVIE_WHOLE_OFF.with(|f| f.replace(true)))
 }
 
 /// The other format of an sRGB pair.
@@ -2382,6 +2410,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// first names it (most of a title's textures are never used), and filled from title memory
     /// when work next goes to the GPU.
     pub fn texture_created(&mut self, key: usize, info: TextureInfo) {
+        #[cfg(target_os = "macos")]
+        memory_trace::note_texture(true, info.size); // LOCAL DIAG (memory census)
         self.barrier_owned.remove(&key);
         // An object made at memory a placed view already names ([`Self::alias_placed_late`]).
         let placed = (!is_placed_key(key) && info.format == 42)
@@ -2432,8 +2462,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return false;
         };
-        if self.host.is_evicted(key) {
+        let remade = self.host.is_evicted(key);
+        if remade {
             BUDGET_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // LOCAL DIAG (not for commit): copies given up and made again, so far, for the census.
+            MADE_AGAIN_SO_FAR[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            MADE_AGAIN_SO_FAR[1].fetch_add(info.size as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let pool_origin = info.pool_origin(&pools);
         let owned = switch::on(switch::BARRIER_OWNERSHIP) && self.barrier_owned.contains(&key);
@@ -2457,11 +2491,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.copies_of.insert(key, (owner, info));
             SHARED_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if switch::on(switch::REMIRROR) {
-                self.host.remirror_shown(key);
+                self.host.remirror_shown_tag(key, "realize");
             }
             return true;
         }
-        let tex = match aliased.map_or_else(|| self.host.texture(&desc), Ok) {
+        let grouped = if aliased.is_none() && dropped == 0 { self.target_group_texture(key, &info, &desc) } else { None };
+        let tex = match aliased.map_or_else(|| grouped.map_or_else(|| self.host.texture(&desc), Ok), Ok) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, ?desc, "no host texture");
@@ -2490,6 +2525,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.host.set_dropped_levels(key, dropped, desc.mips);
         self.note_new_copy(key);
         self.budget.live += host_bytes;
+        self.budget.note_made(host_bytes, !remade);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
@@ -2555,12 +2591,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 host_bytes,
                 pool_origin,
                 last_named_epoch: 0,
-                made_at: self.budget.serial,
+                made_at: self.budget.serial, diag_read: 0,
             },
         );
         self.index_texture(key);
-        if switch::on(switch::REMIRROR) {
-            self.host.remirror_shown(key);
+        // LOCAL DIAG (not for commit, BAREMETAL_DIAG_SHOW_FILLED=1): a copy the CPU fills is shown in the entries
+        // only after its first upload (queued work keeps reading what they showed before, never an empty copy).
+        let hold = env_set!("BAREMETAL_DIAG_SHOW_FILLED")
+            && self.textures.get(&key).is_some_and(|t| !t.gpu_written && !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0);
+        if hold {
+            DIAG_SHOW_AFTER_UPLOAD.with(|s| s.borrow_mut().insert(key));
+            DIAG_SHOW_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if switch::on(switch::REMIRROR) {
+            diag_gw_remade("realize2", key, self.textures.get(&key).map(|t| (t.gpu_written, t.info.width, t.info.height, t.info.format))); // LOCAL DIAG
+            self.host.remirror_shown_tag(key, "realize2");
         }
         // A texture the GPU writes, made at memory a placed view already shows.
         self.share_late(key);
@@ -2628,11 +2672,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let since = std::mem::replace(&mut self.texture_paths.alias_generation, generation);
         let changed = pools.changed_since(since);
-        let moved: Vec<(usize, Option<usize>)> = self
-            .texture_paths
-            .aliases
-            .iter()
-            .filter_map(|(&key, &backing)| {
+        // `TEXTURE_CHECKS_BY_RANGE`: the aliases over the changed ranges, found in the range index,
+        // when the ranges are fewer than the aliases; otherwise every alias, as before (a walk of all
+        // of them at each pool change was ~0.9% of the host thread in a world frame).
+        let near: Option<Vec<usize>> = match &changed {
+            Some(c) if checks_by_range() && c.len() < self.texture_paths.aliases.len() => {
+                self.ensure_range_index();
+                let mut keys = Vec::new();
+                for &(start, end) in c {
+                    self.range_index.touching(range_index::Space::Title, start, end.max(start + 1), &mut keys);
+                }
+                keys.retain(|k| self.texture_paths.aliases.contains_key(k));
+                keys.sort_unstable();
+                keys.dedup();
+                Some(keys)
+            }
+            _ => None,
+        };
+        let listed: Vec<(usize, (usize, usize))> = match near {
+            Some(keys) => keys.into_iter().map(|k| (k, self.texture_paths.aliases[&k])).collect(),
+            None => self.texture_paths.aliases.iter().map(|(&k, &b)| (k, b)).collect(),
+        };
+        let moved: Vec<(usize, Option<usize>)> = listed
+            .into_iter()
+            .filter_map(|(key, backing)| {
                 let t = self.textures.get(&key)?;
                 let (a, b) = (t.info.memory as usize, (t.info.memory as usize).saturating_add(t.info.size));
                 if let Some(c) = &changed {
@@ -2665,6 +2728,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             t.texture = tex.clone();
             t.host_bytes = host_bytes;
             self.budget.live += host_bytes;
+            let fresh = !self.host.is_evicted(key);
+            self.budget.note_made(host_bytes, fresh);
             t.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
             let address = t.info.memory as u64;
@@ -2677,7 +2742,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             start_scanner();
             self.unloaded.insert(key);
             self.host.register_texture(key, &tex);
-            self.host.remirror_shown(key);
+            self.host.remirror_shown_tag(key, "alias");
         }
     }
 
@@ -2756,6 +2821,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let shown = self.shown_copy(key);
         self.textures.get_mut(&key).map(|t| {
             t.used = serial;
+            t.diag_read = serial; // LOCAL DIAG
             shown.unwrap_or_else(|| t.texture.clone())
         })
     }
@@ -2944,7 +3010,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .map(|t| &t.info)
             .or_else(|| self.copies_of.get(&placed).map(|(_, i)| i))
             .or_else(|| self.pending.get(&placed))
-            .or_else(|| self.shared.values().flatten().find(|(_, k, _)| *k == placed).map(|(_, _, i)| i));
+            .or_else(|| self.shared_view(placed));
         let Some(info) = info.cloned() else { return };
         if o.info.shows_placed_wide(&info) {
             self.share_with(address, placed, &info, obj, "placed first");
@@ -3086,7 +3152,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.full.insert(k);
             self.host.register_texture(k, &tex);
             self.host.set_dropped_levels(k, 0, desc.mips);
-            self.host.remirror_shown(k);
+            self.host.remirror_shown_tag(k, "full_levels");
         }
         let n = LEVEL_COPIES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let bytes = LEVEL_COPIES[2].fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
@@ -3156,6 +3222,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
+        #[cfg(target_os = "macos")]
+        memory_trace::note_texture(false, self.textures.get(&key).map(|t| t.info.size).or_else(|| self.pending.get(&key).map(|i| i.size)).unwrap_or(0)); // LOCAL DIAG
         self.texture_paths.aliases.remove(&key);
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
@@ -3173,6 +3241,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Placed views that show this texture ([`Self::alias_placed`]): those of the wider rule
         // keep it (the memory and what the GPU wrote there stay; only the object is gone), the
         // R9G9B9E5 ones go with it as before.
+        self.shared_index.take();
         let (mut heirs, gone): (Vec<_>, Vec<_>) =
             self.shared.remove(&key).unwrap_or_default().into_iter().partition(|(_, _, i)| share && i.format != 67);
         // The copy the GPU wrote through this object is a placed view's ([`Self::realize`] shared
@@ -3233,6 +3302,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.index_texture(first);
                 if !heirs.is_empty() {
                     self.shared.entry(first).or_default().append(&mut heirs);
+                    self.shared_index.take();
                 }
             } else if !heirs.is_empty() {
                 // The first of the views is the texture's from now on, under its own description.
@@ -3254,6 +3324,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.index_texture(placed);
                 if !heirs.is_empty() {
                     self.shared.entry(placed).or_default().append(&mut heirs);
+                    self.shared_index.take();
                 }
                 follow = Some(placed);
             }
@@ -3380,6 +3451,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if placement {
             self.texture_placed(address, key, pool, info.size);
         } else if self.placed.get(&address).is_some_and(|&(k, _)| k != key) {
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_PLACED_FATE=1): a view of memory another placed key owns.
+            if super::glue::diag_placed_fate_on() {
+                let owner = self.placed.get(&address).map_or(0, |&(k, _)| k);
+                let shape = |i: &TextureInfo| format!("fmt {} dim {:?} {}x{}x{} mips {} size {} flags {:#x}", i.format, i.dimension, i.width, i.height, i.depth_or_layers, i.layout.mips.len(), i.size, i.flags);
+                let owner_shape = self.textures.get(&owner).map(|t| shape(&t.info)).or_else(|| self.pending.get(&owner).map(shape)).unwrap_or_else(|| "owner has no record".into());
+                super::glue::diag_placed_fate("address_owned_by_other_key", key, address,
+                    format!("view {} | owner {owner:#x} {owner_shape} made {}", shape(&info), self.textures.contains_key(&owner)));
+            }
             return;
         } else if self.host.is_covered(key) {
             // The title copies the record of a copy given up as covered: the view is in use, the
@@ -3619,7 +3698,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .map(|t| &t.info)
             .or_else(|| self.copies_of.get(&placed).map(|(_, i)| i))
             .or_else(|| self.pending.get(&placed))
-            .or_else(|| self.shared.values().flatten().find(|(_, k, _)| *k == placed).map(|(_, _, i)| i));
+            .or_else(|| self.shared_view(placed));
         let Some(info) = info.filter(|i| object.shows_placed(i)).cloned() else { return };
         self.share_with(address, placed, &info, obj, "placed first");
     }
@@ -3628,6 +3707,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     fn share_with(&mut self, address: u64, key: usize, info: &TextureInfo, obj: usize, order: &'static str) -> bool {
         let Some(texture) = self.texture_of(obj) else { return false };
         // What the view showed until now goes: a copy of its own, or its share of another object.
+        self.shared_index.take();
         for views in self.shared.values_mut() {
             views.retain(|(_, k, _)| *k != key);
         }
@@ -3648,9 +3728,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let levels = self.textures.get(&owner).map_or(0, |t| t.info.layout.mips.len().max(1));
         self.host.set_dropped_levels(key, dropped, levels.saturating_sub(dropped));
         self.shared.entry(obj).or_default().push((address, key, info.clone()));
+        self.shared_index.take();
         if switch::on(switch::SHARE) || switch::on(switch::REMIRROR) {
             // Entries a shader reaches by an index it computes are in no table: written now.
-            self.host.remirror_shown(key);
+            self.host.remirror_shown_tag(key, "share");
         }
         static ALIASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = ALIASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -3675,7 +3756,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// The resource object whose host texture placed view `key` names ([`Self::alias_placed`]).
     fn sharing_object(&self, key: usize) -> Option<usize> {
-        self.shared.iter().find(|(_, views)| views.iter().any(|(_, k, _)| *k == key)).map(|(&object, _)| object)
+        self.shared_index().get(&key).map(|&(object, _)| object)
+    }
+
+    /// The object sharing view `key` and that view's information, as the first match of a walk
+    /// of `shared` finds them (a walk per call cost ~2% of the host thread in a world frame).
+    fn shared_view(&self, key: usize) -> Option<&TextureInfo> {
+        self.shared_index().get(&key).and_then(|&(object, i)| self.shared.get(&object)?.get(i)).map(|(_, _, info)| info)
+    }
+
+    fn shared_index(&self) -> &baremetal_core::fast_hash::HashMap<usize, (usize, usize)> {
+        self.shared_index.get_or_init(|| {
+            let mut index = baremetal_core::fast_hash::HashMap::default();
+            for (&object, views) in &self.shared {
+                for (i, (_, key, _)) in views.iter().enumerate() {
+                    index.entry(*key).or_insert((object, i));
+                }
+            }
+            index
+        })
     }
 
     /// Releases the textures placed in pools the title released since the last call.
@@ -3804,6 +3903,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let prepared = prepare(&batch);
             self.sync_apply(prepared);
         }
+        self.diag_show_filled();
+    }
+
+    /// LOCAL DIAG (BAREMETAL_DIAG_SHOW_FILLED): shows the copies held back at realize that were uploaded since.
+    pub(crate) fn diag_show_filled(&mut self) {
+        let keys = DIAG_SHOW_NOW.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        for key in keys {
+            if switch::on(switch::REMIRROR) {
+                self.host.remirror_shown_tag(key, "diagfill");
+            }
+            DIAG_SHOW_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if env_set!("BAREMETAL_DIAG_SHOW_FILLED") && last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+            *last = Some(std::time::Instant::now());
+            tracing::warn!(held = DIAG_SHOW_COUNTS[0].load(std::sync::atomic::Ordering::Relaxed),
+                shown_after_upload = DIAG_SHOW_COUNTS[1].load(std::sync::atomic::Ordering::Relaxed),
+                waiting = DIAG_SHOW_AFTER_UPLOAD.with(|s| s.borrow().len()),
+                "DIAG_SHOW_FILLED: copies shown only once filled, so far");
+        }
     }
 
     /// The textures a submission must read: those not uploaded yet, and those the scanner or
@@ -3888,6 +4008,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     &mut self.probe_buf,
                     &mut dirty,
                 );
+                diag_tag_sources(&dirty, "glyph-probe"); // LOCAL DIAG
                 if frame != 0 && out.2 > 0 {
                     self.glyph_probe_frame = frame;
                 }
@@ -3907,10 +4028,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let budget = budget.map(|b| self.round_probe_budget(frame, b));
         let until = budget.map(|budget| started + budget);
         probe_round(&pools, &mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, Some(self.sync_serial), &glyph_visited[..glyph_count], &mut self.probe_buf, &mut dirty);
+        diag_tag_sources(&dirty, "hot-probe"); // LOCAL DIAG
         // The blank ones get a budget of their own: a busy movie must not starve its next planes.
         let hot = std::time::Instant::now();
         let until = budget.map(|budget| hot + budget);
         probe_round(&pools, &mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, None, &glyph_visited[..glyph_count], &mut self.probe_buf, &mut dirty);
+        diag_tag_sources(&dirty, "blank-probe"); // LOCAL DIAG
         sync_phase(lock_traced(), 3, phase_started);
         let probe_spent = [(hot - started) + glyph_elapsed[0], hot.elapsed() + glyph_elapsed[1]];
         self.record_probe_time(frame, probe_spent[0] + probe_spent[1]);
@@ -3918,6 +4041,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             SyncCost { probe: probe_spent, hot: self.hot_keys.len() as u64, ..Default::default() }.log(self.shared.len());
         }
         let unloaded = std::mem::take(&mut self.unloaded);
+        diag_tag_sources(&unloaded, "unloaded"); // LOCAL DIAG
         self.jobs(keys_to_sync(&unloaded, &dirty))
     }
 
@@ -4057,8 +4181,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if pool_gen == self.trimmed_pool_gen {
                 return;
             }
-            self.trimmed_pool_gen = pool_gen;
-            self.trimmed_queue = self.trimmed.iter().copied().collect();
+            let since = std::mem::replace(&mut self.trimmed_pool_gen, pool_gen);
+            // `TEXTURE_CHECKS_BY_RANGE` (on unless 0): the trimmed copies over the ranges the pool
+            // table changed since the last refill, found in the range index, not all of them at every
+            // change (each check walks the copy's levels and the entries showing it: ~1.5% of the host
+            // thread in a world frame). All of them when the change log does not reach back, and at
+            // least every [`TRIMMED_FULL_EVERY`], for whatever else may let a copy grow.
+            let full_due = !checks_by_range() || self.trimmed_full_at.is_none_or(|t| t.elapsed() >= TRIMMED_FULL_EVERY);
+            match pools.changed_since(since).filter(|_| !full_due) {
+                Some(ranges) => {
+                    self.ensure_range_index();
+                    let mut keys = Vec::new();
+                    for (start, end) in ranges {
+                        self.range_index.touching(range_index::Space::Title, start, end.max(start + 1), &mut keys);
+                    }
+                    keys.retain(|k| self.trimmed.contains(k));
+                    keys.sort_unstable();
+                    keys.dedup();
+                    self.trimmed_queue = keys;
+                }
+                None => {
+                    self.trimmed_full_at = Some(std::time::Instant::now());
+                    self.trimmed_queue = self.trimmed.iter().copied().collect();
+                }
+            }
         }
         let keys = self
             .trimmed_queue
@@ -4080,18 +4226,96 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let Ok(new_tex) = self.host.texture(&new_desc) else {
                 continue;
             };
-            self.remake_copy(key, new_tex, new_dropped, &new_desc, true);
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_GROW_DEFERRED=1): the black-flash
+            // intervention test: the grown copy shows once filled (`swap_later`), not at once.
+            self.remake_copy(key, new_tex, new_dropped, &new_desc, !env_set!("BAREMETAL_DIAG_GROW_DEFERRED"));
             if new_dropped <= floor {
                 self.trimmed.remove(&key);
             }
         }
     }
 
-    /// With `BAREMETAL_TEXTURE_SAMPLED_LEVELS`, a copy keeps only the levels the title still has,
-    /// as [`Self::upgrade_trimmed_textures`] gives it back those the title maps again. The title's
-    /// streaming frees the finest levels of textures it moves away from, and the copies kept them:
-    /// at the headless intro's peak they held 1.5 GB of levels the title had unmapped or no view
-    /// sampled (5 Dec). Each sync, the copies over title memory whose mappings changed since the
+    /// Fix 1 (LOCAL DIAG experiment, `BAREMETAL_DIAG_SHARE_TARGETS=1`): render targets the title
+    /// places over one stretch of pool memory share it there, one place holding different targets
+    /// at different times (the console's transient targets). When the first target of such a group
+    /// is made, every one of the group not made yet is made with it in one shared block
+    /// ([`ResourceBackend::create_texture_group`]): in pool order, each after every earlier one
+    /// whose pool range ends before it starts, so two targets the title keeps apart (that may be
+    /// in use together) never share memory. The others wait in [`Title::premade`]. `None`: make it
+    /// on its own (not a target, not in one pool range, no group, or the backend does not share).
+    fn target_group_texture(&mut self, key: usize, info: &TextureInfo, desc: &TextureDesc) -> Option<Rc<B::Texture>> {
+        if let Some((tex, made_for)) = self.premade.remove(&key) {
+            let same = |d: &TextureDesc| (d.width, d.height, d.depth_or_layers, d.mips, d.format, d.render_target, d.unordered_access);
+            if same(&made_for) == same(desc) {
+                SHARED_TARGETS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(tex);
+            }
+        }
+        if !info.render_target() || !(self.budget.share_targets || env_set!("BAREMETAL_DIAG_SHARE_TARGETS")) {
+            return None;
+        }
+        let pools = self.host.memory();
+        let place = |i: &TextureInfo| {
+            let r = pools.pool_ranges(i.memory as u64, i.size as u64);
+            (r.len() == 1 && r[0].2 >= i.size as u64).then(|| (r[0].0, r[0].1, r[0].1 + i.size as u64))
+        };
+        let (pool, start, end) = place(info)?;
+        let mut members: Vec<(u64, u64, usize)> = self
+            .pending
+            .iter()
+            .filter(|&(&k, i)| k != key && i.render_target() && !self.premade.contains_key(&k))
+            .filter_map(|(&k, i)| place(i).filter(|p| p.0 == pool).map(|p| (p.1, p.2, k)))
+            .collect();
+        members.push((start, end, key));
+        members.sort_unstable();
+        // The run of members connected through overlapping pool ranges that holds `key`.
+        let (mut group, mut run, mut reach) = (None, Vec::new(), 0u64);
+        for m in members {
+            if !run.is_empty() && m.0 >= reach {
+                if run.iter().any(|r: &(u64, u64, usize)| r.2 == key) {
+                    group = Some(std::mem::take(&mut run));
+                    break;
+                }
+                run.clear();
+            }
+            reach = if run.is_empty() { m.1 } else { reach.max(m.1) };
+            run.push(m);
+        }
+        let group = group.or_else(|| run.iter().any(|r| r.2 == key).then_some(run))?;
+        if group.len() < 2 {
+            return None;
+        }
+        let mut items = Vec::with_capacity(group.len());
+        let mut ends: Vec<(u64, u64)> = Vec::with_capacity(group.len());
+        let mut size = 0u64;
+        for &(s, e, k) in &group {
+            let d = if k == key { desc.clone() } else { self.pending[&k].host_desc_without(0)? };
+            let (bytes, align) = self.host.backend.texture_size_and_align(&d)?;
+            let after = ends.iter().filter(|&&(pool_end, _)| pool_end <= s).map(|&(_, block_end)| block_end).max().unwrap_or(0);
+            let offset = after.div_ceil(align) * align;
+            ends.push((e, offset + bytes));
+            size = size.max(offset + bytes);
+            items.push((d, offset));
+        }
+        let textures = self.host.backend.create_texture_group(&items, size).ok()?;
+        let own: u64 = items.iter().map(|(d, _)| self.host.backend.texture_size_and_align(d).map_or(0, |s| s.0)).sum();
+        SHARED_TARGETS[0].fetch_add(group.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        SHARED_TARGETS[2].fetch_add(own.saturating_sub(size), std::sync::atomic::Ordering::Relaxed);
+        let mut mine = None;
+        for ((_, _, k), (tex, (d, _))) in group.iter().zip(textures.into_iter().zip(items)) {
+            let tex = Rc::new(tex);
+            if *k == key {
+                mine = Some(tex);
+            } else {
+                self.premade.insert(*k, (tex, d));
+            }
+        }
+        mine
+    }
+
+    /// Fix 2a (LOCAL DIAG experiment, `BAREMETAL_DIAG_FOLLOW_LEVELS=1`): a copy keeps only the
+    /// levels the title still has, as [`Self::upgrade_trimmed_textures`] gives it back those the
+    /// title maps again. Each sync, the copies over title memory whose mappings changed since the
     /// last ([`PoolTable::changed_since`]; all when that log ran out) are checked: one holding finer
     /// levels than it would be made with now (the title unmapped them, or no entry showing it
     /// samples them) is made again without them, filled at this sync and shown from the next
@@ -4146,7 +4370,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.shrink_copies(wanted);
     }
 
-    /// Makes each copy `(key, levels)` again without its leading levels up to `levels`
+    /// Fix 2a: makes each copy `(key, levels)` again without its leading levels up to `levels`
     /// (the title's level numbers), filled by ONE GPU copy of the levels it keeps from the copy it
     /// has: no title memory is read or converted again. The copies run at once on their own queue;
     /// each new copy is shown once its GPU copy has finished ([`Self::finish_shrinks`]), the old
@@ -4208,7 +4432,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    /// Copies whose GPU copy ([`Self::shrink_copies`]) has finished are shown, unless the
+    /// Fix 2a: copies whose GPU copy ([`Self::shrink_copies`]) has finished are shown, unless the
     /// copy was made again meanwhile; each joins the trimmed copies made whole again when the title
     /// maps the levels back ([`Self::upgrade_trimmed_textures`]).
     pub(super) fn finish_shrinks(&mut self) {
@@ -4241,6 +4465,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if levels > floor {
                 self.trimmed.insert(key);
             }
+            FOLLOWED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            FOLLOWED[1].fetch_add(old_bytes.saturating_sub(new_bytes), std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -4250,6 +4476,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// it was filled (`read_marks.rs`, `finish_swaps`), so work running meanwhile never reads a
     /// blank copy.
     pub(super) fn remake_copy(&mut self, key: usize, new_tex: Rc<B::Texture>, dropped: usize, desc: &TextureDesc, show_now: bool) {
+        if env_set!("BAREMETAL_DIAG_POP")
+            && let Some(t) = self.textures.get(&key)
+            && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0 || t.gpu_written)
+        {
+            read_marks::note_gpu_written("remade", key, &t.info, false, t.gpu_written);
+        }
         let new_host_bytes = match self.host.backend.texture_bytes(&new_tex) {
             0 => host_texture_bytes(desc),
             b => b,
@@ -4286,10 +4518,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut keys = vec![key];
         keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&s, _)| s));
         keys.extend(self.shared.get(&key).into_iter().flatten().map(|&(_, s, _)| s));
+        diag_gw_remade("show_copy", key, self.textures.get(&key).map(|t| (t.gpu_written, t.info.width, t.info.height, t.info.format))); // LOCAL DIAG
         for k in keys {
             self.host.register_texture(k, tex);
             self.host.set_dropped_levels(k, dropped, host_mips);
-            self.host.remirror_shown(k);
+            self.host.remirror_shown_tag(k, "show_copy");
         }
     }
 
@@ -4310,20 +4543,32 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.finish_swaps();
         self.take_read_marks();
         self.keep_sampled_levels();
+        self.texture_windows_out();
         let timed = lock_traced();
         let t = std::time::Instant::now();
         self.keep_to_budget();
         let t = sync_phase(timed, 1, t);
-        self.give_up_covered();
+        // `COVERED_ONCE_A_FRAME` (on unless 0): the sweep of the covered copies, 512 a call, at the
+        // first sync of a frame. At every one of a frame's ~18 syncs it re-checked the same copies
+        // ~3 times a frame (a heap walk each), ~2.6% of the host thread in a world frame; a copy
+        // that may go now goes at most a frame later. Tests sync many times within one frame.
+        let frame = crate::frame::current();
+        if cfg!(test) || !covered_once_a_frame() || self.covered_frame != frame {
+            self.covered_frame = frame;
+            self.give_up_covered();
+        }
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
         self.stale_audit();
         let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
+        diag_tag_sources(&dirty, "scanner"); // LOCAL DIAG
         #[cfg(target_os = "macos")]
         self.collect_texture_writes(&mut dirty);
+        diag_tag_sources(&dirty, "write-watch"); // LOCAL DIAG
         if switch::on(switch::CPU_TEXTURE_REFRESH) {
             self.refresh_named(&mut dirty);
         }
+        diag_tag_sources(&dirty, "cpu-refresh"); // LOCAL DIAG
         dirty
     }
 
@@ -4699,6 +4944,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cost.blank += u64::from(r.blank);
             if !t.info.render_target() {
                 if r.blank && !t.blank {
+                    // LOCAL DIAG (BAREMETAL_DIAG_BLANK_OVER=1): a copy with content uploaded as all zeros, with the
+                    // frame (presents so far) it happened in, to match the capture's pop frames.
+                    if env_set!("BAREMETAL_DIAG_BLANK_OVER") {
+                        tracing::warn!(frame = super::glue::present_count(), key = format!("{key:#x}"), w = t.info.width,
+                            h = t.info.height, fmt = t.info.format, uploads = t.uploads, unreadable = r.unreadable,
+                            "DIAG_BLANK_OVER: a copy that had content was uploaded as all zeros");
+                    }
                     blank_keys.push(key);
                 } else if covered {
                     t.hot_until = 0;
@@ -4727,6 +4979,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     tracing::info!(key = format!("{key:#x}"), fmt = t.info.format, w = t.info.width, h = t.info.height, size = t.info.size, at = format!("{:#x}", t.info.memory as usize), uploads = t.uploads, blank = r.blank, hot = t.hot_until != 0, sampled_sees = t.sampled_sees_writes, "movie plane upload");
                 }
             }
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_UPLOAD_FRAMES=1): every upload, one line per frame (key@address).
+            if env_set!("BAREMETAL_DIAG_UPLOAD_FRAMES") && !levels.is_empty() {
+                diag_upload_frame(key, t.info.memory as usize, t.info.width, t.info.height);
+            }
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_SMALL_UPLOADS=1): every upload of a texture of at most 64
+            // texels (the lighting's 1x1 values), with the frame, the address and the first 16 bytes uploaded.
+            if t.info.width * t.info.height <= 64 && env_set!("BAREMETAL_DIAG_SMALL_UPLOADS") && !levels.is_empty() {
+                let bytes = read_memory(t.info.memory as *const u8, 16);
+                let hex: Vec<String> = bytes.chunks(4).map(|c| c.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
+                tracing::warn!(frame = super::glue::present_count(), key = format!("{key:#x}"), w = t.info.width, h = t.info.height,
+                    fmt = t.info.format, at = format!("{:#x}", t.info.memory as usize), uploads = t.uploads, gpu_written = t.gpu_written,
+                    words = hex.join(","), "DIAG_SMALL_UPLOAD");
+            }
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_GPU_UPLOADS=1): the lighting-dip study: every title-memory
+            // upload into a texture the GPU writes, with the frame (presents so far) and the upload count.
+            if env_set!("BAREMETAL_DIAG_GPU_UPLOADS")
+                && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0)
+                && !levels.is_empty()
+            {
+                let source = DIAG_SOURCES.with(|s| s.borrow().get(&key).copied().unwrap_or("other"));
+                tracing::warn!(frame = super::glue::present_count(), key = format!("{key:#x}"), w = t.info.width, h = t.info.height,
+                    fmt = t.info.format, rt = t.info.render_target(), uav = t.info.flags & UNORDERED_ACCESS != 0,
+                    uploads = t.uploads, gpu_written = t.gpu_written, blank = r.blank, source,
+                    ever_unordered = host.ever_unordered(key), "DIAG_GPU_UPLOAD");
+            }
             // Pass trace: uploads from title memory into textures the GPU writes (targets, UAVs).
             if super::pass_on() && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0) {
                 eprintln!("PASSUPLOAD key={key:#x} fmt={} {}x{} at={:#x} rt={} uav={} uploads={} blank={} unreadable={}", t.info.format, t.info.width, t.info.height, t.info.memory as usize, t.info.render_target(), t.info.flags & UNORDERED_ACCESS != 0, t.uploads, r.blank, r.unreadable);
@@ -4739,6 +5016,57 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 record_watch_upload(key, &t.info, t.uploads, r.blank, reason);
             }
+            if env_set!("BAREMETAL_DIAG_POP") && !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
+                read_marks::note_content(key, &t.info, r.blank, t.uploads, t.uploaded_mips, r.hash, !levels.is_empty());
+            } else if env_set!("BAREMETAL_DIAG_POP") && !levels.is_empty() {
+                read_marks::note_gpu_written("upload of title memory", key, &t.info, r.blank, t.gpu_written);
+            }
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_UAV_GPU_OWNED=1): the intervention test for
+            // the black flashes: a texture the GPU may write (render target, unordered access) takes
+            // title memory once, never again over what the GPU wrote.
+            let levels = if env_set!("BAREMETAL_DIAG_UAV_GPU_OWNED")
+                && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0)
+                && t.uploads > 0
+            {
+                static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(skipped = n, "DIAG_UAV_GPU_OWNED: title-memory uploads into GPU-written textures skipped so far");
+                }
+                Vec::new()
+            } else {
+                levels
+            };
+            // LOCAL DIAG (BAREMETAL_DIAG_EARLY_UPLOADS=1): an upload of memory a queued GPU copy still writes; with
+            // BAREMETAL_DIAG_DEFER_EARLY_UPLOADS=1 it is skipped (the copy keeps its texels; the memory is read
+            // again at a later sync, once the copy has run).
+            if super::host::diag_early_on() && !t.info.render_target() {
+                let lo = t.info.memory as u64;
+                let hi = lo + t.info.size as u64;
+                let early = super::host::DIAG_EARLY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).iter()
+                    .any(|&(a, b, m)| a < hi && b > lo && !host.backend.work_done(m));
+                if early {
+                    tracing::warn!(frame = super::glue::present_count(), key = format!("{key:#x}"), w = t.info.width,
+                        h = t.info.height, fmt = t.info.format, uploads = t.uploads, blank = r.blank,
+                        "DIAG_EARLY_UPLOAD: texture memory uploaded while a GPU copy into it was still queued");
+                    if env_set!("BAREMETAL_DIAG_DEFER_EARLY_UPLOADS") {
+                        continue;
+                    }
+                }
+            }
+            // LOCAL DIAG (BAREMETAL_DIAG_TEXTURE_EVENTS=1): uploads of textures >= 256x256 with their all-zero levels.
+            if env_set!("BAREMETAL_DIAG_TEXTURE_EVENTS")
+                && !t.info.render_target()
+                && t.info.width >= 256
+                && t.info.height >= 256
+                && !levels.is_empty()
+            {
+                let zero = levels.iter().filter(|l| l.texels.iter().all(|&b| b == 0)).count();
+                let mips: Vec<usize> = levels.iter().map(|l| l.mip).collect();
+                tracing::warn!(frame = super::glue::present_count(), key = format!("{key:#x}"), w = t.info.width, h = t.info.height,
+                    levels = levels.len(), zero_levels = zero, first_mip = mips.iter().min().copied().unwrap_or(0),
+                    uploads = t.uploads, blank = r.blank, "DIAG_TEX_UPLOAD");
+            }
             upload(&host.backend, &t.texture, levels);
             barrier_mapped.remove(&key);
             t.last = Some(r.hash);
@@ -4746,6 +5074,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 Ok(()) => {
                     t.uploads += 1;
                     stats.detiles += 1;
+                    if DIAG_SHOW_AFTER_UPLOAD.with(|s| s.borrow_mut().remove(&key)) {
+                        DIAG_SHOW_NOW.with(|s| s.borrow_mut().push(key)); // LOCAL DIAG: shown after the loop
+                    }
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
                     }
@@ -4827,8 +5158,12 @@ impl TextureUploads {
         if parallel_uploads() && self.0.len() > 1 && bytes >= PARALLEL_UPLOAD_MIN && helpers::on() {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let jobs = Jobs(&self.0);
+            // Biggest first, as in `prepare_with`: the threads end together.
+            let mut order: Vec<usize> = (0..self.0.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(self.0[i].1.iter().map(|l| l.texels.len()).sum::<usize>()));
             let work = || loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&i) = order.get(k) else { break };
                 let Some((tex, levels)) = jobs.get(i) else { break };
                 upload_staged(tex, levels);
             };
@@ -5124,8 +5459,18 @@ impl Prepared {
     }
 }
 
-/// Threads a submission's textures are read on (the submitting thread is one of them).
-const SYNC_THREADS: usize = 6;
+/// Threads a submission's textures are read on (the submitting thread is one of them):
+/// `BAREMETAL_SYNC_THREADS` (2-12), else 6. Read once.
+pub(super) fn sync_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        baremetal_core::switches::SYNC_THREADS
+            .var()
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(6, |n| n.clamp(2, 12))
+    })
+}
 /// Texture memory read at a time: its detiled copy is held until it is uploaded.
 const SYNC_BATCH: usize = 256 << 20;
 
@@ -5154,20 +5499,26 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
 /// this batch.
 fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
     let started = std::time::Instant::now();
+    // Biggest first: the threads finish together instead of waiting for one that took a large
+    // texture last (the submitting thread waited for the helpers ~2% of its time, SA5, 9 Dec).
+    // The results keep the jobs' order.
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(jobs[i].size));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     let work = || {
         let mut tiled = Vec::new();
         loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(job) = jobs.get(i) else { break };
+            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&i) = order.get(k) else { break };
+            let job = &jobs[i];
             let ready = job.read(&mut tiled);
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
         }
     };
     if !(pooled && jobs.len() > 1 && helpers::run(&work)) {
         std::thread::scope(|s| {
-            for _ in 1..SYNC_THREADS.min(jobs.len()) {
+            for _ in 1..sync_threads().min(jobs.len()) {
                 // Without the thread, the others (this one at least) read its share.
                 let _ = std::thread::Builder::new().name("baremetal texture read".into()).spawn_scoped(s, work);
             }
@@ -5353,6 +5704,19 @@ fn sync_phase(timed: bool, i: usize, since: std::time::Instant) -> std::time::In
 /// Covered copies a sync checks at most ([`Title::give_up_covered`]).
 pub(super) const COVERED_CHECKS: usize = 512;
 
+/// `TEXTURE_CHECKS_BY_RANGE`: the longest the trimmed copies go without a check of all of them.
+const TRIMMED_FULL_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `TEXTURE_CHECKS_BY_RANGE` (on unless 0), read once.
+fn checks_by_range() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::TEXTURE_CHECKS_BY_RANGE)
+}
+
+/// `COVERED_ONCE_A_FRAME` (on unless 0), read once.
+fn covered_once_a_frame() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::COVERED_ONCE_A_FRAME)
+}
+
 /// The texture budget: how many bytes of sampled host texture copies the host keeps before it
 /// gives up the least recently used of those it may ([`Title::keep_to_budget`]).
 #[derive(Default)]
@@ -5379,17 +5743,92 @@ pub struct Budget {
     idle_clock: std::collections::VecDeque<(u64, std::time::Instant)>,
     /// How long a copy goes unused before it is given up under the budget (`None`: [`IDLE_AFTER`]).
     pub(super) idle_after: Option<std::time::Duration>,
-    /// For tests: copies drop the levels the title drops ([`Title::follow_title_levels`]) without
-    /// `BAREMETAL_TEXTURE_SAMPLED_LEVELS`.
+    /// Copies made in the last [`BURST_WINDOW`], with when and their bytes: a scene loading at once.
+    made_lately: std::collections::VecDeque<(std::time::Instant, u64)>,
+    /// LOCAL DIAG (generations): copies of textures never made before (not remade after being
+    /// given up), when, how many bytes, at which serial; for [`Title::generation_due`].
+    fresh_lately: std::collections::VecDeque<(std::time::Instant, u64, u64)>,
+    /// LOCAL DIAG (generations): armed once a wave of fresh copies is over.
+    gen_armed: bool,
+    /// For tests: the bytes a burst takes and how long a copy given up for one must have gone
+    /// unused (`None`: [`BURST_BYTES`], [`BURST_MIN_IDLE`]).
+    pub(super) burst: Option<(u64, std::time::Duration)>,
+    /// The mark ([`MARK_QUIET`]): the submission loading last went quiet at; copies made at or
+    /// before it are the old place's.
+    mark: Option<u64>,
+    /// Whether the next sustained load gives up the copies made before [`Self::mark`] (one give-up
+    /// a mark).
+    armed: bool,
+    /// Since when copies have been made at the loading rate, and since when not.
+    loading_since: Option<std::time::Instant>,
+    quiet_since: Option<std::time::Instant>,
+    /// For tests: the loading rate (bytes within [`BURST_WINDOW`]), how long quiet makes a mark, and
+    /// how long a load runs before the old copies go (`None`: [`MARK_RATE`], [`MARK_QUIET`],
+    /// [`MARK_LOAD`]).
+    pub(super) mark_timing: Option<(u64, std::time::Duration, std::time::Duration)>,
+    /// For tests: the generation rule (`BAREMETAL_DIAG_GEN`), listed copies included.
+    pub(super) gen_listed: bool,
+    /// Fix 2a (LOCAL DIAG experiment, `BAREMETAL_DIAG_FOLLOW_LEVELS=1`; on for tests): copies drop
+    /// the levels the title drops ([`Title::follow_title_levels`]).
     pub(super) follow_levels: bool,
     /// The pool table generation [`Title::follow_title_levels`] last looked at.
     pub(super) follow_gen: u64,
     /// Copies [`Title::follow_title_levels`] found holding dropped levels but left for a later
     /// sync ([`FOLLOW_PER_SYNC`]).
     pub(super) follow_later: Vec<usize>,
+    /// Fix 1 (LOCAL DIAG experiment, `BAREMETAL_DIAG_SHARE_TARGETS=1`; on for tests): render
+    /// targets over one stretch of pool memory share a block ([`Title::target_group_texture`]).
+    pub(super) share_targets: bool,
 }
 
 impl Budget {
+    /// Whether the generation rule is on (LOCAL DIAG experiment, `BAREMETAL_DIAG_GEN=1`). It needs
+    /// the GPU's progress: a copy goes only once all work that may read it has finished, so the
+    /// submission path tracks epochs for it as for `BAREMETAL_COLD_HEAP_EVICT`.
+    pub(super) fn generations(&self) -> bool {
+        self.gen_listed || env_set!("BAREMETAL_DIAG_GEN")
+    }
+}
+
+impl Budget {
+    /// A copy of `bytes` was made now (with a budget): counted towards a burst for
+    /// [`BURST_WINDOW`].
+    fn note_made(&mut self, bytes: u64, fresh: bool) {
+        if self.limit == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        while self.made_lately.front().is_some_and(|&(at, _)| now.saturating_duration_since(at) > BURST_WINDOW) {
+            self.made_lately.pop_front();
+        }
+        self.made_lately.push_back((now, bytes));
+        if fresh && self.generations() {
+            while self.fresh_lately.front().is_some_and(|&(at, _, _)| now.saturating_duration_since(at) > BURST_WINDOW) {
+                self.fresh_lately.pop_front();
+            }
+            self.fresh_lately.push_back((now, bytes, self.serial));
+        }
+    }
+
+    /// Bytes of fresh copies (textures never made before) in the last [`BURST_WINDOW`] before
+    /// `now`, and the serial of the first of them.
+    fn fresh_within(&self, now: std::time::Instant) -> (u64, Option<u64>) {
+        let recent = self.fresh_lately.iter().filter(|&&(at, _, _)| now.saturating_duration_since(at) <= BURST_WINDOW);
+        recent.fold((0, None), |(sum, first), &(_, b, s)| (sum + b, Some(first.map_or(s, |f: u64| f.min(s)))))
+    }
+
+    /// For tests: forgets the copies made lately (no burst pending).
+    #[cfg(test)]
+    pub(super) fn forget_made(&mut self) {
+        self.made_lately.clear();
+        self.fresh_lately.clear();
+    }
+
+    /// Bytes of the copies made in the last [`BURST_WINDOW`] before `now`.
+    fn made_within(&self, now: std::time::Instant) -> u64 {
+        self.made_lately.iter().filter(|&&(at, _)| now.saturating_duration_since(at) <= BURST_WINDOW).map(|&(_, b)| b).sum()
+    }
+
     /// Whether the trace logs at this submission's check (once a second).
     fn trace_due(&self) -> bool {
         env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") && self.logged.is_none_or(|t| t.elapsed().as_secs() >= 1)
@@ -5406,9 +5845,57 @@ pub(super) const RECHECK: u64 = 64;
 /// minutes (none unused for five minutes or more); of copies unused for under a minute, 203 MB were.
 pub(super) const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// LOCAL DIAG (not for commit): copies given up and made again so far (count, title bytes).
+pub(super) static MADE_AGAIN_SO_FAR: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Fix 2a (LOCAL DIAG experiment): copies made again without levels the title dropped, so far,
+/// and the host bytes that freed ([`Title::follow_title_levels`]).
+pub(super) static FOLLOWED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Copies [`Title::follow_title_levels`] makes smaller at one sync at most: a scene change drops
-/// levels of ~10,000 copies within seconds (window run, 5 Dec), spread over syncs.
+/// levels of ~10,000 copies within seconds (W1, 5 Dec), spread over syncs.
 pub(super) const FOLLOW_PER_SYNC: usize = 512;
+
+/// Fix 1 (LOCAL DIAG experiment): targets made in shared blocks so far, those of them made ahead
+/// and then used, and the bytes the sharing saved ([`Title::target_group_texture`]).
+pub(super) static SHARED_TARGETS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A scene loading at once: copies of at least [`BURST_BYTES`] made within this long. As many
+/// bytes of the least recently used copies that may be given up, unused for [`BURST_MIN_IDLE`],
+/// then go at once (the old place's textures make room for the new one's; the user's idea), not
+/// [`IDLE_AFTER`] later.
+pub(super) const BURST_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+/// See [`BURST_WINDOW`].
+pub(super) const BURST_BYTES: u64 = 128 << 20;
+/// See [`BURST_WINDOW`]: a copy used this lately belongs to what is on screen now and stays.
+pub(super) const BURST_MIN_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The user's mark rule: copies made at [`MARK_RATE`] or more (bytes within [`BURST_WINDOW`]) are a
+/// load. When no load has run for [`MARK_QUIET`], the submission then is the mark: what was made at
+/// or before it is the old place's. When a load then runs for [`MARK_LOAD`] (a new place), every
+/// copy made before the mark that may be given up goes at once; nothing made since the mark does
+/// (a burst rule that gave up copies made a moment before they were drawn made cutscenes load
+/// late). Fast cutscene cuts keep loading without a quiet gap: no new mark, no give-up among them.
+pub(super) const MARK_RATE: u64 = 32 << 20;
+
+/// LOCAL DIAG (generations): bytes of fresh copies within [`BURST_WINDOW`] that make a wave (a
+/// scene change): `BAREMETAL_DIAG_GEN_RATE_MIB`, 192 MiB by default. P8 (5 Dec): normal streaming
+/// grew the copies by at most ~70 MiB/s, a scene change by ~300 MiB/s.
+fn gen_rate() -> u64 {
+    static RATE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| {
+        std::env::var("BAREMETAL_DIAG_GEN_RATE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(192) << 20
+    })
+}
+/// See [`MARK_RATE`].
+pub(super) const MARK_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
+/// See [`MARK_RATE`].
+pub(super) const MARK_LOAD: std::time::Duration = std::time::Duration::from_secs(5);
+/// Copies given up by the mark rule ([`MARK_RATE`]), so far: how many and their bytes; and marks.
+pub(super) static MARK_GIVEN_UP: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Copies given up for a burst of new ones ([`BURST_WINDOW`]), so far: how many and their bytes.
+pub(super) static BURST_GIVEN_UP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Copies given up after [`IDLE_AFTER`] unused, so far: how many and their bytes.
 pub(super) static IDLE_GIVEN_UP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -5498,8 +5985,34 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// access), that no heap entry shows and no recorded or submitted work holds (the host's two
     /// references are all there are: `Title::textures` and the host's resources).
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
-        self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
+        self.evictable_but_use(key, t) && !self.host.texture_in_use(key)
+    }
+
+    /// [`Self::evictable`] without its dearest check, whether a heap entry shows the copy (a walk of
+    /// every heap): asked last, or once by a caller that needs the answer anyway.
+    fn evictable_but_use(&self, key: usize, t: &Tracked<B>) -> bool {
+        self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.heap_read_lately(key)
             && !self.texture_paths.aliases.contains_key(&key)
+    }
+
+    /// LOCAL DIAG experiment (the user's generations, `BAREMETAL_DIAG_GEN=1`): a wave of fresh
+    /// copies (textures never made before, [`gen_rate`] within [`BURST_WINDOW`]) is a scene change.
+    /// Once per wave, the serial its first fresh copy was made at: every copy made before it goes
+    /// (`keep_to_budget`). Armed again once the wave has ebbed to a quarter of the rate.
+    fn generation_due(&mut self) -> Option<u64> {
+        let now = std::time::Instant::now();
+        let rate = self.budget.mark_timing.map_or_else(gen_rate, |m| m.0);
+        let (fresh, began) = self.budget.fresh_within(now);
+        let b = &mut self.budget;
+        if fresh >= rate && b.gen_armed {
+            b.gen_armed = false;
+            MARK_GIVEN_UP[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return began;
+        }
+        if fresh <= rate / 4 {
+            b.gen_armed = true;
+        }
+        None
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
@@ -5548,6 +6061,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut by_start: HashMap<usize, (u64, u64)> = HashMap::new();
         let mut by_hash: HashMap<crate::native::content_hash::Hash, Sum> = HashMap::new();
         let mut ranges = Vec::new();
+        // LOCAL DIAG (not for commit): memory-only copies by pool range, for the superseded census.
+        let mut placed: Vec<(usize, usize, u64, u64, bool, usize)> = Vec::new();
         for (&key, t) in &self.textures {
             let ptr = Rc::as_ptr(&t.texture);
             let title = t.info.size as u64;
@@ -5591,6 +6106,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             add(&mut by_size[bucket], host, title);
             let at = pools.resolve(t.info.memory as u64, 1).map_or(t.info.memory as usize, |(_, at)| at as usize);
             ranges.push((at, t.info.size));
+            if self.holds_only_memory(key, t) {
+                placed.push((at, at + t.info.size, t.serial, host, self.host.texture_in_use(key), key));
+            }
             add(by_range.entry((at, t.info.size)).or_default(), host, title);
             let e = by_start.entry(at).or_default();
             e.0 += 1;
@@ -5607,6 +6125,118 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let same_start = extra(&mut by_start.values().map(|&(n, b)| (n, b, 0)));
         let same_bytes = extra(&mut by_hash.values().copied());
         let distinct = distinct_bytes(ranges);
+        // LOCAL DIAG: per pool window, how much memory-only texture copies cover (each byte once).
+        for w in [super::windows::window() as usize, 1usize << 20] {
+            let mut per: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+            let mut pool_len: HashMap<usize, usize> = HashMap::new();
+            for (&key, t) in &self.textures {
+                if !self.holds_only_memory(key, t) || self.texture_paths.aliases.contains_key(&key) {
+                    continue;
+                }
+                let Some((pool, ptr)) = pools.resolve(t.info.memory as u64, 1) else { continue };
+                pool_len.insert(pool.id, pool.len);
+                let (mut a, end) = (ptr as usize - pool.base, ptr as usize - pool.base + t.info.size);
+                while a < end {
+                    let win = a / w;
+                    let stop = end.min((win + 1) * w);
+                    per.entry((pool.id, win)).or_default().push((a, stop));
+                    a = stop;
+                }
+            }
+            let (_, maps) = pools.mappings();
+            let mut mapped: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+            for (_, len, p, off) in &maps {
+                pool_len.insert(p.id, p.len);
+                for win in off / w..=(off + len).saturating_sub(1) / w {
+                    mapped.insert((p.id, win));
+                }
+            }
+            let (mut only, mut mostly, mut cov_bytes, mut only_bytes) = (0usize, 0usize, 0u64, 0u64);
+            for &(pid, win) in &mapped {
+                let size = w.min(pool_len.get(&pid).copied().unwrap_or(w).saturating_sub(win * w));
+                let covered = per.get(&(pid, win)).map_or(0, |r| distinct_bytes(r.iter().map(|&(a, b)| (a, b - a)).collect()));
+                cov_bytes += covered;
+                if covered as usize * 100 >= size * 99 { only += 1; only_bytes += size as u64; }
+                else if covered as usize * 100 >= size * 75 { mostly += 1; }
+            }
+            tracing::info!("window census at {} KiB: mapped windows {} ({} MiB); texture copies cover {} MiB of them; windows >=99% texture {} ({} MiB), 75-99% texture {}",
+                w >> 10, mapped.len(), (mapped.len() * w) >> 20, cov_bytes >> 20, only, only_bytes >> 20, mostly);
+        }
+        // LOCAL DIAG: the same at 1 MiB counting cold uploaded memory-only copies only, plus pending textures and targets apart.
+        {
+            let w = 1usize << 20;
+            let mut per: HashMap<(usize, usize, u8), Vec<(usize, usize)>> = HashMap::new();
+            let mut add = |pools: &crate::native::memory::PoolTable, memory: u64, size: usize, kind: u8, per: &mut HashMap<(usize, usize, u8), Vec<(usize, usize)>>| {
+                let Some((pool, ptr)) = pools.resolve(memory, 1) else { return };
+                let (mut a, end) = (ptr as usize - pool.base, ptr as usize - pool.base + size);
+                while a < end {
+                    let win = a / w;
+                    let stop = end.min((win + 1) * w);
+                    per.entry((pool.id, win, kind)).or_default().push((a, stop));
+                    a = stop;
+                }
+            };
+            for (&key, t) in &self.textures {
+                if self.texture_paths.aliases.contains_key(&key) { continue; }
+                // 0: static streamed copy (one upload, real data); 2: target/GPU-written/UAV; 3: other copies.
+                let kind = if !self.holds_only_memory(key, t) { 2 } else if t.uploads == 1 && !t.blank && !self.glyph_keys.contains(&key) && !self.blank_keys.contains(&key) { 0 } else { 3 };
+                add(&pools, t.info.memory as u64, t.info.size, kind, &mut per);
+            }
+            for info in self.pending.values() {
+                add(&pools, info.memory as u64, info.size, 1, &mut per);
+            }
+            let mut by_win: HashMap<(usize, usize), [Vec<(usize, usize)>; 4]> = HashMap::new();
+            for ((pid, win, kind), r) in per {
+                by_win.entry((pid, win)).or_default()[kind as usize].extend(r);
+            }
+            // R1 static copies alone; R2 + pending overlap allowed; R3 + targets; R4 everything textured
+            let (mut r1, mut r2, mut r3, mut r4) = (0u64, 0u64, 0u64, 0u64);
+            for (_, kinds) in &by_win {
+                let cov = |ks: &[usize]| distinct_bytes(ks.iter().flat_map(|&k| kinds[k].iter().map(|&(a, b)| (a, b - a))).collect());
+                let full = w as u64;
+                if kinds[3].is_empty() && kinds[1].is_empty() && kinds[2].is_empty() && cov(&[0]) >= full { r1 += 1; }
+                if kinds[3].is_empty() && kinds[2].is_empty() && cov(&[0]) >= full { r2 += 1; }
+                if kinds[3].is_empty() && cov(&[0, 2]) >= full { r3 += 1; }
+                if cov(&[0, 1, 2, 3]) >= full { r4 += 1; }
+            }
+            tracing::info!("window census 1 MiB rules: R1 static copies only {r1} MiB; R2 +pending overlap {r2} MiB; R3 +targets {r3} MiB; R4 any texture {r4} MiB");
+        }
+        // A copy some later-made copy overlaps in title memory: what the title placed there since
+        // replaced its bytes, so this copy no longer holds what its memory holds.
+        let superseded = {
+            placed.sort_unstable_by_key(|p| p.0);
+            let mut gone: Vec<Option<usize>> = vec![None; placed.len()];
+            let mut active: Vec<usize> = Vec::new();
+            for i in 0..placed.len() {
+                let (at, _, serial, _, _, _) = placed[i];
+                active.retain(|&j| placed[j].1 > at);
+                for &j in &active {
+                    if placed[j].2 < serial { gone[j] = Some(i) } else { gone[i] = Some(j) }
+                }
+                active.push(i);
+            }
+            static DUMPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if DUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 6 == 5 {
+                let mut worst: Vec<(usize, usize)> = gone.iter().enumerate().filter_map(|(i, g)| g.map(|j| (i, j))).collect();
+                worst.sort_by_key(|&(i, _)| std::cmp::Reverse(placed[i].3));
+                let d = |k: usize| self.textures.get(&k).map_or_else(String::new, |t| format!(
+                    "{k:#x} fmt {} {}x{}x{} mips {} size {} serial {} made_at {} used {} uploads {} shown {} last {:?}",
+                    t.info.format, t.info.width, t.info.height, t.info.depth_or_layers, t.info.layout.mips.len(), t.info.size,
+                    t.serial, t.made_at, t.used, t.uploads, self.host.texture_in_use(k), t.last.map(|h| format!("{h:?}").chars().take(10).collect::<String>())));
+                for &(i, j) in worst.iter().take(12) {
+                    tracing::info!("superseded copy at pool {:#x}..{:#x}: {} | newer at {:#x}..{:#x}: {}",
+                        placed[i].0, placed[i].1, d(placed[i].5), placed[j].0, placed[j].1, d(placed[j].5));
+                }
+            }
+            let (mut n, mut b, mut sn, mut sb) = (0u64, 0u64, 0u64, 0u64);
+            for (i, p) in placed.iter().enumerate().filter(|(i, _)| gone[*i].is_some()) {
+                let _ = i;
+                n += 1;
+                b += p.3;
+                if p.4 { sn += 1; sb += p.3; }
+            }
+            format!("superseded (a later copy over their title memory) {n} ({} MiB host), of them shown {sn} ({} MiB)", mib(b), mib(sb))
+        };
         let mut formats: Vec<(String, Sum)> = by_format.into_iter().collect();
         formats.sort_by_key(|(_, s)| std::cmp::Reverse(s.1));
         let formats: Vec<String> = formats.iter().take(8).map(|(f, s)| format!("{f} {} {} MiB", s.0, mib(s.1))).collect();
@@ -5617,7 +6247,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .collect();
         let f = |n: &str, s: Sum| format!("{n} {} ({} MiB host, {} MiB title)", s.0, mib(s.1), mib(s.2));
         format!(
-            "{}; {}; {}, {}, {}, {}; {}; {}, of them in use {}; {}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB); not made now (given up or never named) {}; formats: {}; sizes: {}",
+            "{}; {}; {}, {}, {}, {}; {}; {}, of them in use {}; {}; {superseded}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB); not made now (given up or never named) {}; formats: {}; sizes: {}",
             f("copies", all),
             f("keys sharing another's copy", shared),
             f("targets and depth", targets),
@@ -5736,6 +6366,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let owner = self.owner_of(key);
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
+                t.diag_read = serial; // LOCAL DIAG
             }
         }
         named
@@ -5787,8 +6418,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let cold_use_limit = if self.cold_heap_evict { self.cold_use_limit() } else { None };
         let pressed = self.read_marks.on && cold_use_limit.is_some() && serial >= self.budget.next_check;
         // With a budget, copies unused for `IDLE_AFTER` go even under it (`IDLE_AFTER`).
-        let idle_check = self.budget.limit > 0 && serial >= self.budget.next_idle;
-        if !check && !pressed && !trace && !idle_check {
+        let idle_check = self.budget.limit > 0 && serial >= self.budget.next_idle
+            && !env_set!("BAREMETAL_DIAG_IDLE_OFF"); // LOCAL DIAG (not for commit): the A/B off arm
+        let gen_cut = if self.budget.generations() && self.budget.limit > 0 { self.generation_due() } else { None };
+        if !check && !pressed && !trace && !idle_check && gen_cut.is_none() {
             return;
         }
         // guess: under BAREMETAL_COLD_HEAP_EVICT=1, evict memory-only textures still in a heap
@@ -5804,26 +6437,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if named {
                 shown += t.host_bytes;
                 self.textures.get_mut(&key).expect("listed").used = serial;
-            } else if self.evictable(key, t) {
-                candidates.push((key, t.host_bytes, t.used));
-            } else if self.host.texture_in_use(key) {
-                shown += t.host_bytes;
-                if self.cold_heap_evict {
-                    if cold_use_limit.is_some_and(|limit| t.used <= limit)
-                        && !self.read_marks.trimmed(key)
-                        && (!self.read_marks.on || read_marks::may_trim(t))
-                        && self.holds_only_memory(key, t)
-                        && Rc::strong_count(&t.texture) <= 2
-                        && !self.texture_paths.aliases.contains_key(&key)
-                        && !self.heap_read_lately(key)
-                        && self.retired_epoch > 0
-                        && t.last_named_epoch < self.retired_epoch
-                        && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
-                    {
-                        cold_heap.push((key, t.host_bytes, t.used));
+            } else {
+                // One heap walk per copy: `evictable` asked whether an entry shows the copy, and one that
+                // was not evictable was asked again here (~0.4% of the host thread in a world frame).
+                let in_use = self.host.texture_in_use(key);
+                if !in_use && self.evictable_but_use(key, t) {
+                    candidates.push((key, t.host_bytes, t.used));
+                } else if in_use {
+                    shown += t.host_bytes;
+                    if self.cold_heap_evict {
+                        if cold_use_limit.is_some_and(|limit| t.used <= limit)
+                            && !self.read_marks.trimmed(key)
+                            && (!self.read_marks.on || read_marks::may_trim(t))
+                            && self.holds_only_memory(key, t)
+                            && Rc::strong_count(&t.texture) <= 2
+                            && !self.texture_paths.aliases.contains_key(&key)
+                            && !self.heap_read_lately(key)
+                            && self.retired_epoch > 0
+                            && t.last_named_epoch < self.retired_epoch
+                            && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
+                        {
+                            cold_heap.push((key, t.host_bytes, t.used));
+                        }
+                    } else {
+                        self.textures.get_mut(&key).expect("listed").used = serial;
                     }
-                } else {
-                    self.textures.get_mut(&key).expect("listed").used = serial;
                 }
             }
         }
@@ -5842,6 +6480,116 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     candidates.iter().filter(|c| c.2 <= limit).map(|c| c.0).collect()
                 }
                 _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        // The mark rule ([`MARK_RATE`]). LOCAL DIAG (not for commit): on with BAREMETAL_DIAG_MARK=1
+        // (it then replaces the burst rule); BAREMETAL_DIAG_MARK_LOAD_SECS sets MARK_LOAD.
+        // BAREMETAL_DIAG_GEN=1 (the user's generations, with BAREMETAL_SHADER_READ_MARKS=1): quiet for
+        // 4 s starts a generation; the first load after it gives up EVERY copy of the old one, listed
+        // in heap entries or not (entries cleared; a read of one makes it again through the marks),
+        // except what may not be freed: targets, GPU-written, held by recorded or unretired work,
+        // aliased, named by the submissions being made.
+        let generations = self.budget.generations();
+        let mark_on = !generations && (env_set!("BAREMETAL_DIAG_MARK") || self.budget.mark_timing.is_some());
+        let trigger: Option<u64> = if idle_check && mark_on {
+            let now = std::time::Instant::now();
+            let defaults = if generations {
+                (MARK_RATE, std::time::Duration::from_secs(4), std::time::Duration::ZERO)
+            } else {
+                (MARK_RATE, MARK_QUIET, MARK_LOAD)
+            };
+            let (rate, quiet, load) = self.budget.mark_timing.unwrap_or(defaults);
+            let load = std::env::var("BAREMETAL_DIAG_MARK_LOAD_SECS").ok().and_then(|v| v.parse::<u64>().ok())
+                .map_or(load, std::time::Duration::from_secs);
+            // LOCAL DIAG: BAREMETAL_DIAG_GEN_QUIET_SECS sets how long no loading starts a generation
+            // (0: every check without loading; the next load then drops all copies made before it).
+            let quiet = std::env::var("BAREMETAL_DIAG_GEN_QUIET_SECS").ok().and_then(|v| v.parse::<u64>().ok())
+                .map_or(quiet, std::time::Duration::from_secs);
+            let loading = self.budget.made_within(now) >= rate;
+            let b = &mut self.budget;
+            if loading {
+                b.quiet_since = None;
+                let since = *b.loading_since.get_or_insert(now);
+                if b.armed && now.saturating_duration_since(since) >= load {
+                    b.armed = false;
+                    Some(b.mark.unwrap_or(0))
+                } else {
+                    None
+                }
+            } else {
+                b.loading_since = None;
+                let since = *b.quiet_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= quiet {
+                    if !b.armed || b.mark.is_none() {
+                        MARK_GIVEN_UP[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    b.mark = Some(serial);
+                    b.armed = true;
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let marked: Vec<usize> = match (gen_cut, trigger) {
+            (Some(cut), _) => {
+                let retired = self.retired_epoch;
+                self.textures
+                    .iter()
+                    .filter(|&(&k, t)| {
+                        t.made_at < cut
+                            && self.holds_only_memory(k, t)
+                            && Rc::strong_count(&t.texture) <= 2
+                            && !self.texture_paths.aliases.contains_key(&k)
+                            && !self.budget.named.contains_key(&k)
+                            && retired > 0
+                            && t.last_named_epoch < retired
+                    })
+                    .map(|(&k, _)| k)
+                    .collect()
+            }
+            (None, Some(mark)) => candidates
+                .iter()
+                .filter(|c| self.textures.get(&c.0).is_some_and(|t| t.made_at <= mark))
+                .map(|c| c.0)
+                .collect(),
+            (None, None) => Vec::new(),
+        };
+        if let Some(mark) = gen_cut.or(trigger) {
+            let bytes: u64 = marked.iter().filter_map(|k| self.textures.get(k)).map(|t| t.host_bytes).sum();
+            tracing::info!(mark, copies = marked.len(), mib = bytes >> 20, generations, "mark rule: a load began after the mark; the copies made before it go");
+        }
+        // A burst of new copies ([`BURST_WINDOW`]): as many bytes of the least recently used ones
+        // unused for `BURST_MIN_IDLE` go now.
+        let burst: Vec<usize> = if idle_check && !mark_on && !generations {
+            let now = std::time::Instant::now();
+            let (bytes, min_idle) = self.budget.burst.unwrap_or((BURST_BYTES, BURST_MIN_IDLE));
+            // LOCAL DIAG (not for commit): BAREMETAL_DIAG_BURST_IDLE_SECS=<s> sets the minimum unused time.
+            let min_idle = std::env::var("BAREMETAL_DIAG_BURST_IDLE_SECS").ok().and_then(|v| v.parse::<u64>().ok())
+                .map_or(min_idle, std::time::Duration::from_secs);
+            let made = self.budget.made_within(now);
+            // LOCAL DIAG (not for commit): the A/B arms. BAREMETAL_DIAG_BURST=off: no bursts;
+            // =<percent>: a burst gives up that share of the eligible copies' bytes instead of as
+            // many bytes as were made.
+            let arm = std::env::var("BAREMETAL_DIAG_BURST").ok();
+            if made >= bytes && arm.as_deref() != Some("off") {
+                self.budget.made_lately.clear();
+                let limit = self.budget.idle_clock.iter().rev().find(|&&(_, at)| now.saturating_duration_since(at) >= min_idle).map(|&(s, _)| s);
+                let going: HashSet<usize> = idle.iter().copied().collect();
+                match limit {
+                    Some(limit) => {
+                        let eligible: Vec<(usize, u64, u64)> =
+                            candidates.iter().filter(|c| c.2 <= limit && !going.contains(&c.0)).copied().collect();
+                        let share = arm.as_deref().and_then(|v| v.parse::<u64>().ok());
+                        let target = share.map_or(made, |p| eligible.iter().map(|c| c.1).sum::<u64>() * p.min(100) / 100);
+                        choose_evictions(eligible, target)
+                    }
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
             }
         } else {
             Vec::new()
@@ -5884,17 +6632,33 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.give_up_copy(key);
             }
         }
+        for key in burst {
+            if let Some(t) = self.textures.get(&key) {
+                BURST_GIVEN_UP[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                BURST_GIVEN_UP[1].fetch_add(t.host_bytes, std::sync::atomic::Ordering::Relaxed);
+                self.give_up_copy(key);
+            }
+        }
+        for key in marked {
+            if let Some(t) = self.textures.get(&key) {
+                MARK_GIVEN_UP[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MARK_GIVEN_UP[1].fetch_add(t.host_bytes, std::sync::atomic::Ordering::Relaxed);
+                self.give_up_copy(key);
+            }
+        }
         if trace {
             self.budget.logged = Some(std::time::Instant::now());
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
             let (distinct, outside) = self.memory_under_copies();
             tracing::info!(
-                "host texture copies: {} MiB, budget {} MiB; {} MiB shown by heap entries, named by the submission's tables or viewed for unordered access, {} MiB could be given up; given up in the last second {} ({} MiB), made again {}; given up after {} s unused so far {} ({} MiB); {} MiB of distinct title memory under the copies, {} MiB of copies outside the title's pools; in the last second {} textures shared an identical copy ({} share one now), {} placed copies another placement covered were given up ({} MiB), {} covered still in use; {} covered copies given up by clearing entries ({} MiB), {} covered ping-pong pairs detected ({} pairs exempt now); in the last second {} given-up copies were made again for a descriptor copy and {} covered ones kept for a placement or copy of their own, {} pairs exempt that way so far",
+                "host texture copies: {} MiB, budget {} MiB; {} MiB shown by heap entries, named by the submission's tables or viewed for unordered access, {} MiB could be given up; given up in the last second {} ({} MiB), made again {}; given up after {} s unused so far {} ({} MiB), for a burst of new copies so far {} ({} MiB); {} MiB of distinct title memory under the copies, {} MiB of copies outside the title's pools; in the last second {} textures shared an identical copy ({} share one now), {} placed copies another placement covered were given up ({} MiB), {} covered still in use; {} covered copies given up by clearing entries ({} MiB), {} covered ping-pong pairs detected ({} pairs exempt now); in the last second {} given-up copies were made again for a descriptor copy and {} covered ones kept for a placement or copy of their own, {} pairs exempt that way so far",
                 self.budget.live >> 20, self.budget.limit >> 20, shown >> 20, evictable >> 20,
                 take(&BUDGET_TRACE[0]), take(&BUDGET_TRACE[1]) >> 20, take(&BUDGET_TRACE[2]),
                 self.budget.idle_after.unwrap_or(IDLE_AFTER).as_secs(),
                 IDLE_GIVEN_UP[0].load(std::sync::atomic::Ordering::Relaxed),
                 IDLE_GIVEN_UP[1].load(std::sync::atomic::Ordering::Relaxed) >> 20,
+                BURST_GIVEN_UP[0].load(std::sync::atomic::Ordering::Relaxed),
+                BURST_GIVEN_UP[1].load(std::sync::atomic::Ordering::Relaxed) >> 20,
                 distinct >> 20, outside >> 20,
                 take(&SHARED_TRACE[0]), self.copies_of.len(), take(&OVERLAP_TRACE[0]), take(&OVERLAP_TRACE[1]) >> 20, self.covered.len(),
                 take(&OVERLAP_TRACE[2]), take(&OVERLAP_TRACE[3]) >> 20,
@@ -6253,6 +7017,8 @@ mod tests {
     /// read and uploaded at its sync though no scanner or probe saw it; without the switch it is not.
     #[test]
     fn the_cpu_refresh_uploads_a_named_texture_the_scanner_did_not_reach() {
+        // As without `BAREMETAL_MOVIE_WHOLE` (play: such planes hot for good).
+        let _no_movie = super::movie_whole_off();
         let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
         let mut title = Title::new(metal, Default::default());
         let side = 256u32;
@@ -7153,7 +7919,7 @@ mod tests {
             host_bytes: 0,
             pool_origin: None,
             last_named_epoch: 0,
-            made_at: 0,
+            made_at: 0, diag_read: 0,
         };
 
         // 1. Explicit trace removing entries after wraparound (`cursor = 4` on 6 entries `[0..6]`,
@@ -7317,7 +8083,7 @@ mod tests {
                         host_bytes: 0,
                         pool_origin: None,
                         last_named_epoch: 0,
-                        made_at: 0,
+                        made_at: 0, diag_read: 0,
                     },
                 )
             })
@@ -7516,7 +8282,7 @@ mod offlock_probe_tests {
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
             gpu_written: false, barrier_owned: false, used: 0,
-            dropped: 0, host_bytes: 0, pool_origin: None, last_named_epoch: 0, made_at: 0,
+            dropped: 0, host_bytes: 0, pool_origin: None, last_named_epoch: 0, made_at: 0, diag_read: 0,
         }
     }
 
@@ -7703,7 +8469,8 @@ mod offlock_probe_tests {
     fn a_rejected_probe_is_retried_first_with_cursor_keep() {
         let memory = [0x42; 256];
         for keep in [false, true] {
-            let _on = keep.then(|| switch::force(switch::PROBE_CURSOR_KEEP));
+            // Off really off: the play configuration sets the switch (9 Dec).
+            let _on = if keep { switch::force(switch::PROBE_CURSOR_KEEP) } else { switch::force_off(switch::PROBE_CURSOR_KEEP) };
             let mut t = fixture(&memory, 4);
             let (_, jobs) = t.probe_jobs();
             let results = read_probes(jobs);
@@ -8021,6 +8788,8 @@ mod barrier_ownership_tests {
 
     #[test]
     fn unmapped_leading_mips_trims_and_upgrades_when_mapped() {
+        // Copies that keep every level: `BAREMETAL_TEXTURE_SAMPLED_LEVELS` (play) trims them (its own tests).
+        let _all_levels = crate::native::shaders::sampled_levels_off();
         use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
         use baremetal_formats::texture::{Desc, Swizzle};
 
@@ -8080,10 +8849,12 @@ mod barrier_ownership_tests {
         assert_eq!(t.host.dropped_count(1), 0);
     }
 
-    /// A whole copy drops the finest level when the title unmaps it, and grows it back when
+    /// Fix 2a: a whole copy drops the finest level when the title unmaps it, and grows it back when
     /// the title maps it again.
     #[test]
     fn a_copy_drops_a_level_the_title_unmaps_and_grows_it_back() {
+        // Copies that keep every level: `BAREMETAL_TEXTURE_SAMPLED_LEVELS` (play) trims them (its own tests).
+        let _all_levels = crate::native::shaders::sampled_levels_off();
         use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
         use baremetal_formats::texture::{Desc, Swizzle};
 
@@ -8436,6 +9207,32 @@ mod barrier_ownership_tests {
         assert_eq!(t.pending_epochs.back().map(|(e, _)| *e), Some(11));
     }
 
+    /// The generation rule (LOCAL DIAG) needs the GPU's progress: with it on and
+    /// `cold_heap_evict` off, executed work still advances the epoch, and the epoch retires once
+    /// the GPU finished it (`keep_to_budget`).
+    #[test]
+    fn the_generation_rule_tracks_gpu_epochs_without_the_cold_heap_switch() {
+        use crate::native::list::NativeList;
+        use baremetal_backend::backend::ComputeBackend as _;
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.set_texture_budget(1);
+        t.budget.gen_listed = true;
+        assert!(t.ensure_queue(0x100).is_ok());
+        t.submit_synced(0x100, vec![(NativeList::default(), vec![])]);
+        t.pump();
+        assert_eq!(t.gpu_epoch, 1, "executed work advances the epoch");
+        assert_eq!(t.pending_epochs.back().map(|(e, _)| *e), Some(1), "and waits for the GPU");
+        t.keep_to_budget();
+        assert_eq!(t.retired_epoch, 0, "not retired before the GPU finished the work");
+        // The GPU finishes the work (the recording backend signals nothing itself).
+        let fences = t.pending_epochs.back().map(|(_, f)| f.clone()).unwrap_or_default();
+        for (fence, value) in &fences {
+            t.host.backend.signal(fence, *value);
+        }
+        t.keep_to_budget();
+        assert_eq!(t.retired_epoch, 1, "it retires once the GPU finished the work");
+    }
+
     #[test]
     fn pool_alias_share_splits_when_remapped_to_different_pages() {
         use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
@@ -8607,4 +9404,95 @@ mod parallel_detile_tests {
             assert!(a.texels == b.texels, "mip {} differs", a.mip);
         }
     }
+}
+
+impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
+    /// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_GRID`): the title's render targets and unordered-access
+    /// textures of at least 320x180, and the presented planes, with flags (1 target, 2 UAV, 4 presented).
+    pub(crate) fn diag_grid_targets(&self, presented: &[usize]) -> Vec<(usize, Rc<B::Texture>, u32)> {
+        // LOCAL DIAG (BAREMETAL_DIAG_TWIN_GRID=1): the twins' colour planes too (material depth, lamp shadow maps):
+        // key = title key ^ (0x7a << 56) ^ plane, flags 512 | plane << 10.
+        let twin_planes: Vec<(usize, Rc<B::Texture>, u32)> = if env_set!("BAREMETAL_DIAG_TWIN_GRID") {
+            self.host.diag_twin_planes().into_iter().map(|(k, p, t)| (k ^ (0x7a << 56) ^ p, t, 512 | ((p as u32) << 10))).collect()
+        } else {
+            Vec::new()
+        };
+        twin_planes.into_iter().chain(self.textures
+            .iter()
+            .filter_map(|(&k, t)| {
+                let rt = t.info.render_target();
+                let uav = t.info.flags & UNORDERED_ACCESS != 0;
+                let shown = presented.contains(&k);
+                let atlas = env_set!("BAREMETAL_DIAG_PASS_WATCH") && t.info.width >= 256 && t.info.height >= 16;
+                if !(rt || uav || shown) || (!shown && !atlas && (t.info.width < 320 || t.info.height < 180)) {
+                    return None;
+                }
+                Some((k, t.texture.clone(), u32::from(rt) | (u32::from(uav) << 1) | (u32::from(shown) << 2)))
+            }))
+            .collect()
+    }
+}
+
+// LOCAL DIAG (not for commit, BAREMETAL_DIAG_SHOW_FILLED): copies realized and not yet shown, and the ones filled
+// this sync to show; counts (held, shown after upload).
+thread_local! {
+    static DIAG_SHOW_AFTER_UPLOAD: std::cell::RefCell<std::collections::HashSet<usize>> = std::cell::RefCell::new(std::collections::HashSet::new());
+    static DIAG_SHOW_NOW: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+static DIAG_SHOW_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+// LOCAL DIAG (not for commit, BAREMETAL_DIAG_GPU_UPLOADS): the step of a sync that first put each texture in the set
+// to read (scanner, write-watch, cpu-refresh, glyph/hot/blank probe, unloaded), kept until the next sync's start.
+thread_local! {
+    static DIAG_SOURCES: std::cell::RefCell<HashMap<usize, &'static str>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn diag_tag_sources(keys: &HashSet<usize>, source: &'static str) {
+    if !env_set!("BAREMETAL_DIAG_GPU_UPLOADS") {
+        return;
+    }
+    DIAG_SOURCES.with(|s| {
+        let mut s = s.borrow_mut();
+        if source == "scanner" {
+            s.clear();
+        }
+        for &k in keys {
+            s.entry(k).or_insert(source);
+        }
+    });
+}
+
+
+
+// LOCAL DIAG (not for commit, BAREMETAL_DIAG_UPLOAD_FRAMES=1): uploads gathered per frame (presents so far), logged as one
+// `DIAG_UPLOADS` line when the next frame's first upload comes.
+thread_local! {
+    static DIAG_UPLOADS: std::cell::RefCell<(u64, Vec<String>)> = std::cell::RefCell::new((u64::MAX, Vec::new()));
+}
+
+fn diag_upload_frame(key: usize, at: usize, w: u32, h: u32) {
+    let frame = super::glue::present_count();
+    DIAG_UPLOADS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != frame {
+            if c.0 != u64::MAX && !c.1.is_empty() {
+                eprintln!("DIAG_UPLOADS frame={} n={} list={}", c.0, c.1.len(), c.1.join(","));
+            }
+            c.1.clear();
+            c.0 = frame;
+        }
+        c.1.push(format!("{key:x}@{at:x}:{w}x{h}"));
+    });
+}
+
+/// LOCAL DIAG (`BAREMETAL_DIAG_REMIRROR_LOG=1`): a GPU-written texture made again or given a new copy, whose
+/// entries are rewritten (its GPU-made content is not in the new copy): wall time, why, key, size, format.
+fn diag_gw_remade(tag: &str, key: usize, info: Option<(bool, u32, u32, u32)>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_REMIRROR_LOG").is_some()) {
+        return;
+    }
+    let Some((true, w, h, fmt)) = info else { return };
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    eprintln!("DIAG_GW_REMADE t={t:.3} tag={tag} key={key:x} {w}x{h} fmt={fmt}");
 }

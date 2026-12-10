@@ -117,7 +117,34 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
-    sleep_with(ms, std::thread::yield_now, thread::sleep);
+    sleep_with(ms, yield_or_rest, thread::sleep);
+}
+
+/// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_SLEEP0_REST_US=<n>`): a thread that calls `Sleep(0)` again within 1 ms
+/// of its last call rests `n` microseconds once 32 such calls came in a row, instead of yielding again: the game's
+/// wait loops spin on `Sleep(0)` (one `sched_yield` syscall each), a whole core in the kernel (7 Dec, SA1/PC2).
+fn yield_or_rest() {
+    static REST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let rest = *REST.get_or_init(|| std::env::var("BAREMETAL_DIAG_SLEEP0_REST_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if rest == 0 {
+        std::thread::yield_now();
+        return;
+    }
+    thread_local! {
+        static RUN: std::cell::Cell<(u32, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, None)) };
+    }
+    let now = std::time::Instant::now();
+    let n = RUN.with(|r| {
+        let (n, last) = r.get();
+        let n = if last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1)) { n.saturating_add(1) } else { 0 };
+        r.set((n, Some(now)));
+        n
+    });
+    if n >= 32 {
+        thread::sleep(Duration::from_micros(rest));
+    } else {
+        std::thread::yield_now();
+    }
 }
 
 fn sleep_with(ms: u32, yield_now: impl FnOnce(), sleep: impl FnOnce(Duration)) {

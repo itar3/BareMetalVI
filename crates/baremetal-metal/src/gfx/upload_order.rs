@@ -60,9 +60,63 @@ fn done() -> std::sync::MutexGuard<'static, Done> {
     DONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Staging buffers back from the upload command buffers that read them, by size (a power of two
+/// from [`STAGING_MIN`] to [`STAGING_MAX`] bytes), reused instead of a new buffer per region:
+/// making one was ~1% of the host thread with ~240 uploads a frame (8 Dec). Each region has a
+/// buffer of its own, so uploads staged on several threads never share one.
+struct StagingFree(HashMap<usize, Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>, usize);
+
+// SAFETY: Metal buffers may be used and released from any thread; the lists are only touched
+// under the mutex.
+unsafe impl Send for StagingFree {}
+
+static STAGING_FREE: std::sync::Mutex<Option<StagingFree>> = std::sync::Mutex::new(None);
+const STAGING_MIN: usize = 4 << 10;
+const STAGING_MAX: usize = 16 << 20;
+/// At most this many free buffers of one size, and this many bytes of free buffers in all. Two
+/// frames of uploads are in flight before theirs come back (~500 regions, most of a few sizes):
+/// with 32 a size, a third of the regions still made a buffer (PC16, 8 Dec).
+const STAGING_KEEP: usize = 2048;
+const STAGING_KEEP_BYTES: usize = 128 << 20;
+
+/// The size a region of `len` bytes is staged in (0: too large to keep; a buffer of its own).
+fn staging_size(len: usize) -> usize {
+    let size = len.max(1).next_power_of_two().max(STAGING_MIN);
+    if size > STAGING_MAX { 0 } else { size }
+}
+
+/// A free staging buffer of `size` bytes, if one is back.
+fn take_staging(size: usize) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+    let mut free = STAGING_FREE.lock().unwrap_or_else(|e| e.into_inner());
+    let f = free.as_mut()?;
+    let buf = f.0.get_mut(&size)?.pop()?;
+    f.1 -= size;
+    Some(buf)
+}
+
+/// Staging buffers whose upload has run (or was written from the CPU): kept for the next regions
+/// up to the limits, else let go.
+fn give_back(bufs: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>) {
+    let mut free = STAGING_FREE.lock().unwrap_or_else(|e| e.into_inner());
+    let f = free.get_or_insert_with(|| StagingFree(HashMap::default(), 0));
+    for buf in bufs {
+        let size = buf.length();
+        if staging_size(size) != size || f.1 + size > STAGING_KEEP_BYTES {
+            continue;
+        }
+        let list = f.0.entry(size).or_default();
+        if list.len() < STAGING_KEEP {
+            list.push(buf);
+            f.1 += size;
+        }
+    }
+}
+
 /// One region of texels waiting for the next upload command buffer.
 struct Staged {
     buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// The region's bytes (the buffer may be larger: [`staging_size`]).
+    len: usize,
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     mip: usize,
     slice: usize,
@@ -186,8 +240,21 @@ fn stage(
     let started = Instant::now();
     let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return false };
     let dev = tex.device();
-    // SAFETY: `data` holds `data.len()` bytes; Metal copies them now.
-    let Some(buf) = (unsafe { dev.newBufferWithBytes_length_options(ptr, data.len().max(1), MTLResourceOptions::StorageModeShared) }) else {
+    let cap = staging_size(data.len());
+    let reused = (cap > 0).then(|| take_staging(cap)).flatten().or_else(|| {
+        (cap > 0).then(|| dev.newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared)).flatten()
+    });
+    let buf = match reused {
+        Some(buf) => {
+            // SAFETY: the buffer is shared, at least `data.len()` bytes, and no GPU work reads it
+            // (it came back from a finished upload or is new).
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf.contents().as_ptr().cast::<u8>(), data.len()) };
+            Some(buf)
+        }
+        // SAFETY: `data` holds `data.len()` bytes; Metal copies them now.
+        None => unsafe { dev.newBufferWithBytes_length_options(ptr, data.len().max(1), MTLResourceOptions::StorageModeShared) },
+    };
+    let Some(buf) = buf else {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| tracing::warn!(bytes = data.len(), "ordered uploads: no staging buffer; written from the CPU under work in flight"));
         return false;
@@ -196,7 +263,7 @@ fn stage(
     {
         let mut u = uploads();
         let u = u.get_or_insert_with(Uploads::default);
-        u.staged.push(Staged { buf, tex: tex.retain(), mip, slice, origin, size, row, image, option });
+        u.staged.push(Staged { buf, len: data.len(), tex: tex.retain(), mip, slice, origin, size, row, image, option });
         STAGED.store(u.staged.len(), Ordering::Release);
     }
     let c = &*COUNTS;
@@ -221,7 +288,7 @@ pub(crate) fn flush() {
     let staged = std::mem::take(&mut u.staged);
     STAGED.store(0, Ordering::Release);
     let Some(first) = staged.first() else { return };
-    let bytes: u64 = staged.iter().map(|s| s.buf.length() as u64).sum();
+    let bytes: u64 = staged.iter().map(|s| s.len as u64).sum();
     let dev = first.tex.device();
     if u.queue.is_none() {
         u.queue = dev.newCommandQueue();
@@ -235,6 +302,7 @@ pub(crate) fn flush() {
         drop(guard);
         write_now(&staged, "no upload queue, event or command buffer");
         COUNTS.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        give_back(staged.into_iter().map(|s| s.buf).collect());
         return;
     };
     for (e, v) in done().open.values() {
@@ -243,7 +311,7 @@ pub(crate) fn flush() {
     // One encoder while each texture level comes once; a second write of the same level starts a
     // new encoder, which Metal orders after the first (the textures are tracked).
     let mut blit = cb.blitCommandEncoder();
-    let mut levels = HashSet::new();
+    let mut levels = HashSet::default();
     for s in &staged {
         let key = (Retained::as_ptr(&s.tex) as *const u8 as usize, s.mip, s.slice);
         if !levels.insert(key) {
@@ -267,12 +335,14 @@ pub(crate) fn flush() {
         drop(guard);
         write_now(&staged, "no blit encoder");
         COUNTS.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        give_back(staged.into_iter().map(|s| s.buf).collect());
         return;
     };
     b.endEncoding();
     let value = RAISED.load(Ordering::Acquire) + 1;
     cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*event), value);
     let raise = event.clone();
+    let back = std::cell::Cell::new(staged.iter().map(|s| s.buf.clone()).collect::<Vec<_>>());
     let handler = block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
         // SAFETY: Metal passes the command buffer that completed.
         if let Some(error) = unsafe { cb.as_ref() }.error() {
@@ -284,6 +354,8 @@ pub(crate) fn flush() {
             tracing::warn!(error = ?error, "ordered uploads: an upload command buffer failed; its textures keep their old texels");
         }
         COUNTS.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        // The blits have run (or failed): their staging buffers may take new regions.
+        give_back(back.take());
         LANDED.fetch_max(value, Ordering::AcqRel);
     });
     // SAFETY: Metal retains the handler until it has run.
@@ -341,7 +413,7 @@ pub(crate) fn wait_in(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
 
 /// Title command buffer `serial`, about to be committed, raises a done event at its end: what the
 /// upload command buffers wait for.
-pub(crate) fn note_commit(cb: &ProtocolObject<dyn MTLCommandBuffer>, dev: &ProtocolObject<dyn MTLDevice>, serial: u64) {
+pub(crate) fn note_commit(cb: &super::rec::Cb, dev: &ProtocolObject<dyn MTLDevice>, serial: u64) {
     if !on() {
         return;
     }
@@ -599,6 +671,49 @@ mod tests {
         assert!(m.wait(&before, 1, 5000) && m.wait(&after, 1, 5000));
         // SAFETY: inside the region; the GPU is done with it.
         assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr.add(LEN), LEN) }, &[5; LEN]);
+    }
+
+    /// A staging buffer comes back once the upload that read it has run, and the next staged region
+    /// is copied into it (no new buffer): the texels still land, round after round.
+    #[test]
+    fn a_staging_buffer_comes_back_and_takes_the_next_region() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        if !on() {
+            eprintln!("ORDERED_UPLOADS=0; skipped");
+            return;
+        }
+        let free = || {
+            STAGING_FREE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f.0.get(&STAGING_MIN).map(Vec::len)).unwrap_or(0)
+        };
+        let landed = || {
+            let started = Instant::now();
+            while LANDED.load(Ordering::Acquire) < RAISED.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let m = Metal::new().unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let tex = texture(&m);
+        for (round, v) in [(0usize, 6u8), (1, 7), (2, 8)] {
+            let (gate, before, after) = (m.create_fence(0).unwrap(), m.create_fence(0).unwrap(), m.create_fence(0).unwrap());
+            read_into(&m, &q, &tex, (&buf, at(2 * round * LEN)), &[(&gate, 1)], &before);
+            let free_before = free();
+            m.upload_texture(&tex, 0, 0, &[v; LEN], ROW, LEN);
+            if round > 0 {
+                assert_eq!(free(), free_before - 1, "round {round}: the region took a staging buffer that came back");
+            }
+            read_into(&m, &q, &tex, (&buf, at((2 * round + 1) * LEN)), &[], &after);
+            m.signal(&gate, 1);
+            assert!(m.wait(&before, 1, 5000) && m.wait(&after, 1, 5000));
+            landed();
+            // SAFETY: inside the region; the GPU is done with it.
+            assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr.add((2 * round + 1) * LEN), LEN) }, &[v; LEN], "round {round}");
+            assert!(free() >= 1, "round {round}: the staging buffer is back once its upload has run");
+        }
     }
 
     /// A command buffer Metal never reports on is paid by recovery, its done event too: the upload

@@ -776,7 +776,41 @@ extern "system" fn present(
         let want = std::env::var("BAREMETAL_PRESENT_PLANE").ok().and_then(|v| v.parse().ok());
         let shown: Vec<This> =
             planes_shown(want, found.len()).into_iter().filter_map(|i| found[i].first().copied()).collect();
+        // LOCAL DIAG (not for commit, BAREMETAL_DIAG_PRESENT_WAIT_PREV=1): the console's flip queue: this
+        // present returns only once the previous frame's work has finished on the GPU.
+        if std::env::var_os("BAREMETAL_DIAG_PRESENT_WAIT_PREV").is_some() && planes > 0 && !plane_parameters.is_null() {
+            // SAFETY: the title passes `planes` plane records; the token is the first word.
+            let token = unsafe { (*plane_parameters).token };
+            crate::frame::diag_present_wait_prev(token);
+        }
         crate::native::glue::present(this, &shown);
+        // LOCAL DIAG (not for commit): the frame's token and, once the host has committed everything
+        // before this present (posted in order after it), the work mark covering it.
+        if (std::env::var_os("BAREMETAL_DIAG_FRAME_LAG").is_some() || std::env::var_os("BAREMETAL_DIAG_FLIP_AFTER_GPU").is_some()
+            || std::env::var_os("BAREMETAL_DIAG_PRESENT_WAIT_PREV").is_some())
+            && planes > 0
+            && !plane_parameters.is_null()
+        {
+            // SAFETY: the title passes `planes` plane records; the token is the first word.
+            let token = unsafe { (*plane_parameters).token };
+            crate::native::glue::post_or_run(move || crate::frame::note_flip_mark(token, baremetal_metal::gfx::frame_mark()));
+        }
+        if std::env::var_os("BAREMETAL_DIAG_FRAME_LAG").is_some() {
+            baremetal_metal::gfx::note_present_lag(frame);
+            static LOGGED: std::sync::Mutex<(usize, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
+            let posted = crate::native::glue::host_pending();
+            let mut g = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = g.0.max(posted);
+            if g.1.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+                tracing::info!(frame, max_posted_jobs = g.0, "host thread: jobs posted and not yet run at a present (largest since the last line)");
+                *g = (0, Some(std::time::Instant::now()));
+            }
+        }
+        // LOCAL DIAG (not for commit, BAREMETAL_DIAG_SYNC_PRESENT=1): the black-flash test: the
+        // title goes on only once the GPU has run everything submitted so far (one frame in flight).
+        if std::env::var_os("BAREMETAL_DIAG_SYNC_PRESENT").is_some() {
+            crate::native::glue::diag_sync_present();
+        }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (planes, plane_parameters);
@@ -912,6 +946,12 @@ extern "system" fn copy_page_mappings(
             })
             .unwrap_or_default();
         crate::native::glue::post_or_run(move || {
+            // Counted where they take effect, on the host thread: calls and their ranges a frame.
+            baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::PageMappings, 1);
+            baremetal_metal::frame_time::count(
+                baremetal_metal::frame_time::Metric::PageMappingRanges,
+                owned.iter().map(|(_, r)| r.len() as u64).sum(),
+            );
             if !apply_page_mappings(map, &owned, pool, pool_pages) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));

@@ -140,7 +140,7 @@ impl Drop for TitleGuard {
 }
 
 fn lock(kind: Metric) -> TitleGuard {
-    let waiting = frame_time::start();
+    let waiting = frame_time::lock_start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind };
@@ -342,7 +342,7 @@ fn drain_deferred(guard: &mut TitleGuard) {
 
 /// `TITLE` if no other thread holds it (with the deferred mirrors drained), else `None`.
 fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
-    let waiting = frame_time::start();
+    let waiting = frame_time::lock_start();
     let guard = match TITLE.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -800,7 +800,10 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 mod host_thread;
 #[path = "glue_split.rs"]
 mod split;
+#[cfg(test)]
+pub(crate) use split::direct_recording;
 pub(crate) use host_thread::drain as drain_host;
+pub(crate) use host_thread::pending as host_pending;
 
 /// Runs `op` on the host thread in order with the submissions posted before it, returning at once;
 /// or now, after them, when there is no host thread (or the caller is it).
@@ -865,6 +868,18 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
     let order_wait = Timer::new(Metric::OrderWait);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
+    // LOCAL DIAG (not for commit, BAREMETAL_DIAG_SYNC_WAIT_GPU=1): the black-flash test that
+    // separates the host from the title: the host's texture sync for this submission (probes,
+    // uploads, copies made again, entries shown) starts only once the GPU has run everything
+    // submitted before; the title's own threads go on as usual.
+    if env_set!("BAREMETAL_DIAG_SYNC_WAIT_GPU")
+        && !baremetal_metal::gfx::wait_flights(std::time::Duration::from_secs(2))
+    {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 20 {
+            tracing::warn!("DIAG_SYNC_WAIT_GPU: the GPU was not idle 2 s into a submission's wait");
+        }
+    }
     let mut handoff = super::timer_wake::SubmitHandoff::default();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
@@ -991,12 +1006,29 @@ fn submit_from(queue: This, lists: &[This], mut copied: Option<host_thread::Unde
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_UPLOAD_WAIT_GPU=1): the black-flash test:
+            // texels go into host textures only once the GPU has run everything submitted before
+            // (no CPU write into a texture work still running may read); nothing else waits.
+            if env_set!("BAREMETAL_DIAG_UPLOAD_WAIT_GPU") && !batch.is_empty() {
+                let waited = std::time::Instant::now();
+                let idle = baremetal_metal::gfx::wait_flights(std::time::Duration::from_secs(2));
+                static STATS: std::sync::Mutex<(u64, f64, Option<std::time::Instant>)> = std::sync::Mutex::new((0, 0.0, None));
+                let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+                s.0 += 1;
+                s.1 += waited.elapsed().as_secs_f64() * 1000.0;
+                if !idle || s.2.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+                    tracing::info!(batches = s.0, waited_ms = format!("{:.0}", s.1), idle, "DIAG_UPLOAD_WAIT_GPU: upload batches that waited for the GPU since the last line");
+                    *s = (0, 0.0, Some(std::time::Instant::now()));
+                }
+            }
             if super::textures::switch::on(super::textures::switch::TEXTURE_UNLOCK_UPLOAD) {
                 // The texels go into the host textures without the lock; held work waits.
                 if let Some(uploads) = with_title_kind(Metric::HoldSync, |t| t.stage_texture_uploads(prepared)).flatten() {
                     let _pause = HeldWorkPause;
                     uploads.run();
                 }
+                // LOCAL DIAG (BAREMETAL_DIAG_SHOW_FILLED): copies filled by these uploads are shown now.
+                let _ = with_title_kind(Metric::HoldSync, |t| t.diag_show_filled());
             } else {
                 with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
             }
@@ -1841,6 +1873,16 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     if with_title(|_| ()).is_none() {
         return;
     }
+    // The covered clear these checks are about, on for this test: the play configuration turns
+    // it off (`BAREMETAL_COVERED_CLEAR=0`: a covered copy goes once no entry shows it; 9 Dec).
+    struct CoveredClear(bool);
+    impl Drop for CoveredClear {
+        fn drop(&mut self) {
+            let was = self.0;
+            let _ = with_title(|t| t.covered_clear = was);
+        }
+    }
+    let _covered_clear = CoveredClear(with_title(|t| std::mem::replace(&mut t.covered_clear, true)).unwrap_or(true));
     let Some(region) = baremetal_metal::mem::Region::new(0x10000, None) else {
         return;
     };
@@ -1961,6 +2003,16 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
     if with_title(|_| ()).is_none() {
         return;
     }
+    // The covered clear these checks are about, on for this test: the play configuration turns
+    // it off (`BAREMETAL_COVERED_CLEAR=0`: a covered copy goes once no entry shows it; 9 Dec).
+    struct CoveredClear(bool);
+    impl Drop for CoveredClear {
+        fn drop(&mut self) {
+            let was = self.0;
+            let _ = with_title(|t| t.covered_clear = was);
+        }
+    }
+    let _covered_clear = CoveredClear(with_title(|t| std::mem::replace(&mut t.covered_clear, true)).unwrap_or(true));
     let Some(region) = baremetal_metal::mem::Region::new(0x10000, None) else {
         return;
     };
@@ -2215,6 +2267,17 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
+/// LOCAL DIAG (not for commit): the posted work runs, then the GPU finishes all of it (at most 2 s).
+pub(crate) fn diag_sync_present() {
+    host_thread::drain();
+    if !baremetal_metal::gfx::wait_flights(std::time::Duration::from_secs(2)) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 20 {
+            tracing::warn!("DIAG_SYNC_PRESENT: the GPU was not idle 2 s after a present");
+        }
+    }
+}
+
 pub(crate) fn present(queue: This, planes: &[This]) {
     // `BAREMETAL_NATIVE_HOST_PRESENT`: posted in order with the submissions instead.
     if host_thread::post_present(queue, planes) {
@@ -2258,6 +2321,11 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
+        // LOCAL DIAG (BAREMETAL_DIAG_GRID): the frame's targets, after all its work, before the next.
+        if baremetal_metal::gfx::diag_grid_on() {
+            let list = t.diag_grid_targets(&keys);
+            baremetal_metal::gfx::diag_grid_capture(&list, frame);
+        }
         t.present(queue as usize, &keys)
     });
     let presented = matches!(&shown, Some(Ok(true)));
@@ -2888,6 +2956,14 @@ fn apply_realize(
             if !placement {
                 t.copied_while_covered(key);
             }
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_PLACED_FATE=1): why a placed view gets no texture.
+            if diag_placed_fate_on() && (placement || !t.host.knows(key)) {
+                if crate::resource::placed_info(address, &res).is_none() {
+                    diag_placed_fate("refused_description", key, address, format!("words {res:08x?}"));
+                } else if t.host.memory().resolve(address, 1).is_none() {
+                    diag_placed_fate("memory_unmapped", key, address, format!("words {res:08x?}"));
+                }
+            }
             if (placement || !t.host.knows(key))
                 && let Some(info) = crate::resource::placed_info(address, &res)
                 && let Some((pool, _)) = t.host.memory().resolve(address, 1)
@@ -3049,7 +3125,7 @@ fn defer_translations<'a>(shaders: impl IntoIterator<Item = &'a Arc<crate::pipel
 
 /// What the current frame has left of its budget for new pipelines (zero: spent).
 fn frame_left() -> std::time::Duration {
-    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(crate::frame::current(), std::time::Instant::now(), crate::prewarm::FIRST_BIND_BUDGET)
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(crate::frame::current(), std::time::Instant::now(), crate::prewarm::first_bind_budget())
 }
 
 /// [`frame_left`] for tests, which read it to see whether a compile spent its frame.
@@ -3438,6 +3514,11 @@ fn pass_present(resource: This) {
         return;
     }
     eprintln!("PASSPRESENT present={num} left={left} resource={}", pass_tex(resource as usize));
+    // LOCAL DIAG (not for commit, BAREMETAL_DIAG_PASS_STATS=1): the wall-clock time of this present.
+    if env_set!("BAREMETAL_DIAG_PASS_STATS") {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        eprintln!("PASSTIME present={num} unix={now:.3} frame={}", crate::frame::current());
+    }
     let dump = left == 0 || std::env::var("BAREMETAL_TRACE_PASSES_DUMP_EACH").is_ok();
     if left == 0 {
         super::PASS_ON.store(false, Ordering::Relaxed);
@@ -3449,8 +3530,13 @@ fn pass_present(resource: This) {
     let mut keys = PASS_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !keys.contains(&(resource as usize)) { keys.push(resource as usize); }
     with_title(|t| {
+        let stats_only = env_set!("BAREMETAL_DIAG_PASS_STATS");
         for key in keys {
             let Some(info) = pass_info(key, |k| t.info_of(k).cloned()) else { continue };
+            // LOCAL DIAG: only what the GPU writes (render targets, unordered access: flag 4).
+            if stats_only && !(info.render_target() || info.flags & 4 != 0) {
+                continue;
+            }
             let (w, h) = (info.width as usize, info.height as usize);
             let hdr_bpp = hdr_target_bpp(info.format);
             let bpp = hdr_bpp.unwrap_or(match info.format {
@@ -3498,6 +3584,24 @@ fn pass_present(resource: This) {
                         0
                     };
                     extra = pass_hdr_stats(&rgb, infnan16);
+                    if stats_only {
+                        // LOCAL DIAG: where the non-finite texels are, on a 48x27 grid of the image.
+                        let (mut x0, mut y0, mut x1, mut y1, mut n) = (usize::MAX, usize::MAX, 0usize, 0usize, 0usize);
+                        let mut cells = std::collections::HashSet::new();
+                        for (i, c) in rgb.iter().enumerate() {
+                            if c.iter().all(|v| v.is_finite()) {
+                                continue;
+                            }
+                            let (x, y) = (i % w, (i / w) % h.max(1));
+                            let (gx, gy) = (x * 48 / w.max(1), y * 27 / h.max(1));
+                            (x0, y0, x1, y1) = (x0.min(gx), y0.min(gy), x1.max(gx), y1.max(gy));
+                            cells.insert((gx, gy));
+                            n += 1;
+                        }
+                        if n > 0 {
+                            extra += &format!(" nan_box=({x0},{y0},{x1},{y1}) nan_cells={}", cells.len());
+                        }
+                    }
                     // A few texels of 32-bit floats (exposure and histogram results): every channel, alpha too.
                     if info.format == 2 && w * h <= 16 {
                         let v: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
@@ -3514,7 +3618,9 @@ fn pass_present(resource: This) {
                     out.extend(raw.chunks_exact(bpp).flat_map(|p| [p[0], p[bpp / 2], p[bpp - 1]]));
                 }
             }
-            write_dump(dir, &name, &out);
+            if !stats_only {
+                write_dump(dir, &name, &out);
+            }
             let dropped = if top > 0 { format!(" dropped={top} image={w}x{h}") } else { String::new() };
             eprintln!("PASSTEX present={num} key={key:#x} fmt={} {tw}x{th}{dropped} at={:#x} nonzero={nonzero:.4}{slices}{extra} file={name}", info.format, info.memory as usize);
         }
@@ -4379,6 +4485,8 @@ fn with_compute_dispatch(
 
 #[test]
 fn indirect_compute_translation_releases_title_and_list_locks() {
+    // Looks at the list's commands as the calls record them: the direct recording.
+    let _direct = crate::native::glue::direct_recording();
     use std::cell::Cell;
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5955,6 +6063,11 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, record
 /// Presents so far ([`skipped_draw`]).
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// LOCAL DIAG: presents so far (the frame a texture event belongs to).
+pub(crate) fn present_count() -> u64 {
+    PRESENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(super) fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }
@@ -7443,4 +7556,27 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
         1,
         "RawMemory::drop must run on a title thread strictly after releasing TITLE (2 = ran under TITLE!)"
     );
+}
+
+/// LOCAL DIAG (not for commit): `BAREMETAL_DIAG_PLACED_FATE=1`.
+pub(super) fn diag_placed_fate_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_PLACED_FATE").is_some())
+}
+
+/// LOCAL DIAG (not for commit): a placed view that got no texture, by why: the first time per key
+/// and reason (at most 400 lines), and every 30 s the counts by reason.
+pub(super) fn diag_placed_fate(reason: &'static str, key: usize, address: u64, detail: String) {
+    static SEEN: std::sync::Mutex<Option<(std::collections::HashSet<(usize, &'static str)>, std::collections::BTreeMap<&'static str, u64>, Option<std::time::Instant>)>> =
+        std::sync::Mutex::new(None);
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (seen, counts, last) = g.get_or_insert_with(Default::default);
+    *counts.entry(reason).or_default() += 1;
+    if seen.len() < 400 && seen.insert((key, reason)) {
+        tracing::warn!(key = format!("{key:#x}"), address = format!("{address:#x}"), reason, frame = crate::frame::current(), "DIAG_PLACED_FATE: {detail}");
+    }
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30)) {
+        *last = Some(std::time::Instant::now());
+        tracing::info!(keys = seen.len(), "DIAG_PLACED_FATE counts: {counts:?}");
+    }
 }

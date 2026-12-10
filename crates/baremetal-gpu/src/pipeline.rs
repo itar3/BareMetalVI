@@ -1137,7 +1137,16 @@ fn hand_out(
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
-    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+    let hr = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
+    // LOCAL DIAG (not for commit): when each pipeline object was made, against its first bind
+    // ("first bind"): how far ahead the title makes pipelines (BAREMETAL_DIAG_PIPELINE_MADE=1).
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("BAREMETAL_DIAG_PIPELINE_MADE").is_some() && !out.is_null() {
+        // SAFETY: `out` is the title's out pointer, which hand_out wrote (or left as it was).
+        let this = unsafe { out.read() };
+        tracing::info!(pipeline = ?this, frame = crate::frame::current(), "pipeline made");
+    }
+    hr
 }
 
 /// A new pipeline with `base`'s shaders and `graphics` (device method 0x1b8, see

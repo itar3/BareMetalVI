@@ -78,7 +78,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
         view_marks: false,
     })
     .expect("lower");

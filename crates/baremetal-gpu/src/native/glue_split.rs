@@ -31,6 +31,10 @@ pub(super) fn on() -> bool {
     if FORCE.with(std::cell::Cell::get) {
         return true;
     }
+    #[cfg(test)]
+    if FORCE_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = baremetal_core::switch::env_on("BAREMETAL_NATIVE_LOCK_SPLIT");
@@ -45,6 +49,29 @@ pub(super) fn on() -> bool {
 thread_local! {
     /// Tests: recordings begun on this thread are split, whatever the switch says.
     pub(super) static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests of the direct recording: recordings begun on this thread are not split, whatever the
+    /// switch says ([`direct_recording`]).
+    static FORCE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests that look at a list's commands right after the calls that record them: recordings begun
+/// on this thread take the direct path until the guard goes. With `BAREMETAL_NATIVE_LOCK_SPLIT=1`
+/// (the play configuration) the calls are kept as ops and replayed at execution, so the commands
+/// were not there to look at (11 tests failed so, 9 Dec); the split path has its own tests here.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn direct_recording() -> DirectRecording {
+    DirectRecording(FORCE_OFF.with(|f| f.replace(true)))
+}
+
+#[cfg(test)]
+pub(crate) struct DirectRecording(bool);
+
+#[cfg(test)]
+impl Drop for DirectRecording {
+    fn drop(&mut self) {
+        FORCE_OFF.with(|f| f.set(self.0));
+    }
 }
 
 /// Whether any recording has been split so far: the submission side's checks cost nothing until

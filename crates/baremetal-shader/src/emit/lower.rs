@@ -38,6 +38,9 @@ pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
+mod early_depth;
+#[cfg(test)]
+mod early_depth_tests;
 mod builder;
 pub(crate) use builder::needs_coherence;
 mod shader_opt;
@@ -139,6 +142,8 @@ pub(crate) struct Lowered {
     /// Whether it declares rasterizer-ordered views.
     #[cfg(test)]
     pub rovs: bool,
+    #[cfg(test)]
+    pub early_depth: bool,
     /// Barriers added for narrow host waves ([`split_wave_barriers`]).
     #[cfg(test)]
     pub split_barriers: usize,
@@ -209,6 +214,8 @@ pub(crate) struct Parts<'a> {
     pub builder_coherent: bool,
     /// See [`Options::descriptor_as_data`](super::Options).
     pub descriptor_as_data: bool,
+    /// See [`Options::cbv_from_memory`](super::Options).
+    pub cbv_from_memory: bool,
     pub native: &'a NativeProgram,
     pub p: &'a Program,
     pub st: &'a Structured,
@@ -713,6 +720,8 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
+    /// [`ConstantBase`] by the descriptor's load and first dword.
+    constant_bases: HashMap<(Site, u8), ConstantBase>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     /// Who reads each value ([`Lower::users`]), made at its first use.
@@ -963,6 +972,8 @@ struct Tail {
 /// A page table lookup ([`Lower::memory`]).
 struct MemoryEntry {
     handle: V,
+    /// The resource-heap index `handle` was made from.
+    view: V,
     offset: V,
     /// Block × 4096 + page in the block.
     entry: V,
@@ -971,6 +982,19 @@ struct MemoryEntry {
     l1: V,
     /// No host copy holds the page.
     miss: V,
+}
+
+/// What [`Lower::constant_dwords_from_memory`] reads a constant buffer by, made once per
+/// descriptor in the block of the load that read it, so it is there for every read of the buffer.
+#[derive(Clone, Copy)]
+struct ConstantBase {
+    /// Its bytes in range ([`Lower::constant_range`]).
+    range: V,
+    /// What its bytes are read through, and the offset of its first byte there: the title memory
+    /// view of its first page, or the slot's own view where the host marked the buffer as not
+    /// lying in one pool mapping (word 4 of its view-address entry).
+    h: V,
+    at: V,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1715,6 +1739,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
+            constant_bases: HashMap::new(),
             writes_uavs,
             users: Default::default(),
             defs: Default::default(),
@@ -2802,6 +2827,7 @@ impl<'a> Lower<'a> {
                 *entry = count;
             }
         }
+        self.set_early_depth();
         let table_entries = self.table_entries.into_iter().collect();
         Ok(Lowered {
             #[cfg(test)]
@@ -2848,6 +2874,8 @@ impl<'a> Lower<'a> {
                 + self.s.m.written_calls("dx.op.waveAllTrue"),
             #[cfg(test)]
             rovs: self.s.flags & flags::ROVS != 0,
+            #[cfg(test)]
+            early_depth: self.s.flags & flags::FORCE_EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             split_barriers: self.split_barriers.len(),
             wave_size: self.s.wave_size,
@@ -4032,6 +4060,12 @@ impl<'a> Lower<'a> {
         active: Option<V>,
     ) -> Result<(V, V), Why> {
         let Some((lo, hi)) = self.root_address(src) else {
+            // Item 2 phase 3a (`Options::cbv_from_memory`): a raw read through a buffer
+            // descriptor a table or the heap holds goes through title memory (or the slot's own
+            // view where the host marks it), so the host need make no view of a read-only buffer.
+            if !write && props.0 == 11 && let Some(view) = self.memory_read_view(src, off, bytes)? {
+                return Ok(view);
+            }
             let h = self.handle(site, src, false, props)?;
             let off = match self.root_view_offset(src) {
                 Some(at) => self.s.m.bin(self.cur, Bin::Add, off, at),
@@ -8997,6 +9031,25 @@ impl<'a> Lower<'a> {
             && matches!(kind, Some(u) if u.kind == ResourceType::Uav)
             && matches!(src, Source::Built { address, .. }
                 if self.x.native.layout.get(address.param).is_some_and(|p| p.root == RootType::Descriptor));
+        // `Options::cbv_from_memory`: a constant buffer a table or the heap names, read at the
+        // title address the view-address table gives for its slot through the title memory page
+        // table, 0 out of range: the host need make no view of it. On the native host only (its
+        // page lookups mark nothing). A dword that stands for the frame's seconds
+        // (`frame_seconds_word`) is placed here as the raw path places it.
+        if self.x.cbv_from_memory
+            && self.x.zero_copy_memory
+            && (table_constants || heap_constants)
+            && let Source::Loaded { load, first } = *src
+        {
+            let frame_word = frame_seconds_word(
+                self.frame_seconds_at,
+                table_constants && extra.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }),
+                *offset as u32,
+                base,
+                count,
+            );
+            return self.constant_dwords_from_memory(inst, code, (load, first), addr, count, frame_word);
+        }
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
@@ -9017,15 +9070,7 @@ impl<'a> Lower<'a> {
             );
             for k in 0..count {
                 if frame_word == Some(k) {
-                    let index = self.x.native.layout.iter()
-                        .map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
-                    let seconds = self.user_at(UserData {
-                        // Leave room for the pixel coverage mask at the first free dword.
-                        index: index + 1,
-                        slot: super::FRAME_SECONDS,
-                        root: RootType::Constants,
-                        dword: 0,
-                    });
+                    let seconds = self.frame_seconds();
                     self.write(inst, Reg::S(code + k as u8), seconds, None);
                     continue;
                 }
@@ -9818,6 +9863,22 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, held, records, size)
     }
 
+    /// `n` (1-4) dwords from byte `at` of raw buffer `h`, one call. The host's bounds check of a
+    /// call adds each channel's offset in 64 bits: only for an `at` whose dwords do not wrap past
+    /// 2^32, unlike `n` calls of [`Self::raw_dword`] (`shader_opt::wide_dwords`).
+    fn raw_dwords(&mut self, h: V, at: V, n: u32) -> Vec<V> {
+        let c = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, at, u, mask, al]);
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, k);
+                self.as_int(x)
+            })
+            .collect()
+    }
+
     /// The dword at byte `at` of raw buffer `h`.
     fn raw_dword(&mut self, h: V, at: V) -> V {
         let c = self.cur;
@@ -10174,6 +10235,7 @@ impl<'a> Lower<'a> {
         self.s.view_index.remove(&handle);
         MemoryEntry {
             handle,
+            view,
             offset: self.s.m.bin(c, Bin::Sub, lo, start),
             entry,
             block,
@@ -11234,6 +11296,228 @@ impl<'a> Lower<'a> {
             values.push(self.end_guarded(start, &[(value, zero)])[0]);
         }
         Ok(values)
+    }
+
+    /// [`Options::cbv_from_memory`](super::Options): `count` dwords at byte `off` of the constant
+    /// buffer whose descriptor the scalar load at `load` read (dwords `first..`) from a table or
+    /// the heap, written to `s[code..]`, four a call through what [`Self::constant_base`] chose:
+    /// the title memory view of its first page (one pool mapping holds all of it, so that view
+    /// reads every byte), or the slot's own view. The whole dwords past its range are 0, as the
+    /// console's. `frame_word`: the dword that stands for the frame's seconds instead
+    /// (`frame_seconds_word`), as the raw path places it.
+    fn constant_dwords_from_memory(
+        &mut self,
+        inst: &Inst,
+        code: u8,
+        (load, first): (Site, u8),
+        off: V,
+        count: u32,
+        frame_word: Option<u32>,
+    ) -> Result<(), Why> {
+        let b = self.constant_base(load, first)?;
+        let c = self.cur;
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
+        // Scalar loads ignore the offset's two low bits.
+        let not3 = k(self, !3);
+        let off = self.s.m.bin(c, Bin::And, off, not3);
+        // Whole dwords in range from `off`: (range - off) / 4 where `off` is below the range.
+        let inside = self.s.m.cmp(c, pred::IULT, off, b.range);
+        let left = self.s.m.bin(c, Bin::Sub, b.range, off);
+        let two = k(self, 2);
+        let whole = self.s.m.bin(c, Bin::LShr, left, two);
+        let zero = k(self, 0);
+        let n = self.s.m.select(c, inside, whole, zero);
+        // In range, each call's offset is a byte of the buffer: no wrap past 2^32 in the call.
+        let at = self.s.m.bin(c, Bin::Add, b.at, off);
+        let mut words = Vec::with_capacity(count as usize);
+        for group in (0..count).step_by(4) {
+            let n4 = (count - group).min(4);
+            let a = match group {
+                0 => at,
+                _ => {
+                    let d = k(self, 4 * group);
+                    self.s.m.bin(c, Bin::Add, at, d)
+                }
+            };
+            words.extend(self.raw_dwords(b.h, a, n4));
+        }
+        for (j, &x) in words.iter().enumerate() {
+            if frame_word == Some(j as u32) {
+                let seconds = self.frame_seconds();
+                self.write(inst, Reg::S(code + j as u8), seconds, None);
+                continue;
+            }
+            let kj = k(self, j as u32);
+            let fits = self.s.m.cmp(c, pred::IULT, kj, n);
+            let x = self.s.m.select(c, fits, x, zero);
+            self.write(inst, Reg::S(code + j as u8), x, None);
+        }
+        Ok(())
+    }
+
+    /// The frame's seconds the host places after the root parameters' user data
+    /// (`frame_seconds_word`'s dword, `super::FRAME_SECONDS`).
+    fn frame_seconds(&mut self) -> V {
+        let index = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
+        self.user_at(UserData {
+            // Leave room for the pixel coverage mask at the first free dword.
+            index: index + 1,
+            slot: super::FRAME_SECONDS,
+            root: RootType::Constants,
+            dword: 0,
+        })
+    }
+
+    /// Item 2 phase 3a ([`Options::cbv_from_memory`](super::Options)): for a read of `bytes` at
+    /// byte `off` through the buffer descriptor `src` loaded from a table or the heap, the view
+    /// and offset [`Self::constant_base`] chooses (title memory, or the slot's own view where the
+    /// host marks it: across two mappings, or writable), with an offset past every view's end
+    /// where the read's first dword is not wholly inside the buffer's range, so the bounds check
+    /// gives 0, as the console. Only the first dword is checked: a half read as a dword pair
+    /// (`bytes` 8) at the buffer's last dword is in range. `None`: not such a descriptor, or the
+    /// option off (the caller's own path).
+    fn memory_read_view(&mut self, src: &Source, off: V, bytes: u32) -> Result<Option<(V, V)>, Why> {
+        if !(self.x.cbv_from_memory && self.x.zero_copy_memory) {
+            return Ok(None);
+        }
+        let Source::Loaded { load, first } = *src else { return Ok(None) };
+        let b = self.constant_base(load, first)?;
+        let c = self.cur;
+        let need = self.s.m.i32(bytes.min(4));
+        let room = self.s.m.cmp(c, pred::IUGE, b.range, need);
+        let left = self.s.m.bin(c, Bin::Sub, b.range, need);
+        let below = self.s.m.cmp(c, pred::IULE, off, left);
+        let at = self.s.m.bin(c, Bin::Add, b.at, off);
+        let outside = self.s.m.i32(u32::MAX - 15);
+        let at = self.s.m.select(c, below, at, outside);
+        let at = self.s.m.select(c, room, at, outside);
+        Ok(Some((b.h, at)))
+    }
+
+    /// [`Options::cbv_from_memory`](super::Options): a per-lane read of a table's constant buffer
+    /// (a dynamically indexed array), `count` dwords from each lane's byte `byte` (its row × 16
+    /// plus the offset), through what [`Self::constant_base`] chose for the descriptor the scalar
+    /// load at `load` read (dwords `first..`), written to `v[reg..]`, four a call. As the scalar
+    /// reads: a dword not wholly in the buffer's range is 0. The view is the wave's (one
+    /// descriptor); only the offsets differ per lane, and a lane's read past the range stays
+    /// inside that view's bounds checks before the select drops it.
+    fn constant_lanes_from_memory(
+        &mut self,
+        inst: &Inst,
+        reg: u8,
+        (load, first): (Site, u8),
+        byte: V,
+        count: u32,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let b = self.constant_base(load, first)?;
+        let c = self.cur;
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
+        let inside = self.s.m.cmp(c, pred::IULT, byte, b.range);
+        let left = self.s.m.bin(c, Bin::Sub, b.range, byte);
+        let two = k(self, 2);
+        let whole = self.s.m.bin(c, Bin::LShr, left, two);
+        let zero = k(self, 0);
+        let n = self.s.m.select(c, inside, whole, zero);
+        let at = self.s.m.bin(c, Bin::Add, b.at, byte);
+        let mut words = Vec::with_capacity(count as usize);
+        for group in (0..count).step_by(4) {
+            let n4 = (count - group).min(4);
+            let a = match group {
+                0 => at,
+                _ => {
+                    let d = k(self, 4 * group);
+                    self.s.m.bin(c, Bin::Add, at, d)
+                }
+            };
+            words.extend(self.raw_dwords(b.h, a, n4));
+        }
+        for (j, &x) in words.iter().enumerate() {
+            let kj = k(self, j as u32);
+            let fits = self.s.m.cmp(c, pred::IULT, kj, n);
+            let x = self.s.m.select(c, fits, x, zero);
+            self.write(inst, Reg::V(reg + j as u8), x, guard);
+        }
+        Ok(())
+    }
+
+    /// The [`ConstantBase`] of the descriptor at dword `first` of what the scalar load at `load`
+    /// read, made at its first use in the load's block (its last block once that is done) and
+    /// kept for the program's later reads, which that block dominates: a buffer's reads share
+    /// one view-address read and one page lookup.
+    fn constant_base(&mut self, load: Site, first: u8) -> Result<ConstantBase, Why> {
+        if let Some(&b) = self.constant_bases.get(&(load, first)) {
+            return Ok(b);
+        }
+        let at = if load.0 == self.cur_ir { Some(self.cur) } else { self.tail[load.0] };
+        let here = self.cur;
+        if let Some(at) = at {
+            self.cur = at;
+        }
+        let made = self.make_constant_base(load, first);
+        // Nothing above starts a block: the zero-copy lookup marks no page.
+        self.cur = here;
+        let b = made?;
+        if at.is_some() {
+            self.constant_bases.insert((load, first), b);
+        }
+        Ok(b)
+    }
+
+    /// [`Self::constant_base`]'s values, in the current block. The view-address entry (eight
+    /// dwords; a buffer's descriptor first, `emit` "View addresses") gives the address and range;
+    /// its word 4, which no program reads (dwords past a buffer's descriptor are refused), is the
+    /// host's mark: bit 0 set where one pool mapping does not hold the buffer's bytes
+    /// (`native::host` `address_words`), so the slot's own view reads them (the old path).
+    fn make_constant_base(&mut self, load: Site, first: u8) -> Result<ConstantBase, Why> {
+        let index = self.heap_index(load, first, false)?;
+        let views = self.s.view_addresses_handle();
+        let c = self.cur;
+        let five = self.s.m.i32(5);
+        let entry = self.s.m.bin(c, Bin::Shl, index, five);
+        let words = self.raw_dwords(views, entry, 3);
+        let (lo, w1, records) = (words[0], words[1], words[2]);
+        let sixteen = self.s.m.i32(16);
+        let at4 = self.s.m.bin(c, Bin::Add, entry, sixteen);
+        let mark = self.raw_dword(views, at4);
+        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        let bit = self.s.m.bin(c, Bin::And, mark, one);
+        let own_view = self.s.m.cmp(c, pred::NE, bit, zero);
+        let mask = self.s.m.i32(0xFFFF);
+        let hi = self.s.m.bin(c, Bin::And, w1, mask);
+        let range = self.constant_range(w1, records);
+        let e = self.memory_entry(lo, hi, false);
+        // One handle, from the index chosen (uniform: one buffer for the whole wave).
+        let view = self.s.m.select(c, own_view, index, e.view);
+        let at = self.s.m.select(c, own_view, zero, e.offset);
+        let h = self.s.heap_handle(c, view, false, false, (11, 0));
+        Ok(ConstantBase { range, h, at })
+    }
+
+    /// The bytes a scalar buffer load may read of a descriptor with dword 1 `w1` and record count
+    /// `records`: the count where the stride (dword 1 bits 16-29) is 0, else count × stride, at
+    /// most 2^32 - 1. A constant buffer view's descriptor has a stride of 16 and its count in
+    /// 16-byte units (`descriptors::constant_words`).
+    // Guess: the console checks a scalar load through a strided descriptor against
+    // count × stride, as constant buffer views' 16-byte records need (else only a view's first
+    // 16 bytes would be in range); per dword, the whole dword in range.
+    fn constant_range(&mut self, w1: V, records: V) -> V {
+        let c = self.cur;
+        let (k16, k14) = (self.s.m.i32(16), self.s.m.i32(0x3FFF));
+        let stride = self.s.m.bin(c, Bin::LShr, w1, k16);
+        let stride = self.s.m.bin(c, Bin::And, stride, k14);
+        let i64t = self.s.m.int(64);
+        self.s.flags |= flags::INT64;
+        let wide = |l: &mut Self, v| l.s.m.cast(c, Cast::ZExt, v, i64t);
+        let (s64, r64) = (wide(self, stride), wide(self, records));
+        let product = self.s.m.bin(c, Bin::Mul, s64, r64);
+        let max = self.s.m.int_const(i64t, i64::from(u32::MAX));
+        let over = self.s.m.cmp(c, pred::IUGT, product, max);
+        let product = self.s.m.select(c, over, max, product);
+        let product = self.s.m.cast(c, Cast::Trunc, product, self.s.t.i32);
+        let zero = self.s.m.i32(0);
+        let unstrided = self.s.m.cmp(c, pred::EQ, stride, zero);
+        self.s.m.select(c, unstrided, records, product)
     }
 
     /// Read each byte through its own page-table lookup, including a halfword
@@ -17714,6 +17998,14 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
+                // `Options::cbv_from_memory`: through title memory, as the scalar loads (item 2
+                // phase 2: the host then makes no view of a constant buffer one mapping holds).
+                if self.x.cbv_from_memory
+                    && self.x.zero_copy_memory
+                    && let Source::Loaded { load, first } = *src
+                {
+                    return self.constant_lanes_from_memory(inst, reg, (load, first), byte, count, guard);
+                }
                 let (h, byte) = self.raw_view(site, src, byte, 4 * count, (11, 0), false, guard)?;
                 for k in 0..count {
                     let four = self.s.m.i32(4 * k);
@@ -18131,15 +18423,37 @@ impl<'a> Lower<'a> {
                     if stride < 4 || !stride.is_multiple_of(4) {
                         return Err("a structured buffer of unknown stride");
                     }
-                    let h = self.handle(site, src, false, (12 | u, stride))?;
-                    self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, index, off, mask, align],
-                    )
+                    // Item 2 phase 3a: a read of a read-only structured view through title
+                    // memory at its element's byte (`memory_read_view`), as raw reads.
+                    let element = if u == 0 {
+                        let s = self.s.m.i32(stride);
+                        let row = self.s.m.bin(c, Bin::Mul, index, s);
+                        let byte = self.s.m.bin(c, Bin::Add, row, off);
+                        self.memory_read_view(src, byte, 4 * count)?
+                    } else {
+                        None
+                    };
+                    match element {
+                        Some((h, at)) => self.s.op(
+                            self.cur,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, at, iu, mask, align],
+                        ),
+                        None => {
+                            let h = self.handle(site, src, false, (12 | u, stride))?;
+                            self.s.op(
+                                c,
+                                "rawBufferLoad.f32",
+                                Attr::ReadOnly,
+                                self.s.t.res_ret,
+                                139,
+                                &[h, index, off, mask, align],
+                            )
+                        }
+                    }
                 }
                 None => {
                     let bytes = 4 * count;
@@ -22860,7 +23174,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_coherent: false,
-            descriptor_as_data: false,
+            descriptor_as_data: false, cbv_from_memory: false,
             view_marks: false,
             read_marks: false,
         })
@@ -22885,6 +23199,13 @@ mod tests {
         wave64: bool,
     ) -> Result<Lowered, crate::ShaderError> {
         lower_wave_on_host(words, layout, used, wave64, 1, false)
+    }
+
+    thread_local! {
+        /// [`lower_wave_on_host`] with `Options::cbv_from_memory` on.
+        static CBV_FROM_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// [`lower_wave_on_host`] with the native host's zero-copy title memory.
+        static ZERO_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn lower_wave_on_host(
@@ -22928,13 +23249,13 @@ mod tests {
             bias_as_gradients: false,
             narrow_waves: false,
             wave32_host,
-            zero_copy_memory: false,
+            zero_copy_memory: ZERO_COPY.with(std::cell::Cell::get),
             volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_coherent: false,
-            descriptor_as_data: false,
+            descriptor_as_data: false, cbv_from_memory: CBV_FROM_MEMORY.with(std::cell::Cell::get),
             view_marks: false,
             read_marks: false,
         })
@@ -23313,7 +23634,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_coherent: false,
-            descriptor_as_data: false,
+            descriptor_as_data: false, cbv_from_memory: false,
             view_marks: false,
             read_marks: false,
         })
@@ -23693,7 +24014,7 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         lower(&Parts {
             builder_coherent: false,
-            descriptor_as_data: false,
+            descriptor_as_data: false, cbv_from_memory: false,
             native: &native,
             p: &p,
             st: &st,
@@ -23900,6 +24221,133 @@ mod tests {
         };
         let layout = vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
         lower_with(&words, layout, vec![image(0, 0), image(8, 1)]).unwrap();
+    }
+
+    /// `Options::cbv_from_memory`: a constant buffer a table names, read by `s_buffer_load_dwordx4`,
+    /// lowers through the view-address table (its slot's title address and record count) and the
+    /// title memory page table: the program asks for both; without the option it reads the slot's
+    /// raw view and asks for neither.
+    #[test]
+    fn a_table_constant_buffer_reads_through_title_memory_with_cbv_from_memory() {
+        let words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the table's CBV)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF428_0304, 0xFA00_0010, // s_buffer_load_dwordx4 s[12:15], s[8:11], 0x10
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_020C, // v_mov_b32 v1, s12
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            0x7E02_020F, // v_mov_b32 v1, s15
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let cbv = UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let layout = || vec![root(RootType::Table, 0, 0)];
+        // As the native host translates: zero-copy title memory.
+        ZERO_COPY.with(|c| c.set(true));
+        let off = lower_with(&words, layout(), vec![cbv]);
+        CBV_FROM_MEMORY.with(|c| c.set(true));
+        let on = lower_with(&words, layout(), vec![cbv]);
+        CBV_FROM_MEMORY.with(|c| c.set(false));
+        ZERO_COPY.with(|c| c.set(false));
+        let (off, on) = (off.unwrap(), on.unwrap());
+        assert!(!off.memory && !off.view_addresses, "the raw view: no page table, no view addresses");
+        assert!(on.memory, "the page table");
+        assert!(on.view_addresses, "the slot's address and record count");
+        assert_ne!(on.dxil, off.dxil);
+    }
+
+    /// Item 2 phase 2: a table's constant buffer read per lane (`buffer_load_dword ... idxen`, a
+    /// dynamically indexed array) goes through the slot's view address and the title memory page
+    /// table with `Options::cbv_from_memory`, as its scalar reads do, so the host need make no
+    /// view of it; without the option it reads the slot's raw view.
+    #[test]
+    fn a_table_constant_buffer_read_per_lane_reads_through_title_memory_with_cbv_from_memory() {
+        let words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the table's CBV)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0xE030_2000, 0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 idxen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let cbv = UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let layout = || vec![root(RootType::Table, 0, 0)];
+        ZERO_COPY.with(|c| c.set(true));
+        let off = lower_with(&words, layout(), vec![cbv]);
+        CBV_FROM_MEMORY.with(|c| c.set(true));
+        let on = lower_with(&words, layout(), vec![cbv]);
+        CBV_FROM_MEMORY.with(|c| c.set(false));
+        ZERO_COPY.with(|c| c.set(false));
+        let (off, on) = (off.unwrap(), on.unwrap());
+        assert!(!off.memory && !off.view_addresses, "the raw view: no page table, no view addresses");
+        assert!(on.memory, "the page table");
+        assert!(on.view_addresses, "the slot's address and record count");
+        assert_ne!(on.dxil, off.dxil);
+    }
+
+    /// Item 2 phase 3a: a read-only raw buffer view a table names, read per lane
+    /// (`buffer_load_dword ... offen`), goes through the slot's view address and the title memory
+    /// page table with `Options::cbv_from_memory` (the host makes no view of a read-only buffer one
+    /// mapping holds); without the option it reads the slot's raw view.
+    #[test]
+    fn a_table_raw_buffer_read_per_lane_reads_through_title_memory_with_cbv_from_memory() {
+        let words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the table's SRV)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0xE030_1000, 0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let srv = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let layout = || vec![root(RootType::Table, 0, 0)];
+        ZERO_COPY.with(|c| c.set(true));
+        let off = lower_with(&words, layout(), vec![srv]);
+        CBV_FROM_MEMORY.with(|c| c.set(true));
+        let on = lower_with(&words, layout(), vec![srv]);
+        CBV_FROM_MEMORY.with(|c| c.set(false));
+        ZERO_COPY.with(|c| c.set(false));
+        let (off, on) = (off.unwrap(), on.unwrap());
+        assert!(!off.memory, "the raw view: no page table (it reads the view addresses already)");
+        assert!(on.memory, "the page table");
+        assert!(on.view_addresses, "the slot's address and record count");
+        assert_ne!(on.dxil, off.dxil);
     }
 
     /// One `s_load_dwordx8` holding a buffer SRV whose record count is read as data alongside a
@@ -25228,7 +25676,7 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         let err = lower(&Parts {
             builder_coherent: false,
-            descriptor_as_data: false,
+            descriptor_as_data: false, cbv_from_memory: false,
             native: &native,
             p: &p,
             st: &st,
@@ -25600,7 +26048,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_coherent: false,
-            descriptor_as_data: false,
+            descriptor_as_data: false, cbv_from_memory: false,
             view_marks: false,
             read_marks: false,
         })
@@ -25942,7 +26390,7 @@ mod tests {
                 copy_params: [0; 32],
                 bvh_no_hit: false,
                 builder_coherent: false,
-                descriptor_as_data: false,
+                descriptor_as_data: false, cbv_from_memory: false,
             })
             .unwrap()
         };
@@ -26022,7 +26470,7 @@ mod tests {
             atomic_locks: false,
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
             bias_as_gradients: false,
             narrow_waves: false,
             wave32_host: true,

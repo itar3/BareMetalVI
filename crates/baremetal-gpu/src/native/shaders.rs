@@ -101,6 +101,10 @@ pub fn options() -> Options {
         // Scalar loads through a root descriptor read its memory (`emit`, "Descriptors read as
         // data"). Off by default; keyed only when on (`settings`).
         descriptor_as_data: std::env::var_os("BAREMETAL_DESCRIPTOR_AS_DATA").is_some_and(|v| v == "1"),
+        // Table and heap constant buffers read through the title memory page table at the address
+        // the view-address table gives (`emit`, `Options::cbv_from_memory`). Off by default; keyed
+        // only when on (`settings`).
+        cbv_from_memory: baremetal_core::switches::CBV_FROM_MEMORY.on(),
         lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
         lds_first_init: baremetal_core::switches::LDS_FIRST_INIT.on(),
         wide_loop_exits: baremetal_core::switches::SHADER_WIDE_LOOP_EXITS.on(),
@@ -127,12 +131,32 @@ pub(crate) fn sampled_levels_on() -> bool {
     if SAMPLED_LEVELS_FORCED.with(std::cell::Cell::get) {
         return true;
     }
+    #[cfg(test)]
+    if SAMPLED_LEVELS_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| baremetal_core::switches::TEXTURE_SAMPLED_LEVELS.on())
 }
 
 #[cfg(test)]
 thread_local! { static SAMPLED_LEVELS_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(test)]
+thread_local! { static SAMPLED_LEVELS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// [`sampled_levels_on`] off for this thread until the guard goes: tests of copies that keep every
+/// level, whatever the environment says (the play configuration sets the switch; 9 Dec).
+#[cfg(test)]
+pub(crate) fn sampled_levels_off() -> impl Drop {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SAMPLED_LEVELS_OFF.with(|f| f.set(self.0));
+        }
+    }
+    Guard(SAMPLED_LEVELS_OFF.with(|f| f.replace(true)))
+}
 
 /// [`sampled_levels_on`] for this thread until the guard goes.
 #[cfg(test)]
@@ -173,11 +197,13 @@ fn barrier_fence() -> baremetal_shader::emit::BarrierFence {
 /// `view_level_shift` named only when on, so translations made without them keep the keys they had
 /// before the options were added.
 fn settings(o: &Options) -> String {
-    let off = format!("{:?}", Options { descriptor_as_data: false, read_marks: false, view_level_shift: false, ..*o })
+    let off = format!("{:?}", Options { descriptor_as_data: false, cbv_from_memory: false, read_marks: false, view_level_shift: false, ..*o })
         .replace(", descriptor_as_data: false", "")
+        .replace(", cbv_from_memory: false", "")
         .replace(", read_marks: false", "")
         .replace(", view_level_shift: false", "");
     let off = if o.descriptor_as_data { off + " descriptor_as_data" } else { off };
+    let off = if o.cbv_from_memory { off + " cbv_from_memory" } else { off };
     let off = if o.read_marks { off + " read_marks" } else { off };
     if o.view_level_shift { off + " view_level_shift" } else { off }
 }
@@ -872,7 +898,10 @@ mod builder_tests {
     /// they were before the option.
     #[test]
     fn descriptors_as_data_are_keyed_only_when_on() {
-        let off = Options { descriptor_as_data: false, ..options() };
+        // Copies that keep every level: `BAREMETAL_TEXTURE_SAMPLED_LEVELS` (play) trims them (its own tests).
+        let _all_levels = crate::native::shaders::sampled_levels_off();
+        // Every keyed option off, whatever the environment sets.
+        let off = Options { descriptor_as_data: false, cbv_from_memory: false, read_marks: false, view_level_shift: false, ..options() };
         assert!(!settings(&off).contains("descriptor_as_data"), "{}", settings(&off));
         assert!(settings(&off).ends_with("pixel_reads: None }"), "{}", settings(&off));
         assert_ne!(settings(&off), settings(&Options { descriptor_as_data: true, ..off }));
@@ -882,17 +911,33 @@ mod builder_tests {
     /// before the option.
     #[test]
     fn read_marks_are_keyed_only_when_on() {
-        let off = Options { read_marks: false, ..options() };
+        // Copies that keep every level: `BAREMETAL_TEXTURE_SAMPLED_LEVELS` (play) trims them (its own tests).
+        let _all_levels = crate::native::shaders::sampled_levels_off();
+        // Every keyed option off, whatever the environment sets.
+        let off = Options { descriptor_as_data: false, cbv_from_memory: false, read_marks: false, view_level_shift: false, ..options() };
         assert!(!settings(&off).contains("read_marks"), "{}", settings(&off));
         assert!(settings(&off).ends_with("pixel_reads: None }"), "{}", settings(&off));
         assert_ne!(settings(&off), settings(&Options { read_marks: true, ..off }));
+    }
+
+    /// `cbv_from_memory` keys translations apart only when on: off, the settings are what they
+    /// were before the option.
+    #[test]
+    fn cbv_from_memory_is_keyed_only_when_on() {
+        let _all_levels = crate::native::shaders::sampled_levels_off();
+        let off = Options { descriptor_as_data: false, cbv_from_memory: false, read_marks: false, view_level_shift: false, ..options() };
+        assert!(!settings(&off).contains("cbv_from_memory"), "{}", settings(&off));
+        assert!(settings(&off).ends_with("pixel_reads: None }"), "{}", settings(&off));
+        let on = settings(&Options { cbv_from_memory: true, ..off });
+        assert!(on.ends_with(" cbv_from_memory"), "{on}");
     }
 
     /// `view_level_shift` keys translations apart only when on: off, the settings are what they
     /// were before the option.
     #[test]
     fn view_level_shifts_are_keyed_only_when_on() {
-        let off = Options { view_level_shift: false, ..options() };
+        // Every keyed option off, whatever the environment sets.
+        let off = Options { descriptor_as_data: false, cbv_from_memory: false, read_marks: false, view_level_shift: false, ..options() };
         assert!(!settings(&off).contains("view_level_shift"), "{}", settings(&off));
         assert!(settings(&off).ends_with("pixel_reads: None }"), "{}", settings(&off));
         assert_ne!(settings(&off), settings(&Options { view_level_shift: true, ..off }));

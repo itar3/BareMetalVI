@@ -340,7 +340,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
         wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false, read_marks: false,
-        rect_list: false, copy_params: [0; 32], bvh_no_hit: false, descriptor_as_data: false,
+        rect_list: false, copy_params: [0; 32], bvh_no_hit: false, descriptor_as_data: false, cbv_from_memory: false,
         builder_coherent: false,
     }).unwrap();
     super::HostShader {
@@ -435,7 +435,7 @@ fn lower_ps(
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
     })
 }
 
@@ -483,7 +483,7 @@ fn lower_vs(
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
     }, true)
 }
 
@@ -1641,7 +1641,7 @@ fn descriptor_words_at_an_index_translate() {
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
             wave32_host: false, zero_copy_memory: false, volume_uav_range: false, view_marks: false, read_marks: false,
-            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, descriptor_as_data: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, descriptor_as_data: false, cbv_from_memory: false,
             builder_coherent: false,
         })
         .unwrap_or_else(|e| panic!("{label}: lower: {e:?}"));
@@ -1733,7 +1733,7 @@ fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0, mesh_fit: Default::default(),
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
             wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false, read_marks: false,
-            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, descriptor_as_data: false,
+            rect_list: false, copy_params: [0; 32], bvh_no_hit: false, descriptor_as_data: false, cbv_from_memory: false,
             builder_coherent: false,
         })
     };
@@ -2802,7 +2802,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
     })
 }
 
@@ -3266,7 +3266,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
     })
 }
 
@@ -3363,7 +3363,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
     })
 }
 
@@ -5025,7 +5025,7 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         mesh_fit: Default::default(),
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,

@@ -24,7 +24,7 @@ super::switches! {
     HOST_QOS: Bool = "off", Host, Experimental, OnlyOne,
         "Runs the host's own frame threads (submit, host, probes, texture scan, drawables) at user-interactive QoS (#609)";
     NO_DEPTH_WRITE: List = "unset", Gpu, Experimental, Value,
-        "Comma list of 16-digit pixel shader hashes whose graphics pipelines get no depth writes (letterbox bar fill: edc1cad8ffb79bc9)";
+        "Comma list of 16-digit pixel shader hashes whose pipelines get no depth writes (letterbox bar fill: edc1cad8ffb79bc9)";
     PIPELINE_COMPILE_THREADS: Int = "half the performance cores", Host, Experimental, Value,
         "Number of pipeline-compile threads (#605); default half the performance cores, at least 2";
     PIPELINE_COMPILE_QOS: Enum = "utility", Host, Experimental, Value,
@@ -133,6 +133,8 @@ super::switches! {
         "Internal: the pid the audio recorder child records; the parent process sets it (Windows host only)";
     DSTORAGE_LOG: Bool = "off", Hle, Diagnostic, Set,
         "Logs DirectStorage staging bytes and per-lane queue counts every 3 s";
+    APU_ASYNC: Bool = "off", Hle, Experimental, OnlyOne,
+        "1: audio decoder commands are decoded on an audio thread, as the console's hardware does, not in the title's enqueue";
     DSTORAGE_REUSE_FILE_INPUT: Bool = "off", Hle, Experimental, OnlyOne,
         "Reuse up to 64 KiB of compressed file input per DirectStorage worker (#627; expires 2026-12-15)";
     DUMP_BCPACK: String = "unset", Hle, Diagnostic, Value,
@@ -188,7 +190,7 @@ super::switches! {
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
     ARGS_MEMO: Bool = "off", Gpu, Experimental, SetNotZero,
-        "A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up again per command";
+        "A root view's buffer, GPU address and pool view are kept until the pool table changes, not looked up per command";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
@@ -197,12 +199,14 @@ super::switches! {
         "N (1-63): the bake scan skips held segments scanned in the last N submissions; verify: scans all, counts misses";
     BAKE_HELD_ONCE: String = "off", Gpu, Experimental, Value,
         "1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses";
+    CBV_FROM_MEMORY: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Scalar loads of table and heap constant buffers read title memory through the page table; keyed only when on";
     ENCODE_DEDUP: Bool = "off", Gpu, Experimental, SetNotZero,
         "Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds";
     ENTRY_CACHE: String = "off", Gpu, Experimental, Value,
-        "1: a buffer view's pool lookup and entry words are kept per view ticket and pool generation; verify: computes both ways, counts misses";
+        "1: a buffer view's pool lookup and entry words kept per view ticket and pool generation; verify: counts misses";
     ENSURE_MEMO: String = "off", Gpu, Experimental, Value,
-        "1: the bake skips a heap entry its last full pass left shown and unchanged, for 16 submissions; verify: runs it, counts misses";
+        "1: the bake skips an entry its last full pass left shown and unchanged, for 16 submissions; verify: counts misses";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
     BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -211,6 +215,8 @@ super::switches! {
         "Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload";
     BIAS_AS_GRADIENTS: Enum = "auto", Gpu, Deprecated, Value,
         "0 or 1 forces biased compute samples as gradient samples; unset or other: on under Wine (Windows host only)";
+    BAKE_PARALLEL: Int = "unset", Gpu, Experimental, Value,
+        "N: a submission with N or more heap-indexing commands is bake-scanned on the texture helpers too; unset: off";
     BUFFER_FAST: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
@@ -237,6 +243,8 @@ super::switches! {
         "How copies of title memory run: plain, none (skipped); any other value or unset is guarded (Windows host only)";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
+    COVERED_ONCE_A_FRAME: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: copies other placements cover are checked for release at every submission, as before, not once a frame";
     D3D12_DEBUG: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Enables the D3D12 debug layer at device creation (Windows host only)";
     D3D12_DRED: Bool = "off", Gpu, Deprecated, SetNotZero,
@@ -283,6 +291,8 @@ super::switches! {
         "Comma list of shader hash substrings: logs the buffers their pipelines write (Windows host only)", requires DUMP_TARGETS;
     FAULT_TRACKING: Enum = "auto", Gpu, Deprecated, Value,
         "`1` forces title write-fault tracking on, `0` off; other values: on unless under Rosetta (Windows host only)";
+    FRAME_COMPILE_BUDGET_MS: Int = "100", Gpu, Experimental, Value,
+        "Most ms a frame waits for new pipelines before the rest compile in the background (draws put off); 10000 as before";
     FAST_HASH: Bool = "off", Gpu, Experimental, OnlyOne,
         "1 uses multiply hashing for internal GPU cache keys (#537, expires 2026-12-16)";
     FOLLOW_CHANGED: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -302,7 +312,7 @@ super::switches! {
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HEAP_COPIES: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0: shaders read descriptor heaps and their side tables where the host writes them, so work already committed can read a later entry (one-frame black or wrong textures; expires 7 days after merge)";
+        "0: shaders read heaps where the host writes them: committed work can read later entries (expires 7 days after merge)";
     HEAP_EAGER: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: queue copies keep index-read heap entries as last mirrored, a frame old (lighting dips; expires 7 days after merge)";
     HEAP_EAGER_ENTRIES: Int = "262144", Gpu, Experimental, Value,
@@ -360,7 +370,7 @@ super::switches! {
     ORDERED_UPLOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture uploads are CPU writes made at once, while work committed before may still sample them (undefined in Metal)";
     PACKET_PREP: Enum = "off", Gpu, Experimental, Value,
-        "1 prepares recorded list payloads off the title lock; check compares them to ordered list preparation (#609, expires 2026-12-15)";
+        "1 prepares recorded list payloads off the title lock; check compares to ordered preparation (#609, expires 2026-12-15)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,
@@ -411,6 +421,8 @@ super::switches! {
         "0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
+    SIDE_VIEW_BITS: Enum = "off", Gpu, Experimental, Value,
+        "1: forget_views skips its six side-map lookups for entries whose side-view bit is clear; verify counts misses";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored";
     SKIP_DRAWS_ALTERNATE: Bool = "off", Gpu, Diagnostic, Set,
@@ -423,6 +435,10 @@ super::switches! {
         "Logs each submission's CPU time, split into prep and encode+commit";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture probe reads run under the title lock again instead of off the lock";
+    SYNC_THREADS: Int = "6", Gpu, Experimental, Value,
+        "Threads a submission's textures are read and its bake scan runs on, the submitting one included (2-12)";
+    TABLE_CLEAN_RANGES: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: entries found clean are kept as ranges, so a table overlapping others reads only the rest (contact's tree)";
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
     TABLE_TEXTURE_INDICES_FROM_VIEWS: Bool = "off", Gpu, Experimental, Number,
@@ -433,6 +449,8 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
         "64 KiB alignment for water height copy-back in render XOR layout (foxhound, #22, expires 2026-12-16)";
+    TEXTURE_CHECKS_BY_RANGE: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: trimmed copies and aliases are all checked again at every pool change, not only those over the changed ranges";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
@@ -440,7 +458,7 @@ super::switches! {
     TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
         "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_SAMPLED_LEVELS: Bool = "off", Gpu, Experimental, OnlyOne,
-        "Copies keep only levels views may sample, and drop the levels the title unmaps or stops sampling later; shaders answer in title levels; cache key (expires 2026-12-19)";
+        "Copies keep only levels views may sample, dropping unmapped or unsampled ones; title levels in shaders (expires 12-19)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -562,11 +580,11 @@ super::switches! {
     UAV_CLEAR_REGIONS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge)";
     UAV_VIEWS_GPU_WRITTEN: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0: a texture shown for unordered access is filled from title memory again whenever that memory changes, over what shaders that index the heap themselves wrote (stale bytes over GPU results)";
+        "0: a texture shown for unordered access is refilled from title memory on change, over what heap-indexing shaders wrote";
     UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
         "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
     UNORDERED_NOW_KB: Int = "unset", Gpu, Experimental, Value,
-        "Maximum KiB of UAV-only textures realized from existing view-heap records at heap creation; 1024 enables the 1 MiB limit (ported from foxhound, #230, expires 2026-12-16)";
+        "Max KiB of UAV-only textures realized from view-heap records at heap creation; 1024: 1 MiB (#230, expires 2026-12-16)";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge)";
     WRITTEN_BEFORE_SYNC: Bool = "off", Gpu, Experimental, Number,
@@ -609,6 +627,8 @@ super::switches! {
         "1: pipeline archives are read but nothing is added or deleted (diagnostic runs that change shaders; on with read marks)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    ENCODE_THREAD: String = "unset", Metal, Experimental, Value,
+        "1: Metal calls recorded on the host thread, made and committed on an encoder thread; inline: made at commit; unset: off";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
@@ -664,7 +684,7 @@ super::switches! {
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "0", Shader, Experimental, Value,
-        "Bit 64 groups raw loads. Bit 128 folds exact quad swaps (#627, review by 2026-12-15)";
+        "Bit 64 groups raw loads, 128 folds exact quad swaps, 512 honors declared early depth (#627, review by 2026-12-15)";
     SHADER_READ_MARKS: Bool = "off", Shader, Experimental, OnlyOne,
         "Texture reads at heap indices mark the index: the host knows which copies shaders read (COLD_HEAP_EVICT); cache key";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,

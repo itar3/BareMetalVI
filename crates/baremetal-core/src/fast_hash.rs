@@ -5,6 +5,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
 pub type HashMap<K, V> = std::collections::HashMap<K, V, CacheBuildHasher>;
+pub type HashSet<T> = std::collections::HashSet<T, CacheBuildHasher>;
 
 #[derive(Clone)]
 pub enum CacheBuildHasher {

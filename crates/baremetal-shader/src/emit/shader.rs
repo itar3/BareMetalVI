@@ -79,6 +79,8 @@ pub const VIEW_WRITES_BYTES: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// DXIL's force-early-depth-stencil flag: depth and stencil tests before the pixel program.
+    pub const FORCE_EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     /// 16-bit types present; with [`NATIVE_LOW_PRECISION`], native ones.
     pub const LOW_PRECISION: u64 = 1 << 5;

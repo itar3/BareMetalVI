@@ -255,9 +255,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let sharing: HashMap<usize, usize> =
             self.shared.iter().flat_map(|(&object, views)| views.iter().map(move |&(_, key, _)| (key, object))).collect();
         let (mut stamped, mut unshown_all, mut made) = (0u64, 0u64, 0u64);
+        let flicker = env_set!("BAREMETAL_DIAG_MARKS_NO_ENSURE");
         for heap in &heaps {
             let mut unshown = Vec::new();
             for &index in marked.iter().take_while(|&&i| i < heap.count) {
+                if flicker {
+                    self.note_flicker(heap, index);
+                }
                 let Some(key) = heap.shown(index) else {
                     unshown.push(index);
                     continue;
@@ -266,13 +270,21 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let owner = sharing.get(&owner).copied().unwrap_or(owner);
                 if let Some(t) = self.textures.get_mut(&owner) {
                     t.used = t.used.max(serial);
+                    t.diag_read = serial; // LOCAL DIAG
                     t.last_named_epoch = t.last_named_epoch.max(epoch);
                     stamped += 1;
                 }
             }
             if !unshown.is_empty() {
                 unshown_all += unshown.len() as u64;
-                made += self.make_marked(heap, &unshown);
+                // LOCAL DIAG (not for commit): BAREMETAL_DIAG_MARKS_NO_ENSURE=1 keeps the marks but
+                // makes nothing for an entry that shows none: then each such read is classified by why
+                // its entry showed nothing (the black-flash census, 6 Dec).
+                if !env_set!("BAREMETAL_DIAG_MARKS_NO_ENSURE") {
+                    made += self.make_marked(heap, &unshown);
+                } else {
+                    self.classify_unshown(heap, &unshown);
+                }
             }
         }
         let c = &mut self.read_marks.counts;
@@ -786,4 +798,290 @@ mod tests {
         t.read_marks.free = Some(COLD_FREE_PERCENT);
         assert_eq!(t.cold_use_limit(), None, "not short of memory");
     }
+}
+
+
+/// LOCAL DIAG (not for commit): reads of entries that showed no texture, by why (the black-flash
+/// census, with `BAREMETAL_SHADER_READ_MARKS=1 BAREMETAL_DIAG_MARKS_NO_ENSURE=1`): [title null (the
+/// record names no texture), copy given up (evicted), not made yet (pending), made but not filled
+/// (no upload), entry not showing its texture otherwise (mirror)], and the keys read most.
+#[derive(Default)]
+pub(crate) struct BlackReads {
+    pub(crate) reasons: [u64; 6],
+    pub(crate) keys: HashMap<usize, (u64, usize, String)>,
+    pub(crate) logged: Option<Instant>,
+}
+
+pub(crate) static BLACK_READS: std::sync::Mutex<Option<BlackReads>> = std::sync::Mutex::new(None);
+
+/// LOCAL DIAG (not for commit): per read heap entry, what it showed at the last take it was read
+/// ((heap start, index) -> (key shown or 0, take)), and the flickers seen: an entry read while
+/// showing a texture, then while showing none, then while showing it again within a second (what a
+/// short black flash is to the host), by key with the reason it showed none.
+#[derive(Default)]
+pub(crate) struct Flickers {
+    pub(crate) last: HashMap<(u64, usize), (usize, u64, Instant)>,
+    pub(crate) went_null: HashMap<(u64, usize), (usize, Instant, usize)>,
+    pub(crate) by_key: HashMap<usize, (u64, usize, String)>,
+    pub(crate) count: u64,
+    pub(crate) unfilled: u64,
+    pub(crate) unfilled_keys: HashMap<usize, (u64, String)>,
+    pub(crate) logged: Option<Instant>,
+}
+
+pub(crate) static FLICKERS: std::sync::Mutex<Option<Flickers>> = std::sync::Mutex::new(None);
+
+impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    /// LOCAL DIAG: classifies marked reads of entries that showed no texture ([`BlackReads`]) and,
+    /// once a second, logs the counts since the last line with the frame and the keys read most.
+    fn classify_unshown(&mut self, heap: &std::rc::Rc<crate::native::list::NativeHeap<B>>, indices: &[usize]) {
+        let mut guard = BLACK_READS.lock().unwrap_or_else(|e| e.into_inner());
+        let b = guard.get_or_insert_with(BlackReads::default);
+        for &index in indices {
+            let reason = match self.host.entry_texture(heap, index) {
+                None => 0,
+                Some((key, _)) => {
+                    let r = if self.host.is_evicted(key) {
+                        1
+                    } else if self.pending.contains_key(&key) {
+                        2
+                    } else if self.textures.get(&key).is_some_and(|t| t.uploads == 0) {
+                        3
+                    } else if !self.textures.contains_key(&key) {
+                        5
+                    } else {
+                        4
+                    };
+                    let shape = self
+                        .textures
+                        .get(&key)
+                        .map(|t| &t.info)
+                        .or_else(|| self.pending.get(&key))
+                        .map_or_else(String::new, |i| format!("fmt {} {}x{}x{} mips {}", i.format, i.width, i.height, i.depth_or_layers, i.layout.mips.len()));
+                    // LOCAL DIAG (BAREMETAL_DIAG_PLACED_FATE=1): for a key with no copy at all, why, as it is read.
+                    let shape = if r == 5 && shape.is_empty() && !b.keys.contains_key(&key) && crate::native::glue::diag_placed_fate_on() {
+                        match self.host.entry_texture(heap, index) {
+                            Some((_, Some((address, res)))) => {
+                                let info = crate::resource::placed_info(address, &res);
+                                let mapped = self.host.memory().resolve(address, 1).is_some();
+                                let owner = match self.placed.get(&address) {
+                                    None => "none".to_string(),
+                                    Some(&(o, _)) if o == key => "itself".to_string(),
+                                    Some(&(o, _)) => format!("{o:#x} (made {})", self.textures.contains_key(&o)),
+                                };
+                                let view = info.as_ref().map_or_else(|| "REFUSED".to_string(), |i| format!("fmt {} dim {:?} {}x{}x{} mips {}", i.format, i.dimension, i.width, i.height, i.depth_or_layers, i.layout.mips.len()));
+                                format!("[placed at {address:#x}: {view}; mapped {mapped}; owner {owner}; host knows {}; words {res:08x?}]", self.host.knows(key))
+                            }
+                            Some((_, None)) => "[object view: object texture never made]".to_string(),
+                            None => "[entry gone]".to_string(),
+                        }
+                    } else {
+                        shape
+                    };
+                    let e = b.keys.entry(key).or_insert((0, r, shape));
+                    e.0 += 1;
+                    e.1 = r;
+                    r
+                }
+            };
+            b.reasons[reason] += 1;
+        }
+        let now = Instant::now();
+        if b.logged.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+            return;
+        }
+        b.logged = Some(now);
+        let total: u64 = b.reasons.iter().sum();
+        if total > 0 {
+            const NAMES: [&str; 6] = ["title null", "given up", "not made yet", "not filled", "entry not showing it", "no copy"];
+            let mut top: Vec<_> = b.keys.iter().map(|(&k, v)| (v.0, k, v.1, v.2.clone())).collect();
+            top.sort_unstable_by(|a, c| c.0.cmp(&a.0));
+            let top: Vec<String> = top.iter().take(6).map(|(n, k, r, s)| format!("{k:#x} {s} ({}) x{n}", NAMES[*r])).collect();
+            tracing::info!(
+                frame = crate::frame::current(),
+                "black reads since the last line: {}; keys read most: {}",
+                NAMES.iter().zip(b.reasons).map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "),
+                top.join(" | ")
+            );
+        }
+        b.reasons = [0; 6];
+        b.keys.clear();
+    }
+}
+
+
+impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    /// LOCAL DIAG: follows a read entry's state across takes ([`Flickers`]); once a second, logs the
+    /// flickers since the last line by key, shape and why the entry showed nothing.
+    fn note_flicker(&mut self, heap: &std::rc::Rc<crate::native::list::NativeHeap<B>>, index: usize) {
+        let mut guard = FLICKERS.lock().unwrap_or_else(|e| e.into_inner());
+        let f = guard.get_or_insert_with(Flickers::default);
+        let now = Instant::now();
+        let take = self.read_marks.counts.takes;
+        let shown = heap.shown(index).unwrap_or(0);
+        let at = (heap.start, index);
+        let prev = f.last.insert(at, (shown, take, now));
+        match prev {
+            Some((was, _, _)) if was != 0 && shown == 0 => {
+                // Shown before, none now: why none.
+                let reason = match self.host.entry_texture(heap, index) {
+                    None => 0,
+                    Some((key, _)) if key != was => 5,
+                    Some((key, _)) => {
+                        if self.host.is_evicted(key) {
+                            1
+                        } else if self.pending.contains_key(&key) {
+                            2
+                        } else if self.textures.get(&key).is_some_and(|t| t.uploads == 0) {
+                            3
+                        } else {
+                            4
+                        }
+                    }
+                };
+                f.went_null.insert(at, (was, now, reason));
+            }
+            _ if shown != 0 => {
+                if self.textures.get(&shown).is_some_and(|t| t.uploads == 0 && t.uploaded_mips != u32::MAX) {
+                    f.unfilled += 1;
+                    let shape = self.textures.get(&shown).map_or_else(String::new, |t| {
+                        let i = &t.info;
+                        format!("fmt {} {}x{}x{} mips {}", i.format, i.width, i.height, i.depth_or_layers, i.layout.mips.len())
+                    });
+                    f.unfilled_keys.entry(shown).or_insert((0, shape)).0 += 1;
+                }
+                if let Some((was, since, reason)) = f.went_null.remove(&at)
+                    && was == shown
+                    && now.saturating_duration_since(since) < Duration::from_secs(1)
+                {
+                    f.count += 1;
+                    let shape = self
+                        .textures
+                        .get(&shown)
+                        .map(|t| &t.info)
+                        .map_or_else(String::new, |i| format!("fmt {} {}x{}x{} mips {}", i.format, i.width, i.height, i.depth_or_layers, i.layout.mips.len()));
+                    let e = f.by_key.entry(shown).or_insert((0, reason, shape));
+                    e.0 += 1;
+                    e.1 = reason;
+                }
+            }
+            _ => {}
+        }
+        if f.logged.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+            return;
+        }
+        f.logged = Some(now);
+        if f.count > 0 {
+            const WHY: [&str; 6] = ["record names no texture", "given up", "not made yet", "not filled", "entry not showing it", "record names another texture"];
+            let mut top: Vec<_> = f.by_key.iter().map(|(&k, v)| (v.0, k, v.1, v.2.clone())).collect();
+            top.sort_unstable_by(|a, c| c.0.cmp(&a.0));
+            let top: Vec<String> = top.iter().take(6).map(|(n, k, r, s)| format!("{k:#x} {s} ({}) x{n}", WHY[*r])).collect();
+            tracing::info!(frame = crate::frame::current(), flickers = f.count, "entry flickers since the last line: {}", top.join(" | "));
+        }
+        if f.unfilled > 0 {
+            let mut top: Vec<_> = f.unfilled_keys.iter().map(|(&k, v)| (v.0, k, v.1.clone())).collect();
+            top.sort_unstable_by(|a, c| c.0.cmp(&a.0));
+            let top: Vec<String> = top.iter().take(6).map(|(n, k, s)| format!("{k:#x} {s} x{n}")).collect();
+            tracing::info!(frame = crate::frame::current(), reads = f.unfilled, "reads of shown copies not filled yet since the last line: {}", top.join(" | "));
+        }
+        f.count = 0;
+        f.by_key.clear();
+        f.unfilled = 0;
+        f.unfilled_keys.clear();
+    }
+}
+
+
+/// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_POP=1`): content events at a copy's upload: all
+/// zeros uploaded over content it had ("blank over content"), and content going back to a hash it
+/// had two uploads before within a second ("content flicker": A, B, A). Logged once a second.
+#[derive(Default)]
+pub(crate) struct ContentEvents {
+    pub(crate) history: HashMap<usize, [(Option<crate::native::content_hash::Hash>, Instant); 2]>,
+    pub(crate) blank_over: HashMap<usize, (u64, String)>,
+    pub(crate) back: HashMap<usize, (u64, String)>,
+    pub(crate) counts: [u64; 3],
+    pub(crate) logged: Option<Instant>,
+}
+
+pub(crate) static CONTENT: std::sync::Mutex<Option<ContentEvents>> = std::sync::Mutex::new(None);
+
+pub(crate) fn note_content(key: usize, info: &super::TextureInfo, blank: bool, uploads: u64, uploaded_mips: u32, hash: crate::native::content_hash::Hash, writes: bool) {
+    let mut guard = CONTENT.lock().unwrap_or_else(|e| e.into_inner());
+    let c = guard.get_or_insert_with(ContentEvents::default);
+    let now = Instant::now();
+    let shape = || format!("fmt {} {}x{}x{} mips {}", info.format, info.width, info.height, info.depth_or_layers, info.layout.mips.len());
+    c.counts[0] += 1;
+    if blank && uploads > 0 && uploaded_mips != 0 && writes {
+        c.counts[1] += 1;
+        c.blank_over.entry(key).or_insert_with(|| (0, shape())).0 += 1;
+    }
+    let h = c.history.entry(key).or_insert([(None, now); 2]);
+    if uploads >= 2 && h[0].0 == Some(hash) && h[1].0 != Some(hash) && now.saturating_duration_since(h[0].1) < Duration::from_secs(1) {
+        c.counts[2] += 1;
+        c.back.entry(key).or_insert_with(|| (0, shape())).0 += 1;
+    }
+    // h[0]: two uploads ago, h[1]: the last one.
+    *h = [h[1], (Some(hash), now)];
+    if c.history.len() > 1 << 18 {
+        c.history.clear();
+    }
+    if c.logged.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+        return;
+    }
+    c.logged = Some(now);
+    if c.counts[1] + c.counts[2] > 0 {
+        let top = |m: &HashMap<usize, (u64, String)>| {
+            let mut v: Vec<_> = m.iter().map(|(&k, (n, s))| (*n, k, s.clone())).collect();
+            v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            v.iter().take(5).map(|(n, k, s)| format!("{k:#x} {s} x{n}")).collect::<Vec<_>>().join(" | ")
+        };
+        tracing::info!(
+            frame = crate::frame::current(),
+            uploads = c.counts[0],
+            blank_over_content = c.counts[1],
+            content_back = c.counts[2],
+            "content events since the last line: blank over content: {}; back to earlier content: {}",
+            top(&c.blank_over),
+            top(&c.back)
+        );
+    }
+    c.counts = [0; 3];
+    c.blank_over.clear();
+    c.back.clear();
+}
+
+
+/// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_POP=1`): events that replace what the GPU wrote in a
+/// texture it writes (render target, UAV, or marked GPU-written): an upload of title memory into it,
+/// or its copy made again. Counted by kind and key, logged once a second.
+#[derive(Default)]
+pub(crate) struct GpuWrittenEvents {
+    pub(crate) by: HashMap<(&'static str, usize), (u64, String)>,
+    pub(crate) count: u64,
+    pub(crate) logged: Option<Instant>,
+}
+
+pub(crate) static GPU_WRITTEN: std::sync::Mutex<Option<GpuWrittenEvents>> = std::sync::Mutex::new(None);
+
+pub(crate) fn note_gpu_written(what: &'static str, key: usize, info: &super::TextureInfo, blank: bool, gpu_written: bool) {
+    let mut guard = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let g = guard.get_or_insert_with(GpuWrittenEvents::default);
+    let now = Instant::now();
+    g.count += 1;
+    g.by.entry((what, key)).or_insert_with(|| {
+        let rt = info.render_target();
+        let uav = info.flags & super::UNORDERED_ACCESS != 0;
+        (0, format!("fmt {} {}x{}x{} rt={rt} uav={uav} gpu_written={gpu_written} blank={blank}", info.format, info.width, info.height, info.depth_or_layers))
+    }).0 += 1;
+    if g.logged.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+        return;
+    }
+    g.logged = Some(now);
+    let mut top: Vec<_> = g.by.iter().map(|((w, k), (n, s))| (*n, *w, *k, s.clone())).collect();
+    top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let top: Vec<String> = top.iter().take(6).map(|(n, w, k, s)| format!("{w} {k:#x} {s} x{n}")).collect();
+    tracing::info!(frame = crate::frame::current(), events = g.count, "GPU-written texture events since the last line: {}", top.join(" | "));
+    g.count = 0;
+    g.by.clear();
 }

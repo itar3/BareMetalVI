@@ -85,7 +85,7 @@ struct Inner {
     /// [`PoolTable::signature`]s computed at generation `.0`, by range: a world frame asks for
     /// the same large views' signatures thousands of times between two changes of the table, and
     /// each walks every mapping the view spans (`mir_resolve` about 50 ms a frame).
-    signatures: (u64, std::collections::HashMap<(usize, usize), Option<u64>>),
+    signatures: (u64, baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>),
     /// The title ranges mappings changed over, with the generation of each change, oldest first
     /// ([`PoolTable::changed_since`]); at most [`CHANGES_KEPT`]. `changes_floor`: the generation
     /// from which the log is whole.
@@ -140,9 +140,38 @@ impl Inner {
     }
 }
 
+/// A pool table's own number, from a process-wide count: a thread's cached windows
+/// ([`PoolTable::read_plain`]) name the table by it, not by its address, which a later table may
+/// take with the same generation.
+#[derive(Debug)]
+struct TableId(u64);
+
+impl Default for TableId {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        TableId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+thread_local! {
+    /// The last mappings [`PoolTable::read_plain`] read through on this thread: (table, generation,
+    /// title start, title end, the address of the start in the pool's own mapping). Used only
+    /// while that table's generation is still the one recorded (every map, unmap, pool creation and
+    /// release moves it).
+    static PLAIN_WINDOWS: std::cell::Cell<[(u64, u64, usize, usize, usize); 4]> =
+        const { std::cell::Cell::new([(0, 0, 0, 0, 0); 4]) };
+    /// Where the next window goes in [`PLAIN_WINDOWS`].
+    static PLAIN_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Plain reads served from a thread's cached windows (tests).
+#[cfg(test)]
+pub(crate) static PLAIN_WINDOW_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 #[derive(Default)]
 pub struct PoolTable {
+    id: TableId,
     inner: Mutex<Inner>,
     /// Held shared by [`Self::read_mapped_plain`] while it copies out of pools' own mappings, and
     /// exclusively by `pool_released`: the runtime unmaps a pool's own mapping only after that
@@ -172,6 +201,38 @@ impl PoolTable {
     /// are not next to each other in the pool is refused: one pointer cannot show it.
     pub fn resolve(&self, addr: u64, len: u64) -> Option<(PoolInfo, *const u8)> {
         self.with_linear_mapping(addr, len, |pool, ptr, _| (pool.clone(), ptr))
+    }
+
+    /// Whether the table holds pool `id` (tests: a test pool is released once, as the runtime does).
+    #[cfg(test)]
+    pub(crate) fn knows_pool(&self, id: usize) -> bool {
+        self.lock().pools.contains_key(&id)
+    }
+
+    /// The one mapping over title address `addr` as a window: (title start, title end, the address
+    /// of its first byte in the pool's own mapping). For a caller that reads many ranges in a few
+    /// places while it holds [`Self::hold_pools`] (the parallel bake scan's workers): a read inside
+    /// the window then needs no lock. None where nothing is mapped.
+    pub(crate) fn linear_window(&self, addr: u64) -> Option<(usize, usize, usize)> {
+        let addr = usize::try_from(addr).ok()?;
+        let g = self.lock();
+        let (&at, m) = g.maps.range(..=addr).next_back()?;
+        if m.len == 0 || addr >= at + m.len {
+            return None;
+        }
+        let pool = g.pools.get(&m.pool)?;
+        // A pool with no mapping of its own has nothing to read through (as in `read_plain`).
+        if pool.base == 0 {
+            return None;
+        }
+        Some((at, at + m.len, pool.base + m.offset))
+    }
+
+    /// Keeps every pool's own mapping mapped while held (`pool_released` waits for it), as
+    /// [`Self::read_mapped_plain`] does over its copies: the windows of [`Self::linear_window`]
+    /// stay readable meanwhile.
+    pub(crate) fn hold_pools(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.release_guard.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs with the mapped pool held stable against observer changes. The mapping version
@@ -645,7 +706,51 @@ impl PoolTable {
         if out.is_empty() || out.len() > PLAIN_READ_MAX {
             return false;
         }
-        self.with_linear_mapping(addr as u64, out.len() as u64, |pool, src, _| {
+        // Inside a mapping this thread read through while the table has not changed since: no
+        // lock of `inner`, which the texture probes waited for while other threads held it (~0.7%
+        // of the host thread, SA5, 9 Dec). `release_guard` shared keeps the pool's own mapping as
+        // a release would (it changes the generation, checked under the guard).
+        if let Some(end) = addr.checked_add(out.len()) {
+            let windows = PLAIN_WINDOWS.with(std::cell::Cell::get);
+            if let Some(&(_, generation, start, _, host)) = windows
+                .iter()
+                .find(|&&(id, generation, start, stop, _)| id == self.id.0 && generation != 0 && start <= addr && end <= stop)
+            {
+                let _pools = self.hold_pools();
+                if self.published_generation.load(std::sync::atomic::Ordering::Acquire) == generation {
+                    #[cfg(test)]
+                    PLAIN_WINDOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // SAFETY: inside one mapping of a pool not released since the window was
+                    // recorded (the generation would have moved), whose own mapping stays mapped
+                    // while `release_guard` is held shared. Volatile, as below.
+                    unsafe { copy_volatile((host + (addr - start)) as *const u8, out) };
+                    return true;
+                }
+            }
+        }
+        // A read inside one mapping (most): copied and its window recorded under one lock.
+        {
+            let g = self.lock();
+            if let Some((&at, m)) = g.maps.range(..=addr).next_back()
+                && m.len != 0
+                && addr >= at
+                && addr.checked_add(out.len()).is_some_and(|end| end <= at + m.len)
+                && let Some(pool) = g.pools.get(&m.pool)
+            {
+                if pool.base == 0 {
+                    return false;
+                }
+                let host = pool.base + m.offset;
+                // SAFETY: inside the pool's own read-write mapping (one mapping covers the range),
+                // which stays mapped while `inner` is held. Volatile, as below.
+                unsafe { copy_volatile((host + (addr - at)) as *const u8, out) };
+                let window = (self.id.0, g.generation, at, at + m.len, host);
+                drop(g);
+                Self::remember_plain_window(window);
+                return true;
+            }
+        }
+        let read = self.with_linear_mapping(addr as u64, out.len() as u64, |pool, src, _| {
             if pool.base == 0 {
                 return false;
             }
@@ -656,7 +761,22 @@ impl PoolTable {
             // and never let the compiler assume the memory is unchanged. `[u8; N]` has alignment 1.
             unsafe { copy_volatile(src, out) };
             true
-        }) == Some(true)
+        }) == Some(true);
+        read
+    }
+
+    /// Keeps `window` (table, generation, title start, end, pool address) for [`Self::read_plain`].
+    fn remember_plain_window(window: (u64, u64, usize, usize, usize)) {
+        let slot = PLAIN_NEXT.with(|n| {
+            let i = n.get();
+            n.set((i + 1) % 4);
+            i
+        });
+        PLAIN_WINDOWS.with(|w| {
+            let mut all = w.get();
+            all[slot] = window;
+            w.set(all);
+        });
     }
 
     /// Bytes of `[addr, addr + len)` currently mapped in a live pool, coalescing adjacent
@@ -1318,6 +1438,86 @@ mod plain_read_tests {
         // Nothing mapped there, and an empty read.
         assert_eq!(t.read_mapped_plain(at + 0x3000, &mut [0u8; 64]), None);
         assert_eq!(t.read_mapped_plain(at, &mut []), Some(true));
+    }
+
+    /// A plain read inside a mapping this thread read through before comes from its cached window
+    /// (no lock); a remap, a release or another table is never read through an old window.
+    #[test]
+    fn plain_reads_reuse_a_window_only_while_the_table_is_unchanged() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let pool_bytes: Vec<u8> = (0..0x4000u32).map(|i| (i % 239) as u8).collect();
+        let title = vec![0u8; 0x2000];
+        let at = title.as_ptr() as usize;
+        let t = PoolTable::default();
+        let own = PoolInfo { id: 1, base: pool_bytes.as_ptr() as usize, len: pool_bytes.len(), memory_entry: None };
+        t.pool_created(&own);
+        t.mapped(at, 0x2000, &own, 0);
+        let mut out = [0u8; 16];
+        assert!(t.read_plain(at + 0x100, &mut out));
+        assert_eq!(out[..], pool_bytes[0x100..0x110]);
+        let hits = PLAIN_WINDOW_HITS.load(Relaxed);
+        assert!(t.read_plain(at + 0x1F00, &mut out), "inside the same mapping");
+        assert_eq!(out[..], pool_bytes[0x1F00..0x1F10]);
+        assert_eq!(PLAIN_WINDOW_HITS.load(Relaxed), hits + 1, "read through the cached window");
+        // The same pages remapped to another part of the pool: the old window is not used.
+        t.mapped(at, 0x2000, &own, 0x2000);
+        assert!(t.read_plain(at + 0x100, &mut out));
+        assert_eq!(out[..], pool_bytes[0x2100..0x2110], "the new mapping's bytes");
+        assert_eq!(PLAIN_WINDOW_HITS.load(Relaxed), hits + 1);
+        // Another table with the same layout never reads through this table's windows.
+        let other_bytes = vec![0x5Au8; 0x4000];
+        let other = PoolTable::default();
+        let pool2 = PoolInfo { id: 1, base: other_bytes.as_ptr() as usize, len: other_bytes.len(), memory_entry: None };
+        other.pool_created(&pool2);
+        other.mapped(at, 0x2000, &pool2, 0x2000);
+        assert!(other.read_plain(at + 0x100, &mut out));
+        assert_eq!(out, [0x5A; 16], "its own pool's bytes");
+        // Released: nothing to read, cached window or not.
+        t.pool_released(&own);
+        assert!(!t.read_plain(at + 0x100, &mut out), "released");
+        drop(title);
+    }
+
+    /// A window is the one mapping over an address, as the parallel bake scan's workers read it
+    /// without the table's lock: its bytes are the pool's; a pool with no mapping of its own and an
+    /// address nothing maps have none; and a release waits while a worker holds the pools.
+    #[test]
+    fn a_linear_window_shows_one_mapping_and_holding_the_pools_holds_a_release_back() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let pool_bytes: Vec<u8> = (0..0x3000u32).map(|i| (i % 241) as u8).collect();
+        let title = vec![0u8; 0x4000];
+        let at = title.as_ptr() as usize;
+        let t = std::sync::Arc::new(PoolTable::default());
+        let own = PoolInfo { id: 1, base: pool_bytes.as_ptr() as usize, len: pool_bytes.len(), memory_entry: None };
+        let none = PoolInfo { id: 2, base: 0, len: 0x1000, memory_entry: None };
+        t.pool_created(&own);
+        t.pool_created(&none);
+        t.mapped(at, 0x2000, &own, 0x1000);
+        t.mapped(at + 0x2000, 0x1000, &none, 0);
+        let (start, end, host) = t.linear_window(at as u64 + 0x10).unwrap();
+        assert_eq!((start, end), (at, at + 0x2000), "the whole mapping");
+        assert_eq!(host, own.base + 0x1000);
+        let mut plain = [0u8; 64];
+        assert!(t.read_plain(at + 0x10, &mut plain));
+        assert_eq!(pool_bytes[0x1010..0x1050], plain, "the window's bytes are what a read under the lock gives");
+        assert_eq!(t.linear_window(at as u64 + 0x2010), None, "a pool with no mapping of its own");
+        assert_eq!(t.linear_window(at as u64 + 0x3010), None, "nothing mapped");
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        let held = t.hold_pools();
+        let releaser = {
+            let (t, released, own) = (t.clone(), released.clone(), own.clone());
+            std::thread::spawn(move || {
+                t.pool_released(&own);
+                released.store(true, SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!released.load(SeqCst), "the release waits for the holder");
+        drop(held);
+        releaser.join().unwrap();
+        assert!(released.load(SeqCst));
+        assert_eq!(t.linear_window(at as u64 + 0x10), None, "released");
+        drop(title);
     }
 
     /// A pool without a mapping of its own, or a released one, is left to the kernel's read.

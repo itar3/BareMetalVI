@@ -194,7 +194,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let dependencies = self.batch_dependencies();
         let checking = self.descriptor_batch == Mode::Check;
         check.dependencies = checking.then_some(dependencies);
-        let mut heaps = HashMap::<*const (), (&NativeHeap<B>, Vec<Range<usize>>)>::new();
+        let mut heaps = HashMap::<*const (), (&NativeHeap<B>, Vec<Range<usize>>)>::default();
         for cmd in lists.iter().flat_map(|list| &list.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch {

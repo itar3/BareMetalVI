@@ -7,13 +7,13 @@
 use super::{DescriptorBackend, NativeHost};
 use crate::native::descriptors::{Decoded, decode};
 use baremetal_backend::resources::HeapKind;
-use std::collections::HashMap;
+use baremetal_core::fast_hash::HashMap;
 
 /// Every title texture a resource heap entry shows now: how many entries show it, and the finest
 /// title level any of them may sample (`first + floor(clamp)`, in the texture's own levels).
 /// Entries the title no longer uses but has not overwritten count too.
 pub(crate) fn finest_sampled<B: DescriptorBackend>(host: &NativeHost<B>) -> HashMap<usize, (u32, u32)> {
-    let mut out: HashMap<usize, (u32, u32)> = HashMap::new();
+    let mut out: HashMap<usize, (u32, u32)> = HashMap::default();
     let resources = host.resources.borrow();
     for heap in host.heaps.borrow().iter() {
         if heap.kind != HeapKind::Resource {

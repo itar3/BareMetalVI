@@ -177,6 +177,8 @@ impl ThreadTeb {
         let guest_stack = alloc_guest_stack();
         #[cfg(not(target_arch = "x86_64"))]
         let (top, size) = (guest_stack.0 as usize + guest_stack.1, guest_stack.1);
+        #[cfg(not(target_arch = "x86_64"))]
+        baremetal_core::heap_profile::set_extra(guest_stack_report); // LOCAL DIAG
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -320,12 +322,6 @@ fn alloc_guest_stack() -> (*mut u8, usize) {
     (lo.cast(), GUEST_STACK)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-unsafe extern "C" {
-    fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
-    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
-}
-
 /// Reads `gs:[8 * slot]` of the host's thread-specific data.
 #[cfg(target_arch = "x86_64")]
 fn gs_slot(slot: usize) -> usize {
@@ -403,4 +399,64 @@ mod tests {
             dealloc(block, layout);
         }
     }
+}
+
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut std::ffi::c_char) -> i32;
+    fn getpagesize() -> i32;
+    fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+}
+
+/// LOCAL DIAG (not for commit): the guest stacks of the live threads (the lifted path's own
+/// stacks, [`alloc_guest_stack`]): how many, their bytes, and how many of those bytes are in RAM
+/// and how many macOS has compressed or swapped out (`mincore`). A page touched once stays until
+/// something releases it, however shallow the stack is now.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn guest_stack_report() -> String {
+    const MINCORE_INCORE: u8 = 0x1;
+    const MINCORE_PAGED_OUT: u8 = 0x20;
+    // SAFETY: a query with no arguments.
+    let page = unsafe { getpagesize() }.max(4096) as usize;
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut n, mut total, mut resident, mut out, mut deepest) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for t in live.iter() {
+        // SAFETY: inside a TEB that stays alive while it is in `LIVE`, which is locked.
+        let (base, limit) = unsafe { (((t.teb + OFF_STACK_BASE) as *const usize).read(), ((t.teb + OFF_STACK_LIMIT) as *const usize).read()) };
+        if base <= limit || (base - limit) % page != 0 || limit % page != 0 {
+            continue;
+        }
+        let len = base - limit;
+        let mut pages = vec![0 as std::ffi::c_char; len / page];
+        // SAFETY: the thread's stack block, mapped while its TEB is live; mincore only reads
+        // page states into `pages`, one byte per page.
+        if unsafe { mincore(limit as *const _, len, pages.as_mut_ptr()) } != 0 {
+            continue;
+        }
+        n += 1;
+        total += len;
+        let (mut here, mut lowest) = (0, len / page);
+        for (i, &v) in pages.iter().enumerate() {
+            let v = v as u8;
+            if v & MINCORE_INCORE != 0 {
+                resident += page;
+                here += 1;
+                lowest = lowest.min(i);
+            } else if v & MINCORE_PAGED_OUT != 0 {
+                out += page;
+                lowest = lowest.min(i);
+            }
+        }
+        let _ = here;
+        deepest = deepest.max(len - lowest * page);
+    }
+    format!(
+        "{n} threads, {} MiB of stacks, {} MiB in RAM, {} MiB compressed or swapped out; deepest touched {} KiB",
+        total >> 20,
+        resident >> 20,
+        out >> 20,
+        deepest >> 10
+    )
 }

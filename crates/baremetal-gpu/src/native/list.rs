@@ -18,6 +18,44 @@ type PendingMirror = ([u8; 12], u64, u64);
 pub type MirrorStamps = super::entries::Entries<super::host::MirrorStamp>;
 use super::entries::Entries;
 
+/// Which entries of a heap may hold a side view, one bit each: what
+/// [`super::host::NativeHost::forget_views`] clears (`spanned`, `unmapped`, `own_buffers`,
+/// `twin_uavs`, `twin_srvs`, `depth_srvs`). Every insert into those maps sets the entry's bit, and
+/// `forget_views` clears it, so with `BAREMETAL_SIDE_VIEW_BITS` it skips its six lookups for the
+/// many entries that never held one (2.6% of the submit thread, SA6). Other removals leave a bit
+/// set: that entry only takes the full path. An index past the bits always may hold one. (10 Dec,
+/// an idea from the contact's quick runs, which skip the lookups when every map is empty.)
+pub struct SideViews {
+    bits: Vec<std::cell::Cell<u64>>,
+}
+
+impl SideViews {
+    pub fn new(count: usize) -> Self {
+        Self { bits: (0..count.div_ceil(64)).map(|_| std::cell::Cell::new(0)).collect() }
+    }
+
+    #[inline]
+    pub fn set(&self, index: usize) {
+        if let Some(w) = self.bits.get(index / 64) {
+            w.set(w.get() | 1 << (index % 64));
+        }
+    }
+
+    /// Whether entry `index` may hold a side view, its bit cleared.
+    #[inline]
+    pub fn take(&self, index: usize) -> bool {
+        match self.bits.get(index / 64) {
+            Some(w) => {
+                let bit = 1u64 << (index % 64);
+                let held = w.get() & bit != 0;
+                w.set(w.get() & !bit);
+                held
+            }
+            None => true,
+        }
+    }
+}
+
 /// Per-entry bitsets of buffer views written by `NativeHost::mirror` that have not yet materialized
 /// a backend `texture_buffer` view (`typed`: all typed and 4-, 8-, or 16-byte structured views;
 /// `explicit`: `stride == 0` typed views). Two bits per entry (~10 KiB for a 40,000-entry heap).
@@ -26,6 +64,8 @@ pub struct PendingTyped {
     typed: Vec<u64>,
     explicit: Vec<u64>,
     explicit_count: usize,
+    /// Entries made pending since the last [`Self::drain_recent`] (some may be drained or cleared since).
+    recent: Vec<usize>,
     /// The batch leaves typed candidates ordered even after their pending bits are drained.
     batch_ordered: Option<BTreeSet<usize>>,
 }
@@ -57,6 +97,9 @@ impl PendingTyped {
         }
         let bit = 1u64 << (index & 63);
         if is_typed {
+            if self.typed[word] & bit == 0 {
+                self.recent.push(index);
+            }
             self.typed[word] |= bit;
         } else {
             self.typed[word] &= !bit;
@@ -116,6 +159,22 @@ impl PendingTyped {
                 bits &= bits - 1;
                 out.push(w * 64 + b);
             }
+        }
+    }
+
+    /// The entries made pending since the last call that are still pending, drained (explicit or not).
+    pub fn drain_recent(&mut self, out: &mut Vec<usize>) {
+        for index in std::mem::take(&mut self.recent) {
+            let (word, bit) = (index >> 6, 1u64 << (index & 63));
+            if self.typed.get(word).is_none_or(|w| w & bit == 0) {
+                continue;
+            }
+            self.typed[word] &= !bit;
+            if self.explicit[word] & bit != 0 {
+                self.explicit[word] &= !bit;
+                self.explicit_count -= 1;
+            }
+            out.push(index);
         }
     }
 
@@ -191,6 +250,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// The entries that show a depth texture itself (a shader resource view), with its key:
     /// what a use reads once the texture has a twin.
     pub depth_srvs: std::cell::RefCell<Entries<usize>>,
+    /// Entries that may hold a side view: [`SideViews`].
+    pub side_views: SideViews,
     /// With `BAREMETAL_TRACE_HEAP_SET`: the frame (+1; 0: never) each entry was last inside a table a
     /// draw or dispatch bound (diagnostics).
     pub used: std::cell::RefCell<Vec<u32>>,
@@ -241,7 +302,9 @@ pub struct TitleViews {
     moved: Vec<usize>,
     /// The views shorter than [`Self::SMALL`] by MiB of address. An index there may be stale
     /// (its entry removed or moved since) or repeated: a look checks each against `entries`.
-    small: std::collections::BTreeMap<u64, Vec<usize>>,
+    /// Hashed, not ordered: a look visits the MiB a change can reach one by one (all of them
+    /// past [`Self::SPAN`]), and each move of a ring entry costs a hash insert, not a tree walk.
+    small: baremetal_core::fast_hash::HashMap<u64, Vec<usize>>,
     /// The other entries (a few dozen: the copies of the 174 MiB view, null addresses), visited
     /// at every look; stale or repeated ones as in `small`.
     large: Vec<usize>,
@@ -257,6 +320,8 @@ impl TitleViews {
     const PAGE: u64 = 1 << 14;
     /// Slack over the entry count before `moved` or `held` count as too long.
     const SLACK: usize = 4096;
+    /// The MiB a look visits one by one for a change; past it, it walks every bucket instead.
+    const SPAN: u64 = 4096;
 
     pub fn new(count: usize, dense: bool) -> Self {
         Self {
@@ -274,10 +339,18 @@ impl TitleViews {
         addr != 0 && len != 0 && len < Self::SMALL && addr < u64::MAX - 2 * Self::SMALL
     }
 
+    /// Where [`Self::place`] indexes a view: its MiB of address if small, `None` with the large.
+    fn bucket((addr, len, _): TitleView) -> Option<u64> {
+        Self::is_small(addr, len).then_some(addr >> 20)
+    }
+
     pub fn insert(&mut self, index: usize, view: TitleView) -> Option<TitleView> {
         let old = self.entries.insert(index, view);
-        // A new signature over the same range (most writes) leaves the index as it is.
-        if !self.rebuild && old.is_none_or(|o| (o.0, o.1) != (view.0, view.1)) {
+        // A view written again where the index already holds it (a new signature over the same
+        // range, or a ring entry rewritten within the same MiB) leaves the index as it is: a
+        // look checks each index against the entry's current range. An entry is indexed where
+        // its bucket is from its first write until a look finds it gone or moved away.
+        if !self.rebuild && old.is_none_or(|o| Self::bucket(o) != Self::bucket(view)) {
             self.moved.push(index);
             if self.moved.len() > self.entries.len() + Self::SLACK {
                 self.moved.clear();
@@ -329,7 +402,8 @@ impl TitleViews {
             // A small view ends before `addr + SMALL + PAGE` and its wrap starts after `addr - PAGE`.
             let lo = (a as u64).saturating_sub(Self::SMALL + Self::PAGE);
             let hi = (b as u64).saturating_add(Self::PAGE);
-            for (&mib, list) in self.small.range_mut(lo >> 20..=hi >> 20) {
+            let (first, last) = (lo >> 20, hi >> 20);
+            let mut visit = |mib: u64, list: &mut Vec<usize>| {
                 let before = list.len();
                 list.retain(|&i| match entries.get(&i) {
                     Some(&(addr, len, _)) if Self::is_small(addr, len) && addr >> 20 == mib => {
@@ -339,6 +413,15 @@ impl TitleViews {
                     _ => false,
                 });
                 dropped += before - list.len();
+            };
+            if last.saturating_sub(first) < Self::SPAN.min(self.small.len() as u64) {
+                for mib in first..=last {
+                    if let Some(list) = self.small.get_mut(&mib) { visit(mib, list); }
+                }
+            } else {
+                for (&mib, list) in self.small.iter_mut() {
+                    if (first..=last).contains(&mib) { visit(mib, list); }
+                }
             }
         }
         self.held -= dropped;
@@ -357,9 +440,9 @@ impl std::ops::Deref for TitleViews {
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
     of: Entries<usize>,
-    entries: std::collections::HashMap<usize, Vec<usize>>,
+    entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
-    gone: std::collections::HashMap<usize, Vec<usize>>,
+    gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
 }
 
 impl Shown {
@@ -382,7 +465,7 @@ impl Shown {
 /// 246 MB of lists in 1,000 s of a scene left standing.
 fn push_shown(list: &mut Vec<usize>, index: usize, showing: impl Fn(usize) -> bool) {
     if !list.is_empty() && list.len() == list.capacity() {
-        let mut seen = std::collections::HashSet::with_capacity(list.len());
+        let mut seen = baremetal_core::fast_hash::HashSet::with_capacity_and_hasher(list.len(), Default::default());
         list.retain(|&i| showing(i) && seen.insert(i));
         if list.len() < list.capacity() / 4 {
             list.shrink_to(list.len() * 2);
@@ -398,7 +481,7 @@ fn push_shown(list: &mut Vec<usize>, index: usize, showing: impl Fn(usize) -> bo
 /// buffer's entries (`entries`; may be stale until [`NativeHeap::take_own_entries`] checks `of`).
 pub struct OwnShown {
     of: Entries<usize>,
-    entries: std::collections::HashMap<usize, Vec<usize>>,
+    entries: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
 }
 
 impl OwnShown {
@@ -491,6 +574,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         let mut own = self.own_buffers.borrow_mut();
         match resource {
             Some(r) => {
+                self.side_views.set(index);
                 let OwnShown { of, entries } = &mut *own;
                 if of.insert(index, r) != Some(r) {
                     push_shown(entries.entry(r).or_default(), index, |i| of.get(&i) == Some(&r));
@@ -502,6 +586,11 @@ impl<B: GraphicsBackend> NativeHeap<B> {
                 }
             }
         }
+    }
+
+    /// Whether entry `index` shows a host-memory buffer of its own (`BAREMETAL_SIDE_VIEW_BITS=verify`).
+    pub fn shows_own_buffer(&self, index: usize) -> bool {
+        self.own_buffers.borrow().of.contains_key(&index)
     }
 
     /// The entries that show host-memory buffer `resource`, which they stop showing.
@@ -3106,6 +3195,37 @@ mod title_view_tests {
             }
             assert!(v.held <= 2 * v.len() + TitleViews::SLACK, "dense {dense}: {} indices held", v.held);
             assert_eq!(v.near(&page(0x100_0000 + (63 << 20))), [1]);
+        }
+    }
+
+    /// A ring entry rewritten within the MiB it is indexed in is not noted again (the index still
+    /// holds it there), and a look finds it at its new address, not at its old one. A change
+    /// reaching more MiB than the index visits one by one finds the same views.
+    #[test]
+    fn a_view_rewritten_in_its_mib_is_found_without_being_indexed_again() {
+        let page = |a: usize| [(a, a + 0x4000)];
+        for dense in [true, false] {
+            let mut v = TitleViews::new(64, dense);
+            v.insert(7, (0x200_0000, 256, None));
+            assert_eq!(v.near(&page(0x200_0000)), [7]);
+            let held = v.held;
+            v.insert(7, (0x20f_0000, 256, Some(1)));
+            assert!(v.moved.is_empty(), "dense {dense}: a write within the MiB was noted");
+            assert_eq!(v.near(&page(0x20f_0000)), [7], "dense {dense}: the rewritten view was lost");
+            assert_eq!(v.near(&page(0x200_0000)), [] as [usize; 0], "dense {dense}: found at its old address");
+            assert_eq!(v.held, held, "dense {dense}: the index grew");
+            // Into another MiB: noted, found there, and dropped from the old MiB at its next look.
+            v.insert(7, (0x500_0000, 256, None));
+            assert_eq!(v.moved, [7]);
+            assert_eq!(v.near(&page(0x500_0000)), [7]);
+            assert_eq!(v.near(&page(0x20f_0000)), [] as [usize; 0]);
+            // A change over more MiB than are visited one by one, and one over every address.
+            for k in 0..8u64 {
+                v.insert(10 + k as usize, (0x1000_0000 + (k << 30), 256, None));
+            }
+            let wide = [(0x1000_0000, 0x1000_0000 + (8 << 30))];
+            assert_eq!(v.near(&wide), (10..18).collect::<Vec<_>>(), "dense {dense}");
+            assert_eq!(v.near(&[(0, usize::MAX)]), [7].into_iter().chain(10..18).collect::<Vec<_>>(), "dense {dense}");
         }
     }
 }

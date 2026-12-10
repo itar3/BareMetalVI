@@ -12,6 +12,9 @@ pub(crate) enum Resource {
     Texture(usize),
     /// Separate no-copy wrappers can name aliases of the same title-owned pages.
     TitleMemory,
+    /// A block of memory several textures share ([`baremetal_backend::resources::ResourceBackend::create_texture_group`]):
+    /// work on any of them is ordered as on one resource.
+    Heap(usize),
 }
 
 #[derive(Default)]

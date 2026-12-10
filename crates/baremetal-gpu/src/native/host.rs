@@ -12,7 +12,7 @@ use super::list::{
 };
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use baremetal_core::fast_hash::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -189,6 +189,52 @@ impl<B: DescriptorBackend> ArgsMemo<B> {
     }
 }
 
+/// `BAREMETAL_CBV_FROM_MEMORY` (translator `Options::cbv_from_memory`): whether buffer views'
+/// entries carry [`NativeHost::own_view_mark`]. Read once.
+fn cbv_from_memory() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CBV_MARKS_FORCED.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::CBV_FROM_MEMORY.on())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own [`cbv_from_memory`], over the environment's.
+    pub(super) static CBV_MARKS_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `BAREMETAL_SIDE_VIEW_BITS`: off (`forget_views` looks in every side map, as before); `1` (it
+/// skips them for an entry whose side-view bit is clear, [`super::list::SideViews`]); `verify` (it
+/// looks anyway and counts each entry a map held while its bit was clear: an insert that sets no
+/// bit; a test panics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SideBits { Off, On, Verify }
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own [`SideBits`], over the environment's.
+    pub(super) static SIDE_BITS_FORCED: std::cell::Cell<Option<SideBits>> = const { std::cell::Cell::new(None) };
+}
+
+fn side_view_bits() -> SideBits {
+    #[cfg(test)]
+    if let Some(mode) = SIDE_BITS_FORCED.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<SideBits> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match baremetal_core::switches::SIDE_VIEW_BITS.var().as_deref() {
+        Ok("1") => SideBits::On,
+        Ok("verify") => SideBits::Verify,
+        _ => SideBits::Off,
+    })
+}
+
+/// `BAREMETAL_SIDE_VIEW_BITS=verify`: entries a side map held while their bit was clear.
+static SIDE_VIEW_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `BAREMETAL_ENTRY_CACHE`: off; `1` (answer a buffer view again from what was kept); `verify`
 /// (resolve as ever, compare with what was kept and count differences).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,7 +259,7 @@ struct EntryCache<Buf> {
     map: HashMap<u64, EntryHit<Buf>>,
 }
 impl<Buf> Default for EntryCache<Buf> {
-    fn default() -> Self { Self { generation: u64::MAX, map: HashMap::new() } }
+    fn default() -> Self { Self { generation: u64::MAX, map: HashMap::default() } }
 }
 /// Resolutions kept at most; a full cache starts over.
 const ENTRY_CACHE_LIMIT: usize = 1 << 18;
@@ -228,7 +274,7 @@ enum Quick {
     Nothing { kind: Nothing, words: Option<([u32; 8], u32)> },
     /// A plain buffer view (constant buffer or raw / structured view that needs no typed view):
     /// its title range, the resource its stamp follows, and its address and stride words.
-    Buffer { addr: u64, size: u32, key: Option<usize>, constant: bool, words: Option<([u32; 8], u32)> },
+    Buffer { addr: u64, size: u32, key: Option<usize>, constant: bool, writable: bool, words: Option<([u32; 8], u32)> },
 }
 
 /// Why a record decodes to nothing (the kinds of `miss_unknown` before the third pass).
@@ -263,6 +309,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 mod descriptor_batch;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
+#[path = "memory_map.rs"]
+pub(crate) mod memory_map; // LOCAL DIAG (memory census)
 #[path = "sampled_levels.rs"]
 pub(crate) mod sampled_levels;
 #[path = "span_pruning.rs"]
@@ -270,6 +318,21 @@ pub(super) mod span_pruning;
 #[path = "table_clean.rs"]
 mod table_clean;
 pub use mirror_cache::DescriptorBackend;
+
+/// [`NativeHost::own_view_mark`]'s last pool windows (title start, title end; empty: (0, 0)) under
+/// one pool-table generation, replaced in turn.
+#[derive(Clone, Copy)]
+struct Windows {
+    generation: u64,
+    spans: [(u64, u64); 8],
+    next: usize,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self { generation: u64::MAX, spans: [(0, 0); 8], next: 0 }
+    }
+}
 
 pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(target_os = "macos")]
@@ -302,10 +365,15 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// last saw.
     #[cfg(target_os = "macos")]
     eager: RefCell<std::collections::HashMap<u64, EagerHeap>>,
+    /// LOCAL DIAG (`BAREMETAL_DIAG_HOST_DEFER=2`): held rewrites of the entries showing a key, with the
+    /// work mark they wait for.
+    held_remirrors: RefCell<Vec<(usize, u64)>>,
     /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
     quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
     /// `BAREMETAL_ENTRY_CACHE`: what [`Self::mirror_quick`] keeps of a buffer view's resolution.
     entry_cache: RefCell<EntryCache<B::Buffer>>,
+    /// [`Self::own_view_mark`]'s last pool windows.
+    last_windows: Cell<Windows>,
     entry_mode: Cell<EntryMode>,
     /// Buffer views answered from `entry_cache`, and verified answers that differed.
     entry_hits: Cell<u64>,
@@ -340,6 +408,23 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// and a buffer over each live window and the next ([`super::windows`]), kept until its pool goes.
     windows: RefCell<super::windows::Live>,
     window_bufs: RefCell<HashMap<(usize, u64), Rc<B::Buffer>>>,
+    /// `BAREMETAL_POOL_WINDOWS_TEXTURES_OUT`: each pool's trap page (`addr::PairKey::trap`): what
+    /// the pages of its windows left out of the page table show.
+    traps: RefCell<HashMap<usize, Rc<Pages<B>>>>,
+    /// Page tables [`Self::memory_table`] replaced, with the work mark then: a later build of the
+    /// same size reuses one once that work has finished and nothing else holds it.
+    retired_tables: RefCell<std::collections::VecDeque<(Option<u64>, Rc<Pages<B>>)>>,
+    /// Page tables [`Self::reuse_table`] handed out again (the tests).
+    pub(super) table_reuses: Cell<u64>,
+    /// Side-table staging buffers whose submission was committed, with the work mark then: given
+    /// out again by [`Self::staging_for`] once that work has finished.
+    retired_staging: RefCell<std::collections::VecDeque<(Option<u64>, Rc<Pages<B>>)>>,
+    /// Staging buffers given out again (tests, counts), and made new.
+    pub(super) staging_reuses: Cell<u64>,
+    staging_made: Cell<u64>,
+    /// The staging buffers [`Self::update_side_copies`] made for the submission being prepared, retired
+    /// once it is committed (only these: the diagnostic live-range entries name master tables).
+    staged_now: RefCell<Vec<Rc<Pages<B>>>>,
     /// The submission count when the host last looked for windows the title wrote, and the pool
     /// table generation it looked at last.
     windows_looked: Cell<u64>,
@@ -380,6 +465,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
     /// 64 KiB aligned start and length.
     spans: RefCell<HashMap<(usize, usize), Span<B>>>,
+    /// The keys of the spans [`Self::span`] found or made last, newest first, looked at before a
+    /// walk of every span: a covering span used to be found by walking them all at every call,
+    /// and while the title streams (driving) that walk was ~3% of the host thread (8 Dec). A key
+    /// is used only if it is still a span and covers the range, so nothing removes it.
+    span_holders: std::cell::Cell<[(usize, usize); 32]>,
     /// Span buffers whose range the title has mapped differently since, with the submission
     /// count they were replaced at and the backend's work mark then. The heap entries that showed
     /// one are written again at the next submission ([`Self::refresh_spans`]); the buffer is kept
@@ -770,8 +860,22 @@ fn record_read(handle: u64) -> ([u8; 12], bool) {
 /// `handle..handle + 12` is mapped readable. The title may store to it meanwhile, as it may
 /// between any two reads of the kernel path.
 unsafe fn record_loaded(handle: u64) -> [u8; 12] {
-    // SAFETY: the caller's. Volatile: the bytes are the title's, never assumed unchanged.
-    unsafe { (handle as *const [u8; 12]).read_volatile() }
+    // SAFETY: the caller's. Volatile: the bytes are the title's, never assumed unchanged. Two
+    // word loads where the record is 8-aligned (every heap slot is): a volatile load of the
+    // 12-byte array is made byte by byte, and the eager scan, the table scans and their
+    // classification read ~3 million records a world frame.
+    unsafe {
+        if handle.is_multiple_of(8) {
+            let lo = (handle as *const u64).read_volatile();
+            let hi = ((handle + 8) as *const u32).read_volatile();
+            let mut record = [0u8; 12];
+            record[..8].copy_from_slice(&lo.to_ne_bytes());
+            record[8..].copy_from_slice(&hi.to_ne_bytes());
+            record
+        } else {
+            (handle as *const [u8; 12]).read_volatile()
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -916,11 +1020,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
             prep_scope: Cell::new(0),
             table_scope: Cell::new(None),
+            held_remirrors: RefCell::default(),
             table_scopes: Cell::new(0),
             #[cfg(target_os = "macos")]
             eager: RefCell::default(),
             quick: RefCell::default(),
             entry_cache: RefCell::default(),
+            last_windows: Cell::new(Windows::default()),
             entry_mode: Cell::new(match std::env::var("BAREMETAL_ENTRY_CACHE").as_deref() {
                 Ok("1") => EntryMode::On,
                 Ok("verify") => EntryMode::Verify,
@@ -935,10 +1041,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
             descriptor_batch: descriptor_batch::Mode::from_switch(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
-            clean_tables: Default::default(),
+            clean_tables: table_clean::CleanTables::with_ranges(baremetal_core::switches::TABLE_CLEAN_RANGES.on()),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
-            args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: HashMap::new(), views: HashMap::new() }),
+            args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: HashMap::default(), views: HashMap::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
             #[cfg(target_os = "macos")]
             trace_mirrors: frame_time::enabled(),
@@ -947,6 +1053,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers: RefCell::default(),
             windows: RefCell::default(),
             window_bufs: RefCell::default(),
+            traps: RefCell::default(),
+            retired_tables: RefCell::default(),
+            table_reuses: Cell::new(0),
+            retired_staging: RefCell::default(),
+            staging_reuses: Cell::new(0),
+            staging_made: Cell::new(0),
+            staged_now: RefCell::default(),
             windows_looked: Cell::new(0),
             windows_generation: Cell::new(0),
             aliases: RefCell::default(),
@@ -966,6 +1079,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heaps: RefCell::default(),
             contract: RefCell::default(),
             spans: RefCell::default(),
+            span_holders: std::cell::Cell::new([(0, 0); 32]),
             retired_spans: RefCell::default(),
             // Not a generation the table has: the first submission checks.
             span_generation: std::cell::Cell::new(u64::MAX),
@@ -1299,7 +1413,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let keys = std::mem::take(&mut *self.twin_remirror.borrow_mut());
         for key in keys {
             if matches!(self.resources.borrow().get(&key), Some(Res::Texture(_))) {
-                self.remirror_shown(key);
+                self.remirror_shown_tag(key, "twin");
             }
         }
     }
@@ -1533,7 +1647,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.drop_moved_snapshots(since, generation);
         // The spans whose range is mapped differently now (their buffers show the old pages).
         let mut stale: Vec<(usize, usize)> = Vec::new();
-        let mut versions: HashMap<(usize, usize), u64> = HashMap::new();
+        let mut versions: HashMap<(usize, usize), u64> = HashMap::default();
         for (&k, s) in self.spans.borrow_mut().iter_mut() {
             if s.generation != generation {
                 if self.memory.covering(k.0, k.0 + k.1) == s.layout {
@@ -1595,6 +1709,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
             SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
             entries.sort_unstable();
             entries.dedup();
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_SPAN_WAIT_GPU=1): the black-flash test: the
+            // entries a remap makes us write again are written only once the GPU has run everything
+            // submitted before (work in flight reads them as it runs).
+            #[cfg(target_os = "macos")]
+            if !entries.is_empty() && env_set!("BAREMETAL_DIAG_SPAN_WAIT_GPU") {
+                let started = std::time::Instant::now();
+                let idle = baremetal_metal::gfx::wait_flights(std::time::Duration::from_secs(2));
+                static STATS: std::sync::Mutex<(u64, u64, f64, Option<std::time::Instant>)> = std::sync::Mutex::new((0, 0, 0.0, None));
+                let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+                s.0 += 1;
+                s.1 += entries.len() as u64;
+                s.2 += started.elapsed().as_secs_f64() * 1000.0;
+                if !idle || s.3.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+                    tracing::info!(waits = s.0, entries = s.1, waited_ms = format!("{:.0}", s.2), idle, "DIAG_SPAN_WAIT_GPU: span entry rewrites that waited for the GPU since the last line");
+                    *s = (0, 0, 0.0, Some(std::time::Instant::now()));
+                }
+            }
             let step = Self::step(heap.kind);
             for index in entries {
                 again += 1;
@@ -1648,6 +1779,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// A buffer whose range was remapped is replaced here; the heap entries that still show the
     /// old one are found and written again by [`Self::refresh_spans`] before the next submission.
     /// Also returns the span's key and the buffer's version.
+    /// Puts `key` first among [`Self::span_holders`] (moved up if it is there already).
+    fn note_span_holder(&self, key: (usize, usize)) {
+        let mut held = self.span_holders.get();
+        let at = held.iter().position(|&k| k == key).unwrap_or(held.len() - 1);
+        held[..=at].rotate_right(1);
+        held[0] = key;
+        self.span_holders.set(held);
+    }
+
     fn span(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8, SpanRef), String> {
         const PAGE: usize = 1 << 16;
         let unmapped = || format!("title address {addr:#x}+{len:#x} {NOT_MAPPED}");
@@ -1659,11 +1799,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let generation = self.memory.generation();
         let mut spans = self.spans.borrow_mut();
-        // A span made for a longer view (the arena's) serves the views inside it.
-        let holder = spans
-            .iter()
-            .find(|(k, _)| k.0 <= a && a + n <= k.0 + k.1)
-            .map(|(&k, _)| k);
+        // A span made for a longer view (the arena's) serves the views inside it: one of the
+        // last found first, then a walk of all of them (any span that covers the range will do).
+        let covers = |k: &(usize, usize)| k.1 != 0 && k.0 <= a && a + n <= k.0 + k.1;
+        let holder = self.span_holders.get().into_iter().find(|k| covers(k) && spans.contains_key(k)).or_else(|| {
+            let found = spans.keys().find(|k| covers(k)).copied();
+            if let Some(k) = found {
+                self.note_span_holder(k);
+            }
+            found
+        });
         let (start, size) = holder.unwrap_or((a & !(PAGE - 1), (last & !(PAGE - 1)) - (a & !(PAGE - 1))));
         if size > SPAN_LIMIT {
             return Err(unmapped());
@@ -1673,6 +1818,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
+        }
+        // `BAREMETAL_POOL_WINDOWS_TEXTURES_OUT`: GPU work names the windows under a new span: none of
+        // them is left out of the page table from now on.
+        if super::windows::textures_out() {
+            let w = super::windows::window();
+            let mut back = false;
+            let mut live = self.windows.borrow_mut();
+            for (pool, off, n) in self.memory.pool_ranges(start as u64, size as u64) {
+                for win in off / w..=(off + n.max(1) - 1) / w {
+                    back |= live.name(pool, win);
+                }
+            }
+            drop(live);
+            if back {
+                self.table_words_stale();
+            }
         }
         let layout = self.memory.covering(start, start + size);
         // Spans implement the pool-offset contract's whole 64 KiB title pages. A smaller
@@ -1718,6 +1879,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 "a title range over several pool runs is shown through a buffer of its own"
             );
         }
+        self.note_span_holder((start, size));
         if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made, used: self.submissions.get() }) {
             self.retired_spans.borrow_mut().push_back((self.submissions.get(), self.backend.work_mark(), old.buf));
         }
@@ -1897,30 +2059,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Immediately overwrite released pair slots with the null view on every heap that already
         // wrote pairs, so an idle heap (or one whose next shader lacks `memory`/`root_views`) does
         // not retain the released pool's buffer in its residency set across `let_go_of_pool`.
-        if !freed_pairs.is_empty()
-            && let Ok(null) = self.null_view()
-        {
-            let clear_pairs = |heap: &NativeHeap<B>| {
-                let have = heap.pairs.get().1;
-                if have == 0 {
-                    return;
-                }
-                for &n in &freed_pairs {
-                    if (n as usize) < have {
-                        let index = addr::pair_index(heap.count as u32, n) as usize;
-                        for i in [index, index + 1] {
-                            self.backend.write_buffer(&heap.heap, i, &null.buf, null.ptr().cast_const(), 0);
-                        }
-                    }
-                }
-            };
-            for heap in self.heaps.borrow().iter() {
-                clear_pairs(heap);
-            }
-            if let Some(heap) = &contract_heap {
-                clear_pairs(heap);
-            }
-        }
+        self.null_pairs(&freed_pairs, contract_heap.as_ref());
         self.held_pools.borrow_mut().push_back(HeldPools {
             release_gen: generation,
             mark: self.backend.work_mark(),
@@ -2171,7 +2310,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
-        let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::default();
         let mut visited = 0u64;
         for heap in heaps {
             let mut views = heap.title_views.borrow_mut();
@@ -2189,6 +2328,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 None => views.iter().filter_map(|(i, v)| check(i, v)).collect(),
             };
             drop(views);
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_SPAN_WAIT_GPU=1): as for spans: entries a
+            // remap makes us write again are written once the GPU has run everything before.
+            #[cfg(target_os = "macos")]
+            if !moved.is_empty() && env_set!("BAREMETAL_DIAG_SPAN_WAIT_GPU") {
+                let started = std::time::Instant::now();
+                let idle = baremetal_metal::gfx::wait_flights(std::time::Duration::from_secs(2));
+                static STATS: std::sync::Mutex<(u64, u64, f64, Option<std::time::Instant>)> = std::sync::Mutex::new((0, 0, 0.0, None));
+                let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+                s.0 += 1;
+                s.1 += moved.len() as u64;
+                s.2 += started.elapsed().as_secs_f64() * 1000.0;
+                if !idle || s.3.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+                    tracing::info!(waits = s.0, entries = s.1, waited_ms = format!("{:.0}", s.2), idle, "DIAG_SPAN_WAIT_GPU: alias view rewrites that waited for the GPU since the last line");
+                    *s = (0, 0, 0.0, Some(std::time::Instant::now()));
+                }
+            }
             for (index, addr, len, was, now) in moved {
                 #[cfg(test)]
                 FOLLOW_MIRRORED.with(|m| m.borrow_mut().push(index));
@@ -2230,7 +2385,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mib = |b: u64| b >> 20;
         let pools = self.buffers.borrow().len();
         let tables = self.memory.mappings().1;
-        let mut pool_lens: HashMap<usize, usize> = HashMap::new();
+        let mut pool_lens: HashMap<usize, usize> = HashMap::default();
         for (_, _, p, _) in &tables {
             pool_lens.insert(p.id, p.len);
         }
@@ -2298,10 +2453,156 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return self.pool_buffer(id, base, len).map(Some);
         }
         let at = (ptr as usize).wrapping_sub(base) as u64;
+        // GPU work names these windows (a view, a root view, the span the caller makes when the range
+        // crosses a window's end): none of them is left out of the page table from now on.
+        if super::windows::textures_out() {
+            let mut back = false;
+            let mut live = self.windows.borrow_mut();
+            for w in super::windows::of(at)..=super::windows::of(at + size.max(1) - 1) {
+                back |= live.mark_named(id, len as u64, w);
+            }
+            drop(live);
+            if back {
+                self.table_words_stale();
+            }
+        }
         if !super::windows::fits(len as u64, at, size) {
             return Ok(None);
         }
         self.window_buffer(id, base, len, super::windows::of(at)).map(Some)
+    }
+
+    /// `BAREMETAL_POOL_WINDOWS_TEXTURES_OUT`: pool `pool`'s trap page, made the first time.
+    fn trap_page(&self, pool: usize) -> Result<Rc<Pages<B>>, String> {
+        if let Some(p) = self.traps.borrow().get(&pool) {
+            return Ok(p.clone());
+        }
+        let page = Rc::new(Pages::new(&self.backend, addr::PAGE as usize)?);
+        self.traps.borrow_mut().insert(pool, page.clone());
+        Ok(page)
+    }
+
+    /// The next page table of every heap is built whole: the windows left out changed.
+    fn table_words_stale(&self) {
+        for heap in self.heaps.borrow().iter() {
+            *heap.table_words.borrow_mut() = None;
+        }
+        if let Some(heap) = &self.contract.borrow().heap {
+            *heap.table_words.borrow_mut() = None;
+        }
+    }
+
+    /// `BAREMETAL_POOL_WINDOWS_TEXTURES_OUT`: leaves the windows of `want` (pool id, window) out of
+    /// the page table from now on, less those GPU work named, and puts the others back
+    /// ([`super::windows::Live::exclude`]). The pairs of the windows newly left out are freed and
+    /// their buffers let go as a released pool's are: once no heap entry shows them and the work
+    /// submitted before has finished, so their pages are no longer kept resident for the GPU.
+    /// Returns how many windows went out.
+    pub(super) fn exclude_windows(&self, want: std::collections::HashSet<(usize, u64)>) -> usize {
+        let before = self.windows.borrow().excluded_version;
+        let added = self.windows.borrow_mut().exclude(want);
+        if self.windows.borrow().excluded_version == before {
+            return 0;
+        }
+        self.table_words_stale();
+        if !added.is_empty() {
+            self.let_windows_go(&added);
+        }
+        added.len()
+    }
+
+    /// Windows `back` go back into the page table at its next build (memory written there).
+    pub(super) fn include_windows(&self, back: &[(usize, u64)]) {
+        if self.windows.borrow_mut().include(back) {
+            self.table_words_stale();
+        }
+    }
+
+    /// Windows left out now.
+    pub(super) fn excluded_windows(&self) -> usize {
+        self.windows.borrow().excluded_count()
+    }
+
+    /// `BAREMETAL_POOL_WINDOWS_TEXTURES_OUT`: pools whose trap page the GPU wrote since the last
+    /// check. Their windows go back in for good and the page is zeroed. How many pools.
+    pub(super) fn check_traps(&self) -> usize {
+        let hit: Vec<usize> = self
+            .traps
+            .borrow()
+            .iter()
+            .filter(|(_, p)| {
+                // SAFETY: the trap page is `PAGE` bytes of the host's own buffer.
+                let bytes = unsafe { std::slice::from_raw_parts(p.ptr().cast_const(), addr::PAGE as usize) };
+                bytes.iter().any(|&b| b != 0)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for &id in &hit {
+            tracing::warn!(pool = id, "the GPU wrote a pool window left out of the page table: its windows go back in for good (BAREMETAL_POOL_WINDOWS_TEXTURES_OUT)");
+            self.windows.borrow_mut().trap_hit(id);
+            if let Some(p) = self.traps.borrow().get(&id) {
+                // SAFETY: as above.
+                unsafe { std::ptr::write_bytes(p.ptr(), 0, addr::PAGE as usize) };
+            }
+        }
+        if !hit.is_empty() {
+            self.table_words_stale();
+        }
+        hit.len()
+    }
+
+    /// The pairs of windows `gone` are freed: every heap's entries for them show the null view at
+    /// once, and their buffers go once the work submitted before has finished.
+    fn let_windows_go(&self, gone: &[(usize, u64)]) {
+        let unit = super::windows::window();
+        let mut freed = Vec::new();
+        let mut kept = Vec::new();
+        let contract_heap = {
+            let mut c = self.contract.borrow_mut();
+            let mut bufs = self.window_bufs.borrow_mut();
+            for &(pool, w) in gone {
+                freed.extend(c.pairs.release_window(pool, w, unit));
+                kept.extend(bufs.remove(&(pool, w)));
+            }
+            c.heap.clone()
+        };
+        self.null_pairs(&freed, contract_heap.as_ref());
+        self.held_pools.borrow_mut().push_back(HeldPools {
+            release_gen: 0,
+            mark: self.backend.work_mark(),
+            flushed: false,
+            buffers: kept,
+            ids: Vec::new(),
+        });
+        self.let_go_of_pools();
+    }
+
+    /// Writes the null view over pair slots `freed` (1-based) in every heap that wrote pairs.
+    fn null_pairs(&self, freed: &[u32], contract_heap: Option<&Rc<NativeHeap<B>>>) {
+        if freed.is_empty() {
+            return;
+        }
+        let Ok(null) = self.null_view() else { return };
+        let clear_pairs = |heap: &NativeHeap<B>| {
+            let have = heap.pairs.get().1;
+            if have == 0 {
+                return;
+            }
+            for &n in freed {
+                if (n as usize) < have {
+                    let index = addr::pair_index(heap.count as u32, n) as usize;
+                    for i in [index, index + 1] {
+                        self.backend.write_buffer(&heap.heap, i, &null.buf, null.ptr().cast_const(), 0);
+                    }
+                }
+            }
+        };
+        for heap in self.heaps.borrow().iter() {
+            clear_pairs(heap);
+        }
+        if let Some(heap) = contract_heap {
+            clear_pairs(heap);
+        }
     }
 
     /// What the pool-offset contract cuts pools by: 2 GiB chunks, or windows.
@@ -2507,6 +2808,86 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// (or nothing, once cleared) for as long as the title leaves the record alone. Returns how
     /// many entries were written.
     pub(crate) fn remirror_shown(&self, key: usize) -> usize {
+        self.remirror_shown_tag(key, "other")
+    }
+
+    /// [`Self::remirror_shown`] with the reason (LOCAL DIAG tag): `BAREMETAL_DIAG_REMIRROR_LOG=1` logs each
+    /// (wall time, tag, key, entries rewritten); `BAREMETAL_DIAG_HOST_DEFER=2` holds the rewrites whose tag
+    /// is in `BAREMETAL_DIAG_HOST_DEFER_TAGS` (comma list; unset: all) until the work committed before has
+    /// finished ([`Self::apply_held_remirrors`]).
+    pub(crate) fn remirror_shown_tag(&self, key: usize, tag: &'static str) -> usize {
+        #[cfg(target_os = "macos")]
+        let _cause = DiagCause::set(match tag { "realize2" => 2, "show_copy" => 3, "twin" => 4, "alias" => 5, "share" => 6, "full_levels" => 7, _ => 8 }); // LOCAL DIAG
+        #[cfg(target_os = "macos")]
+        if baremetal_metal::gfx::diag_host_defer_mode() == 2
+            && diag_defer_tag(tag)
+            && let Some(mark) = self.backend.work_mark()
+            && !self.backend.work_done(mark)
+        {
+            diag_remirror_log(tag, key, usize::MAX);
+            let mut held = self.held_remirrors.borrow_mut();
+            held.retain(|(k, _)| *k != key);
+            held.push((key, mark));
+            return 0;
+        }
+        #[cfg(target_os = "macos")]
+        let before = baremetal_metal::gfx::set_host_rewrite(true); // LOCAL DIAG
+        let n = self.remirror_shown_now(key);
+        #[cfg(target_os = "macos")]
+        baremetal_metal::gfx::set_host_rewrite(before);
+        diag_remirror_log(tag, key, n);
+        n
+    }
+
+    /// LOCAL DIAG (BAREMETAL_DIAG_STALE=1): one line a resource heap: mirrored entries, those whose title
+    /// record changed since (stale), pending mirrors, the first stale indices.
+    #[cfg(target_os = "macos")]
+    fn diag_stale_scan(&self) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        for heap in self.heaps.borrow().iter() {
+            if heap.kind != HeapKind::Resource || !self.records_readable(heap) {
+                continue;
+            }
+            let step = Self::step(heap.kind);
+            let stamps = heap.mirrored.borrow();
+            let (mut n, mut stale) = (0usize, 0usize);
+            let mut first = Vec::new();
+            for (index, s) in stamps.iter() {
+                n += 1;
+                // SAFETY: the heap's whole range is readable (checked above) and `index` is inside it.
+                let rec = unsafe { record_loaded(heap.start + index as u64 * step) };
+                if rec != s.record {
+                    stale += 1;
+                    if first.len() < 8 {
+                        first.push(index);
+                    }
+                }
+            }
+            let pending = heap.pending_mirror.borrow().len();
+            eprintln!(
+                "DIAG_STALE t={t:.3} sub={} heap={:x} count={} stamps={n} stale={stale} pending={pending} first={first:?}",
+                self.submissions.get(), heap.start, heap.count
+            );
+        }
+    }
+
+    /// LOCAL DIAG (`BAREMETAL_DIAG_HOST_DEFER=2`): the held rewrites whose earlier work has finished.
+    pub(crate) fn apply_held_remirrors(&self) {
+        if self.held_remirrors.borrow().is_empty() {
+            return;
+        }
+        let due: Vec<usize> = {
+            let mut held = self.held_remirrors.borrow_mut();
+            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *held).into_iter().partition(|(_, m)| self.backend.work_done(*m));
+            *held = keep;
+            due.into_iter().map(|(k, _)| k).collect()
+        };
+        for key in due {
+            self.remirror_shown_now(key);
+        }
+    }
+
+    fn remirror_shown_now(&self, key: usize) -> usize {
         let mut handles = Vec::new();
         for heap in self.heaps.borrow().iter() {
             let step = Self::step(heap.kind);
@@ -2631,6 +3012,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.view_buffer(&crate::descriptor::view_record(rec)?)
     }
 
+    /// The registered resources, borrowed (a parallel bake scan borrows them once on the calling
+    /// thread and decodes buffer views from them on its workers: [`buffer_of_view`]).
+    pub(crate) fn resource_map(&self) -> std::cell::Ref<'_, HashMap<usize, Res<Rc<B::Texture>>>> {
+        self.resources.borrow()
+    }
+
     /// Title address and byte length of the buffer `view` shows ([`Self::entry_buffer`] for a
     /// view already decoded from the entry's record).
     #[cfg(target_os = "macos")]
@@ -2641,7 +3028,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// LOCAL DIAG (BAREMETAL_DIAG_TWIN_GRID=1): every twin's colour planes (depth plane 0, stencil plane 1), for
+    /// the grid capture: (title key, plane, texture).
+    pub(crate) fn diag_twin_planes(&self) -> Vec<(usize, usize, Rc<B::Texture>)> {
+        self.twins
+            .borrow()
+            .iter()
+            .filter_map(|(&k, t)| t.as_ref().map(|t| (k, t.clone())))
+            .flat_map(|(k, t)| t.planes.iter().enumerate().map(|(i, p)| (k, i, p.texture.clone())).collect::<Vec<_>>())
+            .collect()
+    }
+
     pub fn register_texture(&self, key: usize, texture: &Rc<B::Texture>) {
+        // LOCAL DIAG (BAREMETAL_DIAG_TEXTURE_EVENTS=1): a (new) copy object registered for `key`.
+        if env_set!("BAREMETAL_DIAG_TEXTURE_EVENTS") {
+            let replaced = self.resources.borrow().get(&key).is_some_and(|r| !matches!(r, Res::Texture(t) if Rc::ptr_eq(t, texture)));
+            tracing::warn!(frame = super::glue::present_count(), key = format!("{key:#x}"), replaced, "DIAG_TEX_REGISTER");
+        }
         self.evicted.borrow_mut().remove(&key);
         self.resources
             .borrow_mut()
@@ -2707,6 +3110,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_uavs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            side_views: super::list::SideViews::new(count),
             used: Default::default(),
             typed_pending: RefCell::new(super::list::PendingTyped::new(
                 self.descriptor_batch != descriptor_batch::Mode::Off,
@@ -3177,7 +3581,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// forgotten, or its texture made again, and nothing wrote the entry since: it still shows
     /// the old host texture), counted by key and the version their stamp names.
     pub(crate) fn stale_entries(&self) -> (usize, HashMap<(usize, u64), u32>) {
-        let (mut shown, mut stale) = (0, HashMap::new());
+        let (mut shown, mut stale) = (0, HashMap::default());
         for heap in self.heaps.borrow().iter() {
             let mirrored = heap.mirrored.borrow();
             for (index, key) in heap.shown_entries() {
@@ -3276,10 +3680,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// [`Self::mirror`], skipping the slot if `expected` is `Some` and the slot's current 12-byte
     /// record no longer matches it (a deferred write superseded before drain).
     pub(crate) fn mirror_expected(&self, handle: u64, expected: Option<[u8; 12]>) -> Result<bool, String> {
-        #[cfg(target_os = "macos")]
-        let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
         self.clean_tables.invalidate(heap.start, index, index + 1);
+        self.mirror_at(&heap, index, handle, expected)
+    }
+
+    /// [`Self::mirror_expected`] of entry `index` of `heap` (at `handle`) once the caller has
+    /// invalidated the clean tables over it: the eager scan does that for all its changed
+    /// entries in one walk ([`table_clean::CleanTables::invalidate_indices`]).
+    fn mirror_at(&self, heap: &NativeHeap<B>, index: usize, handle: u64, expected: Option<[u8; 12]>) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
         let record = if self.records_readable(&heap) {
             // SAFETY: the heap's whole range is readable, and `index` is inside it.
@@ -3338,8 +3749,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Self::forget_views(heap, index);
     }
 
-    /// [`Self::forget_entry`] without the stamp.
+    /// [`Self::forget_entry`] without the stamp. With `BAREMETAL_SIDE_VIEW_BITS`, an entry whose
+    /// side-view bit is clear ([`super::list::SideViews`]) holds none: nothing to look up.
     fn forget_views(heap: &NativeHeap<B>, index: usize) {
+        match side_view_bits() {
+            SideBits::Off => {}
+            SideBits::On => {
+                if !heap.side_views.take(index) {
+                    return;
+                }
+            }
+            SideBits::Verify => {
+                if !heap.side_views.take(index) && Self::holds_side_view(heap, index) {
+                    let n = SIDE_VIEW_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if cfg!(test) {
+                        panic!("BAREMETAL_SIDE_VIEW_BITS=verify: entry {index} holds a side view its bit does not show");
+                    }
+                    if n.is_power_of_two() {
+                        tracing::warn!(index, misses = n, "BAREMETAL_SIDE_VIEW_BITS=verify: an entry held a side view its bit did not show (an insert that sets no bit)");
+                    }
+                }
+            }
+        }
         heap.spanned.borrow_mut().remove(&index);
         {
             let mut unmapped = heap.unmapped.borrow_mut();
@@ -3349,6 +3780,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap.twin_uavs.borrow_mut().remove(&index);
         heap.twin_srvs.borrow_mut().remove(&index);
         heap.depth_srvs.borrow_mut().remove(&index);
+    }
+
+    /// Whether entry `index` holds a side view in any of [`Self::forget_views`]'s maps.
+    fn holds_side_view(heap: &NativeHeap<B>, index: usize) -> bool {
+        heap.spanned.borrow().contains_key(&index)
+            || heap.unmapped.borrow().contains_key(&index)
+            || heap.shows_own_buffer(index)
+            || heap.twin_uavs.borrow().contains_key(&index)
+            || heap.twin_srvs.borrow().contains_key(&index)
+            || heap.depth_srvs.borrow().contains_key(&index)
     }
 
     /// Whether `heap`'s descriptor records can be read with plain loads now: memory the heap
@@ -3371,6 +3812,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// it would wait for a table again, which in the walk the lighting read before.
     #[cfg(target_os = "macos")]
     fn mirror_changed_records(&self) {
+        let _cause = DiagCause::set(10); // LOCAL DIAG: eager
         let now = self.submissions.get();
         let heaps: Vec<Rc<NativeHeap<B>>> =
             self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource).cloned().collect();
@@ -3389,7 +3831,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     *seen = EagerHeap::new(count);
                 }
                 let first = seen.full_at.is_none();
-                let full = seen.full_at.is_none_or(|at| now.saturating_sub(at) >= EAGER_FULL);
+                let full = seen.full_at.is_none_or(|at| now.saturating_sub(at) >= diag_eager_full()); // LOCAL DIAG: was EAGER_FULL
                 if full {
                     seen.full_at = Some(now);
                 }
@@ -3424,9 +3866,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             changed.sort_unstable();
             changed.dedup();
             retries.sort_unstable();
+            // The clean tables over every changed entry, in one walk (nothing below marks one).
+            self.clean_tables.invalidate_indices(heap.start, &changed);
             let mut retry = Vec::new();
             for index in changed {
-                if !matches!(self.mirror(heap.start + index as u64 * step), Ok(true)) {
+                let r = self.mirror_at(&heap, index, heap.start + index as u64 * step, None);
+                diag_eager_count(&r); // LOCAL DIAG
+                if !matches!(r, Ok(true)) {
                     // A record tried again keeps its count; a new one starts it.
                     let left = match retries.binary_search_by_key(&index, |&(i, _)| i) {
                         Ok(k) => retries[k].1.saturating_sub(1),
@@ -3444,7 +3890,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    fn records_readable(&self, heap: &NativeHeap<B>) -> bool {
+    pub(crate) fn records_readable(&self, heap: &NativeHeap<B>) -> bool {
         use super::list::Records;
         if !self.record_loads || !self.dense_entries { return false; }
         let scope = self.prep_scope.get();
@@ -3492,7 +3938,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
                     _ => None,
                 };
-                Quick::Buffer { addr, size, key, constant: matches!(view, View::Constant(..)), words }
+                Quick::Buffer { addr, size, key, constant: matches!(view, View::Constant(..)), writable: matches!(view, View::Unordered(..) | View::Placed(true, ..)), words }
             }
             Some(_) => Quick::General,
         }
@@ -3574,7 +4020,65 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.count_quick(record, Some(kind), false);
                 Some(Ok(false))
             }
-            Quick::Buffer { addr, size, key, constant, words } => {
+            Quick::Buffer { addr, size, key, constant, writable, words } => {
+                // LOCAL DIAG (item 2 phase 3 sizing): plain buffer views by kind.
+                #[cfg(target_os = "macos")]
+                if self.trace_mirrors && !constant {
+                    frame_time::count(if writable { Metric::MissBufferRw } else { Metric::MissBufferRo }, 1);
+                }
+                if diag_tw_on() {
+                    use crate::descriptor::View as DV;
+                    if crate::descriptor::view_records().get(record).ok().is_some_and(|v| matches!(v.as_ref(), DV::Unordered(..) | DV::Placed(true, ..))) {
+                        diag_tw_writable(addr, u64::from(size)); // LOCAL DIAG
+                    }
+                }
+                if diag_heap_writers_on() {
+                    use crate::descriptor::View as DV;
+                    let writable = crate::descriptor::view_records().get(record).ok()
+                        .map(|v| matches!(v.as_ref(), DV::Unordered(..) | DV::Placed(true, ..)));
+                    self.diag_heap_overlap(addr, u64::from(size), heap.start, index, "quick view", Some(record), writable); // LOCAL DIAG
+                }
+                // Item 2: word 4 of a buffer's view-address entry is the host's mark (bit 0: one
+                // pool mapping does not hold its bytes, `own_view_mark`), which `classify` cannot
+                // compute (it has no pool table): set here, as `address_words` sets it.
+                let words = words.map(|(mut w, stride)| {
+                    w[4] = self.own_view_mark(&[w[0], w[1], w[2], w[3]]) | u32::from(writable && cbv_from_memory());
+                    (w, stride)
+                });
+                // Item 2 phases 2 and 3a (`BAREMETAL_CBV_FROM_MEMORY`): shaders read a constant buffer
+                // or a read-only buffer view one mapping holds through its view-address entry and
+                // the title memory page table, never through this entry: it gets the words and a
+                // stamp, no view of its own (no pool lookup, no Metal entry, nothing to follow across
+                // remaps: the words hold the title's address, which a remap leaves as it is; a mapping
+                // change makes the stamp stale, so the mark is made again). A writable view is marked
+                // (word 4) and keeps its view: shaders write, and read, through it.
+                if cbv_from_memory() && words.is_some_and(|(w, _)| w[4] == 0) {
+                    Self::forget_views(heap, index);
+                    tables(words);
+                    drop(heap.title_views.borrow_mut().remove(&index));
+                    // Cheap when the entry is null already (the backend skips an unchanged write).
+                    self.backend.clear_entry(&heap.heap, index);
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                    heap.shows(index, None);
+                    heap.mark_mirrored(index, MirrorStamp {
+                        record,
+                        memory: Cell::new(memory),
+                        // As the view path below stamps it: a resource view's resource, a constant's bytes.
+                        range: match (key, constant) {
+                            _ if !mirror_ranges() => None,
+                            (Some(r), _) => crate::resource::memory_range(r as crate::object::This).map(Some),
+                            (None, true) => Some(Some((addr, addr + u64::from(size)))),
+                            (None, false) => None,
+                        },
+                        fixed_null: false,
+                        resources: key.map(|key| (key, self.resource_version(key))),
+                        epoch: Cell::new(epoch),
+                    });
+                    self.count_quick(record, None, constant);
+                    #[cfg(target_os = "macos")]
+                    if self.trace_mirrors { frame_time::count(Metric::CbvFromMemory, 1); }
+                    return Some(Ok(true));
+                }
                 self.forget_released();
                 let (buf, ptr, sig, entry) = self.resolve_entry(record, addr, size)?;
                 // The stamp is replaced below: nothing between here and there can fail.
@@ -3718,9 +4222,81 @@ impl<B: DescriptorBackend> NativeHost<B> {
         true
     }
 
+    /// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_HEAP_WRITERS=1`): whether `[addr, addr + len)` overlaps
+    /// the record memory of any descriptor heap; counted per kind each 5 s, the first 30 logged.
+    fn diag_heap_overlap(&self, addr: u64, len: u64, from_heap: u64, from_index: usize, what: &'static str, record: Option<[u8; 12]>, writable: Option<bool>) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static CHECKED: AtomicU64 = AtomicU64::new(0);
+        static OVER_RANGE: AtomicU64 = AtomicU64::new(0);
+        static WRITABLE_OVER_RECORDS: AtomicU64 = AtomicU64::new(0);
+        static READ_OVER_RECORDS: AtomicU64 = AtomicU64::new(0);
+        static SEEN: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64, Option<bool>), usize>>> = std::sync::Mutex::new(None);
+        static SHOWN: AtomicU64 = AtomicU64::new(0);
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        CHECKED.fetch_add(1, Relaxed);
+        if addr != 0 && len != 0 {
+            for h in self.heaps.borrow().iter() {
+                let step = Self::step(h.kind);
+                let lo = h.start;
+                let hi = h.start + (h.count as u64) * step;
+                if !(addr < hi && addr.saturating_add(len) > lo) {
+                    continue;
+                }
+                OVER_RANGE.fetch_add(1, Relaxed);
+                // Live descriptor records under the range: counted once per distinct view.
+                let key = (addr, len, writable);
+                let live = {
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    let seen = seen.get_or_insert_with(Default::default);
+                    match seen.get(&key) {
+                        Some(&n) => n,
+                        None => {
+                            let first = ((addr.max(lo) - lo) / step) as usize;
+                            let last = ((addr.saturating_add(len).min(hi) - lo).div_ceil(step)) as usize;
+                            let mut n = 0usize;
+                            if let Ok(m) = h.mirrored.try_borrow() {
+                                m.for_each_in(first..last.min(h.count), |_, _| n += 1);
+                            }
+                            seen.insert(key, n);
+                            if n > 0 && SHOWN.fetch_add(1, Relaxed) < 40 {
+                                tracing::warn!(
+                                    what, at = format!("{addr:#x}"), len, writable = ?writable, heap = format!("{lo:#x}"),
+                                    slots = format!("{first}..{last}"), live_records = n,
+                                    from_heap = format!("{from_heap:#x}"), from_index,
+                                    record = record.map(|r| format!("{r:02x?}")).unwrap_or_default(),
+                                    "DIAG_HEAP_WRITERS: a view or GPU write range over LIVE descriptor records"
+                                );
+                            }
+                            n
+                        }
+                    }
+                };
+                if live > 0 {
+                    if writable == Some(true) {
+                        WRITABLE_OVER_RECORDS.fetch_add(1, Relaxed);
+                    } else {
+                        READ_OVER_RECORDS.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+            *last = Some(std::time::Instant::now());
+            tracing::warn!(
+                checked = CHECKED.swap(0, Relaxed), over_heap_range = OVER_RANGE.swap(0, Relaxed),
+                writable_over_live_records = WRITABLE_OVER_RECORDS.swap(0, Relaxed),
+                read_only_over_live_records = READ_OVER_RECORDS.swap(0, Relaxed),
+                "DIAG_HEAP_WRITERS: views and GPU writes checked since the last line"
+            );
+        }
+    }
+
     /// Both callers have already checked the slot's stamp; table scans also supply its bytes.
     fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<bool, String> {
+        put_off_why(0); // LOCAL DIAG
         if self.keep_placed_srv && self.defer_placed_srv(heap, index, record) {
+            put_off_why(1); // LOCAL DIAG
             return Ok(false);
         }
         Self::forget_entry(heap, index);
@@ -3743,6 +4319,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let Some(view) = view else {
             let _miss = self.miss_counter(miss, None, None, nothing);
+            put_off_why(2); // LOCAL DIAG
             return Ok(false);
         };
         let mut stamp = self.stamp_of(record, memory, epoch, &view);
@@ -3755,7 +4332,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             || !matches!(&decoded, Some(Decoded::Buffer { addr, .. }) if *addr != 0)
             || typed_buffer(&view, &resources).is_some();
         let miss = self.miss_counter(miss, decoded.as_ref(), Some(&view), nothing);
-        let Some(decoded) = decoded else { return Ok(false); };
+        let Some(decoded) = decoded else { put_off_why(3); return Ok(false); }; // LOCAL DIAG reason
+        // LOCAL DIAG (not for commit, BAREMETAL_DIAG_HEAP_WRITERS=1): a buffer view over descriptor memory.
+        if diag_tw_on() && let Decoded::Buffer { addr, size } = &decoded {
+            use crate::descriptor::View as DV;
+            if matches!(view, DV::Unordered(..) | DV::Placed(true, ..)) {
+                diag_tw_writable(*addr, u64::from(*size)); // LOCAL DIAG
+            }
+        }
+        if diag_heap_writers_on() && let Decoded::Buffer { addr, size } = &decoded {
+            use crate::descriptor::View as DV;
+            let writable = matches!(view, DV::Unordered(..) | DV::Placed(true, ..));
+            self.diag_heap_overlap(*addr, u64::from(*size), heap.start, index, "view", Some(record), Some(writable));
+        }
         if !matches!(decoded, Decoded::Buffer { .. }) {
             heap.title_views.borrow_mut().remove(&index);
         }
@@ -3794,6 +4383,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         if let Some(span) = span {
                             heap.spanned.borrow_mut().insert(index, span);
+                            heap.side_views.set(index);
                         }
                         // A view one pool run holds is followed as a wrap is: the title maps
                         // other pool pages under the same addresses (memory it frees and takes
@@ -3817,6 +4407,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let mut unmapped = heap.unmapped.borrow_mut();
                         if addr != 0 && size != 0 && unmapped.len() < UNMAPPED_ENTRIES {
                             unmapped.insert(index, (addr, u64::from(size)));
+                            heap.side_views.set(index);
                         }
                         drop(unmapped);
                         // Tried again once the pages under it change: a gap the title maps
@@ -3911,6 +4502,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             unmade.0.push((address, *res));
                         }
                     }
+                    put_off_why(4); // LOCAL DIAG
                     return Ok(false);
                 };
                 // A depth texture: an unordered access view shows a plane of its writable twin
@@ -3919,8 +4511,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if plane.is_some() {
                     let uses = if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) { &heap.twin_uavs } else { &heap.twin_srvs };
                     uses.borrow_mut().insert(index, resource);
+                    heap.side_views.set(index);
                 } else if self.depths.borrow().contains_key(&resource) {
                     heap.depth_srvs.borrow_mut().insert(index, resource);
+                    heap.side_views.set(index);
                 }
                 if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
                     self.unordered.borrow_mut().insert(resource);
@@ -4199,6 +4793,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
+        // LOCAL DIAG (BAREMETAL_DIAG_CBV_DUMP=a,b,...): the first command of each frame whose program contains
+        // one of these: its root constants, root views and table constant buffers, as title memory holds them now.
+        if let Some(wants) = diag_cbv_dump() {
+            if let Some(want) = wants.iter().find(|w| program.contains(w.as_str())) {
+                self.diag_cbv_dump_command(want, root, binding);
+            }
+        }
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let mut checked = 0;
@@ -4227,12 +4828,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 used[*at..end].fill(frame);
             }
+            if diag_readers_on() {
+                DIAG_READ_TABLES.with(|t| t.borrow_mut().push((h.start, h.count, *at, end)));
+            }
             let table = (h.start, Rc::as_ptr(h).cast(), *at, end);
             let dependencies = table_clean::Dependencies {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
-            if live && self.clean_tables.contains(table, dependencies) {
+            // The parts of the table not found clean in this preparation: all or none of it
+            // unless `BAREMETAL_TABLE_CLEAN_RANGES` keeps what overlapping tables found clean.
+            let gaps = if live { self.clean_tables.gaps(table, dependencies) } else { vec![(*at, end)] };
+            if gaps.is_empty() {
+                self.clean_tables.recycle(gaps);
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
@@ -4242,8 +4850,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             #[cfg(target_os = "macos")]
-            if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+            if self.trace_mirrors {
+                frame_time::count(Metric::TableScan, 1);
+                let scanned: usize = gaps.iter().map(|g| g.1 - g.0).sum();
+                frame_time::count(Metric::TableEntriesScanned, scanned as u64);
+                frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at).saturating_sub(scanned) as u64);
+            }
             let mut complete = true;
+            let mut whole_all = true;
+            let mut reads_failed = 0;
+            let (table_at, table_end) = (*at, end);
+            // Each part not known clean is read on its own (`at` and `end` are the part's below).
+            for &(gap_at, gap_end) in &gaps {
+            let (at, end) = (&gap_at, gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             let loads = self.records_readable(h);
@@ -4256,6 +4875,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             #[cfg(target_os = "macos")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
+            // LOCAL DIAG (not for commit, BAREMETAL_DIAG_RECORD_CHECK=1): the records this table shows
+            // the submission, sampled, to compare once its work has run ([`diag_records_check`]).
+            if whole && diag_record_check_on() && end > *at && diag_record_sample() {
+                let mut bytes = Vec::with_capacity((end - *at) * 12);
+                for index in *at..end {
+                    let r: [u8; 12] = if loads {
+                        // SAFETY: as `record_of` below.
+                        unsafe { record_loaded(h.start + (index * step) as u64) }
+                    } else {
+                        span[(index - *at) * step..][..12].try_into().expect("12 bytes")
+                    };
+                    bytes.extend_from_slice(&r);
+                }
+                DIAG_RECORDS.with(|d| d.borrow_mut().0.push((h.start, *at, step, bytes)));
+            }
             // The record, and whether it could be read (zeros when not).
             let record_of = |index: usize| -> ([u8; 12], bool) {
                 let handle = h.start + (index * step) as u64;
@@ -4270,9 +4904,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     record_read(handle)
                 }
             };
+            // LOCAL DIAG (BAREMETAL_DIAG_TITLE_WRITES): constant buffers this draw's table names, hashed now.
+            if DIAG_TW_SAMPLE.with(std::cell::Cell::get) {
+                static TW_ENTRIES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let tw_entries = *TW_ENTRIES.get_or_init(|| std::env::var("BAREMETAL_DIAG_TW_ENTRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(32));
+                for index in *at..end.min(*at + tw_entries) {
+                    let (rec, ok) = record_of(index);
+                    if !ok {
+                        continue;
+                    }
+                    if let Ok(v) = crate::descriptor::view_records().get(rec) {
+                        if let crate::descriptor::View::Constant(addr, size) = v.as_ref() {
+                            diag_tw_note(*addr, *size, "table cbv", program);
+                        } else if matches!(v.as_ref(), crate::descriptor::View::Shader(..)) {
+                            let decoded = { let resources = self.resources.borrow(); decode(v.as_ref(), &resources) };
+                            if let Some(Decoded::Buffer { addr, size }) = decoded {
+                                static TW_CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+                                let cap = *TW_CAP.get_or_init(|| std::env::var("BAREMETAL_DIAG_TW_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20));
+                                diag_tw_note(addr, size.min(cap), "table srv", program);
+                            }
+                        }
+                    }
+                }
+            }
             // One entry that needs it, mirrored: the quick path if it was classified for it.
             let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
                 let handle = h.start + (index * step) as u64;
+                // LOCAL DIAG (not for commit, BAREMETAL_DIAG_READERS=1): who still reads what this rewrites.
+                if diag_readers_on() {
+                    let old = h.mirrored.borrow().get(&index).map(|s| s.record);
+                    if old.is_some_and(|o| o != record) {
+                        diag_reader_hazard(h.start, index, program, self.submissions.get(), |m| self.backend.work_done(m));
+                    }
+                }
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
                     causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
@@ -4283,6 +4947,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if super::silent::on() {
                     super::silent::used("table-view", program, slot as u32);
                 }
+                diag_mirror_repeat(h.start, index, record); // LOCAL DIAG
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
@@ -4303,6 +4968,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Ok(false) => {
                         if trace { causes.put_off += 1; }
+                        note_put_off(h.shown(index).is_some()); // LOCAL DIAG
                         h.pending_mirror
                             .borrow_mut()
                             .insert(index, (record, pool_gen, res_gen));
@@ -4355,7 +5021,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 checked += (exact_from - *at) as u64;
                 self.quick.replace(quick);
             }
-            let mut reads_failed = 0;
             for index in exact_from..end {
                 let (record, read) = record_of(index);
                 checked += 1;
@@ -4370,15 +5035,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 mirror_entry(index, record, read, Quick::General, res_gen);
             }
+            whole_all &= whole;
+            }
+            self.clean_tables.recycle(gaps);
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
-            if live && complete && whole && dependencies == (table_clean::Dependencies {
+            if live && complete && whole_all && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
             causes.reads_failed = reads_failed;
-            super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
+            super::descriptor_trace::record(h.start, slot, (table_at, table_end), checked, &causes);
             if let Some(from) = past_from {
                 super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
+            }
+        }
+        // LOCAL DIAG: this draw's tables are read by this submission's program from here on.
+        if diag_readers_on() {
+            let seq = self.submissions.get();
+            let tables = DIAG_READ_TABLES.with(|t| std::mem::take(&mut *t.borrow_mut()));
+            for (start, count, at, end) in tables {
+                diag_mark_table(start, count, at, end, seq, program);
             }
         }
     }
@@ -4447,6 +5123,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .map(|v| (v.buf, v.ptr, v.own))
                 .or_else(|| self.title_alias(addr, u64::from(size)).map(|(b, p, _)| (b, p, None)));
             if let Some((buf, ptr, own_key)) = resolved {
+                #[cfg(target_os = "macos")]
+                let _cause = DiagCause::set(9); // LOCAL DIAG: typed promotion
                 let typed = self.backend.write_typed_buffer(
                     &h.heap,
                     index,
@@ -4483,7 +5161,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let heap_typed = binding.is_some_and(|b| {
             b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
         });
-        if heap_typed
+        // LOCAL DIAG (BAREMETAL_DIAG_TYPED_ALL=1): a shader that indexes the heap with typed loads gets every
+        // pending typed entry promoted, not only the explicit ones.
+        static TYPED_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let typed_all = *TYPED_ALL.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_TYPED_ALL").is_some());
+        if heap_typed && typed_all && let Some(h) = heap {
+            indices.clear();
+            h.typed_pending.borrow_mut().drain_recent(&mut indices);
+            diag_typed_count(indices.len()); // LOCAL DIAG
+            for &index in &indices {
+                promote(h, index);
+            }
+        } else if heap_typed
             && let Some(h) = heap
             && h.typed_pending.borrow().has_explicit()
         {
@@ -4753,11 +5442,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // BAREMETAL_POOL_WINDOWS: a window that became live is in the table from its next build.
         // With every window in the table (`BAREMETAL_POOL_WINDOWS_ALL_LIVE`) liveness changes
         // nothing in it: only the pool table's own changes make a new one.
+        // `BAREMETAL_POOL_WINDOWS_TEXTURES_OUT`: the windows left out are part of what a table shows.
         let stamp = |generation: u64| {
+            let live = self.windows.borrow();
             if super::windows::all_live() {
-                generation
+                generation.wrapping_add(live.excluded_version << 32)
             } else {
-                generation.wrapping_add(self.windows.borrow().version << 32)
+                generation.wrapping_add((live.version + live.excluded_version) << 32)
             }
         };
         // One submission builds a heap's table at most once ([`Self::table_scope`]): the table its
@@ -4803,7 +5494,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         offset: *offset as u64,
                     })
                     .collect();
-                let differs = addr::update_in(&mut words, &ranges, &maps, &mut c.pairs, first, unit, &|_, _| true);
+                let live = self.windows.borrow();
+                let differs = addr::update_traps_in(&mut words, &ranges, &maps, &mut c.pairs, first, unit,
+                    &|pool, w| !live.is_excluded(pool, w), &|pool, w| live.is_excluded(pool, w));
+                drop(live);
                 if mode == Incremental::Check {
                     drop(c);
                     self.check_incremental_table(&words, first, unit, since, raw, &ranges);
@@ -4815,9 +5509,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let (raw, maps) = self.mapping_list();
                 let words = if super::windows::on() {
                     let live = self.windows.borrow();
-                    addr::build_in(&maps, &mut c.pairs, first, unit, &|pool, w| {
-                        super::windows::all_live() || live.is_live(pool, w)
-                    })
+                    addr::build_traps_in(&maps, &mut c.pairs, first, unit,
+                        &|pool, w| (super::windows::all_live() || live.is_live(pool, w)) && !live.is_excluded(pool, w),
+                        &|pool, w| live.is_excluded(pool, w))
                 } else {
                     addr::build(&maps, &mut c.pairs, first)
                 };
@@ -4837,13 +5531,83 @@ impl<B: DescriptorBackend> NativeHost<B> {
             *heap.table_words.borrow_mut() = Some((raw, words));
             return Ok(current);
         }
-        let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
+        let table = match self.reuse_table(words.len() * 4) {
+            Some(table) => table,
+            None => Rc::new(Pages::new(&self.backend, words.len() * 4)?),
+        };
         table.write(&words);
-        // The table it replaces stays with the submissions that read it ([`Pages`]).
-        *heap.table.borrow_mut() = Some((generation, table.clone()));
+        // The table it replaces stays with the submissions that read it ([`Pages`]), then may be
+        // reused ([`Self::reuse_table`]).
+        let old = heap.table.borrow_mut().replace((generation, table.clone()));
+        if let Some((_, old)) = old {
+            self.retire_table(old);
+        }
         *heap.table_words.borrow_mut() = Some((raw, words));
         heap.table_scope.set(scope.unwrap_or(0));
         Ok(table)
+    }
+
+    /// A page table no submission reads any more, of the size `Pages::new(bytes)` makes, for
+    /// [`Self::memory_table`]: while the title streams, a new table of several MB was made about 3
+    /// times a frame (making it ~1% of the host thread, PC18, 9 Dec). Only once the work made before
+    /// it was retired has finished (a backend that cannot tell never reuses one) and nothing else
+    /// holds it.
+    fn reuse_table(&self, bytes: usize) -> Option<Rc<Pages<B>>> {
+        let len = bytes.max(1).next_multiple_of(1 << 14);
+        let mut retired = self.retired_tables.borrow_mut();
+        let at = retired.iter().position(|(mark, table)| {
+            table.len() == len && Rc::strong_count(table) == 1 && mark.is_some_and(|m| self.backend.work_done(m))
+        })?;
+        self.table_reuses.set(self.table_reuses.get() + 1);
+        retired.remove(at).map(|(_, table)| table)
+    }
+
+    /// A staging buffer for `bytes` of side-table writes ([`Self::update_side_copies`]): a retired one
+    /// of the same size class whose submission's work has finished and that nothing else holds, else
+    /// a new one. A new one was made for every submission that wrote a side table (`host_buffer`, a
+    /// kernel call: ~0.8% of the host thread, SA5, 9 Dec). Sizes go by powers of two (at least
+    /// 16 KiB) so that stagings of varying sizes find one.
+    pub(super) fn staging_for(&self, bytes: usize) -> Result<Rc<Pages<B>>, String> {
+        let class = bytes.max(1).next_power_of_two().max(1 << 14);
+        let mut retired = self.retired_staging.borrow_mut();
+        let at = retired.iter().position(|(mark, staging)| {
+            staging.len() == class && Rc::strong_count(staging) == 1 && mark.is_some_and(|m| self.backend.work_done(m))
+        });
+        let (reuses, made) = (self.staging_reuses.get(), self.staging_made.get());
+        if (reuses + made + 1).is_multiple_of(4096) {
+            let bytes: usize = retired.iter().map(|(_, s)| s.len()).sum();
+            tracing::info!(reuses, made, retired = retired.len(), retired_mb = bytes >> 20, "side-table staging buffers");
+        }
+        if let Some((_, staging)) = at.and_then(|at| retired.remove(at)) {
+            self.staging_reuses.set(reuses + 1);
+            return Ok(staging);
+        }
+        drop(retired);
+        self.staging_made.set(made + 1);
+        Ok(Rc::new(Pages::new(&self.backend, class)?))
+    }
+
+    /// Keeps a staging buffer whose submission was just committed for [`Self::staging_for`]: the work
+    /// mark now covers the work that reads it. Up to 256 of them and 64 MB: the GPU runs a frame or
+    /// two behind, and a frame commits ~15 submissions with 1-3 stagings each (16 were let go before
+    /// their work finished, so none came back: SA6, 9 Dec).
+    pub(super) fn retire_staging(&self, staging: Rc<Pages<B>>) {
+        let mut retired = self.retired_staging.borrow_mut();
+        retired.push_back((self.backend.work_mark(), staging));
+        let mut bytes: usize = retired.iter().map(|(_, s)| s.len()).sum();
+        while retired.len() > 256 || bytes > 64 << 20 {
+            let Some((_, gone)) = retired.pop_front() else { break };
+            bytes -= gone.len();
+        }
+    }
+
+    /// Keeps a replaced page table for [`Self::reuse_table`] (the last 6: ~27 MB at 4.5 MB a table).
+    fn retire_table(&self, table: Rc<Pages<B>>) {
+        let mut retired = self.retired_tables.borrow_mut();
+        retired.push_back((self.backend.work_mark(), table));
+        while retired.len() > 6 {
+            retired.pop_front();
+        }
     }
 
     /// `BAREMETAL_TABLE_INCREMENTAL=check`: every page an incremental table and a whole build of the
@@ -4942,6 +5706,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Pair 0, and a pair whose pool was released: the null view.
             let (buffer, ptr, size) = match n.checked_sub(1).and_then(|k| c.pairs.keys[k]) {
                 None => (null.buf.clone(), null.ptr().cast_const(), 0),
+                Some(key) if key.is_trap() => {
+                    let page = self.trap_page(key.pool)?;
+                    (page.buf.clone(), page.ptr().cast_const(), addr::PAGE as u32)
+                }
                 Some(key) => {
                     let buffer = if key.unit == addr::CHUNK {
                         self.pool_buffer(key.pool, key.base, key.len as usize)?
@@ -4970,7 +5738,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // BAREMETAL_POOL_WINDOWS: GPU work names the window `a` is in: it is live from now on.
         if super::windows::on() && let Some(m) = &mapping {
             let at = m.offset + (a - m.at);
-            self.windows.borrow_mut().mark(m.pool, m.pool_len, super::windows::of(at));
+            if self.windows.borrow_mut().mark_named(m.pool, m.pool_len, super::windows::of(at)) {
+                self.table_words_stale();
+            }
         }
         addr::mapped_root_view_in(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a, self.contract_unit())
     }
@@ -5060,8 +5830,54 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A buffer's dword 3 keeps its type field (bits 28-31) below 8, an image's 8 and up: the
         // translator tells the two apart there. A null view reads all 0 (#545).
         match super::descriptors::buffer_words(view, &resources) {
-            Some(w) if w[0] != 0 || w[1] & 0xFFFF != 0 => [w[0], w[1], w[2], w[3], 0, 0, 0, 0],
+            Some(w) if w[0] != 0 || w[1] & 0xFFFF != 0 => {
+                // A writable view keeps its own view (shaders write through it): marked as well.
+                let writable = cbv_from_memory() && matches!(view, View::Unordered(..) | View::Placed(true, ..));
+                [w[0], w[1], w[2], w[3], self.own_view_mark(&w) | u32::from(writable), 0, 0, 0]
+            }
             _ => [0; 8],
+        }
+    }
+
+    /// Word 4 of a buffer view's entry in the view addresses, which no program reads (the
+    /// translator refuses reads past a buffer's four descriptor dwords): with
+    /// `BAREMETAL_CBV_FROM_MEMORY`, bit 0 where one pool mapping does not hold the bytes its
+    /// descriptor `w` reaches (record count, times the stride where there is one), so a constant
+    /// buffer the translator reads through title memory (`emit` `Options::cbv_from_memory`) is read
+    /// through the slot's own view instead: the title memory view of one page reads a buffer only
+    /// where one mapping holds all of it. 0 otherwise, and without the switch. The quick path and
+    /// [`Self::address_words`] also set it for writable views (item 2 phase 3a), which keep their
+    /// own views; the quick path skips the view of a buffer it leaves at 0.
+    fn own_view_mark(&self, w: &[u32; 4]) -> u32 {
+        if !cbv_from_memory() {
+            return 0;
+        }
+        let addr = u64::from(w[0]) | u64::from(w[1] & 0xFFFF) << 32;
+        let stride = (w[1] >> 16) & 0x3FFF;
+        let range = if stride == 0 { u64::from(w[2]) } else { u64::from(w[2]) * u64::from(stride) };
+        let end = addr.saturating_add(range);
+        // The last windows found, while the pool table is the one they were found in: a frame's
+        // fresh views come from a few rings, each inside one mapping, so most marks need no lock
+        // and no search (`linear_window` takes the pool table's lock; SA11: 1.8% of the host thread
+        // with one window kept). The generation is read first, as `mirror_at` reads it: a change
+        // during the lookup leaves the window under an old one.
+        let generation = self.memory.generation();
+        let mut windows = self.last_windows.get();
+        if windows.generation != generation {
+            windows = Windows { generation, ..Windows::default() };
+        }
+        if let Some(&(_, hi)) = windows.spans.iter().find(|&&(lo, hi)| lo <= addr && addr < hi) {
+            return u32::from(end > hi);
+        }
+        match self.memory.linear_window(addr) {
+            Some((start, stop, _)) => {
+                let at = windows.next % windows.spans.len();
+                windows.spans[at] = (start as u64, stop as u64);
+                windows.next = at + 1;
+                self.last_windows.set(windows);
+                u32::from(end > stop as u64)
+            }
+            None => 1,
         }
     }
 
@@ -5085,6 +5901,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         *heap.addresses.borrow_mut() = Some(pages.clone());
+        // Item 2 phase 3a: the backend orders compute work on what buffer views cover by their
+        // title ranges too (a read-only buffer read through title memory has no entry).
+        if cbv_from_memory() {
+            self.backend.set_view_addresses(&heap.heap, pages.ptr().cast(), heap.count);
+        }
         Ok(pages)
     }
 
@@ -5147,6 +5968,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[allow(clippy::type_complexity)]
     fn update_side_copies(&self, keep: &mut Vec<(Rc<Pages<B>>, Rc<Pages<B>>, Vec<(usize, usize, usize)>)>) -> Result<(), String> {
         let queue = self.side_queue.get();
+        // LOCAL DIAG (BAREMETAL_DIAG_LIVE_RANGE=a-b): the side tables of entries a..b are copied from the masters by
+        // the GPU when the submission runs (after the staged pages), as the entries are (gfx.rs update_queue_heaps).
+        #[cfg(target_os = "macos")]
+        let live = baremetal_metal::gfx::diag_live_range();
+        #[cfg(not(target_os = "macos"))]
+        let live: Option<(usize, usize)> = None;
+        let mut live_ops: Vec<(Rc<Pages<B>>, Rc<Pages<B>>, Vec<(usize, usize, usize)>)> = Vec::new();
         for (heap, which) in std::mem::take(&mut *self.sides_used.borrow_mut()) {
             let master = if which == 0 { heap.strides.borrow().clone() } else { heap.addresses.borrow().clone() };
             let Some(master) = master else { continue };
@@ -5154,6 +5982,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let Some(copy) = copies.iter_mut().find(|c| c.queue == queue && c.which == which && Rc::ptr_eq(&c.master, &master)) else {
                 continue;
             };
+            if let Some((a, b)) = live {
+                let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+                let len = master.len().min(copy.pages.len());
+                let mut ranges = Vec::new();
+                let mut push = |from: usize, n: usize| {
+                    let (lo, hi) = (from.min(len), (from + n).min(len));
+                    if lo < hi {
+                        ranges.push((lo, lo, hi - lo));
+                    }
+                };
+                let b = b.min(heap.count);
+                if a < b {
+                    if which == 0 {
+                        push(4 * a, 4 * (b - a));
+                        push(4 * (views + a), 4 * (b - a));
+                    } else {
+                        push(32 * a, 32 * (b - a));
+                    }
+                }
+                if !ranges.is_empty() {
+                    live_ops.push((master.clone(), copy.pages.clone(), ranges));
+                }
+            }
             let now = master.writes();
             if copy.synced == now {
                 continue;
@@ -5165,7 +6016,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if total == 0 {
                 continue;
             }
-            let staging = Rc::new(Pages::new(&self.backend, total)?);
+            let staging = self.staging_for(total)?;
+            self.staged_now.borrow_mut().push(staging.clone());
             let mut ranges = Vec::with_capacity(runs.len());
             let mut at = 0;
             for (off, len) in runs {
@@ -5176,6 +6028,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             keep.push((staging, copy.pages.clone(), ranges));
         }
+        keep.extend(live_ops); // LOCAL DIAG: after the staged pages
         Ok(())
     }
 
@@ -5206,6 +6059,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            side_views: super::list::SideViews::new(0),
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
@@ -5224,6 +6078,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 Root::Constants(w) => args.constants(w),
                 Root::View(a) => {
+                    if DIAG_TW_SAMPLE.with(std::cell::Cell::get) {
+                        diag_tw_note(*a, 4096, "root view", "root"); // LOCAL DIAG
+                    }
                     let (buf, ptr) = self.resolve(*a, 1)?;
                     let gpu = self.backend.gpu_address(&buf, ptr);
                     p.bufs.push(buf);
@@ -5809,9 +6666,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _twin = Timer::new(Metric::Twin);
         let twins = self.twins.borrow();
-        if !twins.values().any(Option::is_some) {
+        // The twins themselves, in the map's order, once: the map also holds a `None` for every
+        // texture asked about and found without one, and walks of it per command cost ~1.5% of
+        // the host thread in a world frame. The map does not change during this call.
+        let live: Vec<&Rc<Twin<B>>> = twins.values().flatten().collect();
+        if live.is_empty() {
             return Vec::new();
         }
+        // The twins whose sides differ (`newer` not BOTH), by place in `live`: a command that reads
+        // the heap unbounded visits only those, in `live`'s order, instead of all ~200 of which
+        // almost every one is current (that walk was ~1.5% of the host thread, PC18, 9 Dec). Only
+        // a write here makes a side newer; a copy makes both current. `all`: a twin not in `live`
+        // was written (never, as the map does not change): every twin is visited then, as before.
+        let place: HashMap<*const Twin<B>, usize> = live.iter().enumerate().map(|(i, t)| (Rc::as_ptr(t), i)).collect();
+        let dirty: std::cell::RefCell<Vec<usize>> =
+            std::cell::RefCell::new((0..live.len()).filter(|&i| live[i].newer.get() != twin::BOTH).collect());
+        let all = Cell::new(false);
         // The twin of a texture (its depth texture, or a view of it), asked once per texture: every
         // draw asks for its depth target, and each answer walks every twin with a Metal call
         // (`parentTexture`) for each (~2,000 draws by ~200 twins a world frame). The twins do not
@@ -5821,19 +6691,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(found) = memo.borrow().get(&Rc::as_ptr(t)) {
                 return found.clone();
             }
-            let found = twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned();
+            let found = live.iter().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).map(|w| Rc::clone(w));
             memo.borrow_mut().insert(Rc::as_ptr(t), found.clone());
             found
         };
         let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
+        // The keys with a twin among each table range's depth SRVs, twin SRVs and twin UAVs, in
+        // index order, found once per call: draws mostly bind the same tables, and a walk of the
+        // range per draw cost ~1.7% of the host thread in a world frame. Nothing here changes
+        // the heaps' entries.
+        let mut table_twins: HashMap<(*const NativeHeap<B>, usize, usize), Rc<[Vec<usize>; 3]>> = HashMap::default();
+        // LOCAL DIAG (BAREMETAL_DIAG_TWIN=1): per submission, the commands that write a screen-sized twin side or get
+        // a copy of one, with the program: did the material depth move before the tiled lighting?
+        let diag_twin = env_set!("BAREMETAL_DIAG_TWIN");
+        let mut diag_ev: Vec<String> = Vec::new();
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
+            let mut evs: Vec<String> = Vec::new();
             let mut need = |t: &Rc<Twin<B>>, side: u8, writes: bool| {
-                if let Some(to_depth) = t.need(side) {
+                let before = t.newer.get();
+                let copy = t.need(side);
+                if let Some(to_depth) = copy {
                     out.push((t.clone(), to_depth));
                 }
                 if writes {
                     t.newer.set(side);
+                    match place.get(&Rc::as_ptr(t)) {
+                        Some(&i) => dirty.borrow_mut().push(i),
+                        None => all.set(true),
+                    }
+                }
+                if diag_twin && t.size()[0] >= 320 && (writes || copy.is_some()) {
+                    let s = |x: u8| match x { twin::DEPTH => "D", twin::TWIN => "T", _ => "B" };
+                    let key = twins.iter().find(|(_, w)| w.as_ref().is_some_and(|w| Rc::ptr_eq(w, t))).map_or(0, |(&k, _)| k);
+                    evs.push(format!("{}x{}@{:x}/{}{}{}{}", t.size()[0], t.size()[1], key & 0xffffff, s(side), if writes { "w" } else { "" }, s(before),
+                        match copy { Some(true) => ">copyToDepth", Some(false) => ">copyToTwin", None => "" }));
                 }
             };
             let (root, binding, target) = match c {
@@ -5842,7 +6734,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Cmd::Clear { color, depth, .. } => {
                     // An unordered access clear of a depth texture clears a plane of its twin.
                     if let Some((plane, _)) = color
-                        && let Some(t) = twins.values().flatten().find(|w| w.planes.iter().any(|p| Rc::ptr_eq(&p.texture, plane))).cloned()
+                        && let Some(t) = live.iter().find(|w| w.planes.iter().any(|p| Rc::ptr_eq(&p.texture, plane))).map(|w| Rc::clone(w))
                     {
                         need(&t, twin::TWIN, true);
                     }
@@ -5878,21 +6770,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
                 let of_key = |key: &usize| twins.get(key).and_then(Option::as_ref).filter(|t| !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)));
-                h.depth_srvs.borrow().for_each_in(*at..end, |_, key| {
-                    if let Some(t) = of_key(key) {
-                        need(t, twin::DEPTH, false);
+                let lists = Rc::clone(table_twins.entry((Rc::as_ptr(h), *at, end)).or_insert_with(|| {
+                    let mut lists: [Vec<usize>; 3] = Default::default();
+                    let twinned = |key: &usize| twins.get(key).is_some_and(Option::is_some);
+                    h.depth_srvs.borrow().for_each_in(*at..end, |_, key| if twinned(key) { lists[0].push(*key) });
+                    h.twin_srvs.borrow().for_each_in(*at..end, |_, key| if twinned(key) { lists[1].push(*key) });
+                    h.twin_uavs.borrow().for_each_in(*at..end, |_, key| if twinned(key) { lists[2].push(*key) });
+                    Rc::new(lists)
+                }));
+                for (list, side, writes) in [(&lists[0], twin::DEPTH, false), (&lists[1], twin::TWIN, false), (&lists[2], twin::TWIN, true)] {
+                    for key in list {
+                        if let Some(t) = of_key(key) {
+                            need(t, side, writes);
+                        }
                     }
-                });
-                h.twin_srvs.borrow().for_each_in(*at..end, |_, key| {
-                    if let Some(t) = of_key(key) {
-                        need(t, twin::TWIN, false);
-                    }
-                });
-                h.twin_uavs.borrow().for_each_in(*at..end, |_, key| {
-                    if let Some(t) = of_key(key) {
-                        need(t, twin::TWIN, true);
-                    }
-                });
+                }
             }
             // Views the shaders take from the heap themselves (#4: such uses moved nothing).
             // Those the shader analysis bounds to an entry (past a bound table, or fixed) follow
@@ -5948,7 +6840,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
                 if unbounded {
-                    for t in twins.values().flatten() {
+                    let order: Vec<usize> = if all.get() {
+                        (0..live.len()).collect()
+                    } else {
+                        let mut d = dirty.borrow().clone();
+                        d.sort_unstable();
+                        d.dedup();
+                        d
+                    };
+                    for i in order {
+                        let t = live[i];
                         if target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)) {
                             continue;
                         }
@@ -5958,7 +6859,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             _ => {}
                         }
                     }
+                    dirty.borrow_mut().retain(|&i| live[i].newer.get() != twin::BOTH);
                 }
+            }
+            if diag_twin && !evs.is_empty() {
+                let prog = match c {
+                    Cmd::Dispatch { pso, .. } => pso.binding.as_ref().map_or("compute ?".to_owned(), |b| b.name.to_string()),
+                    Cmd::Draw { binding, .. } => binding.as_deref().map_or("draw ?".to_owned(), |b| b.name.to_string()),
+                    Cmd::Clear { .. } => "clear".to_owned(),
+                    _ => "copy".to_owned(),
+                };
+                let short = prog.rsplit(' ').next().unwrap_or(&prog).to_owned();
+                diag_ev.push(format!("{k}:{short}:{}", evs.join("+")));
             }
             if !out.is_empty() {
                 // `BAREMETAL_TRACE_TWIN=1`: each copy, and the kind of command it is for.
@@ -5977,6 +6889,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cut[k] = true;
                 pre[k] = out;
             }
+        }
+        if diag_twin && !diag_ev.is_empty() {
+            eprintln!("DIAG_TWIN frame={} sub={} {}", super::glue::present_count(), self.submissions.get(), diag_ev.join(" "));
         }
         pre
     }
@@ -6003,6 +6918,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, String> {
         use super::recorded_root::Replay;
+        // LOCAL DIAG (BAREMETAL_DIAG_CMD_COUNTS=1): commands and indirect records per program, per frame.
+        if diag_cmd_counts_on() {
+            match cmd {
+                Cmd::Dispatch { pso, records: (_, n), indirect, .. } => {
+                    let name = pso.binding.as_ref().map_or("compute ?", |b| &*b.name);
+                    diag_cmd_count(name, if indirect.is_some() { *n } else { 0 });
+                }
+                Cmd::Draw { binding, records: (_, n), indirect, .. } => {
+                    let name = binding.as_deref().map_or("draw ?", |b| &*b.name);
+                    diag_cmd_count(name, if indirect.is_some() { *n } else { 0 });
+                }
+                _ => {}
+            }
+        }
         let range_start = ranges.len();
         let mut p = Prep {
             root: RootArgs::default(),
@@ -6257,9 +7186,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
+        // LOCAL DIAG (`BAREMETAL_DIAG_HOST_DEFER=2`): held rewrites whose earlier work has finished.
+        self.apply_held_remirrors();
+        #[cfg(target_os = "macos")]
+        let _cause = DiagCause::set(1); // LOCAL DIAG: this submission's preparation
         // `HEAP_COPIES`: what this submission's work reads is this queue's copies.
         self.backend.begin_submission(queue);
         self.side_queue.set(queue as *const B::Queue as usize);
+        // LOCAL DIAG (not for commit, BAREMETAL_DIAG_EXEC_WAIT_GPU=1): the black-flash split test:
+        // the submission's own preparation and encoding (after the texture sync) start only once
+        // the GPU has run everything before.
+        #[cfg(target_os = "macos")]
+        if env_set!("BAREMETAL_DIAG_EXEC_WAIT_GPU") {
+            let _ = baremetal_metal::gfx::wait_flights(std::time::Duration::from_secs(2));
+        }
+        // LOCAL DIAG (not for commit, BAREMETAL_DIAG_LAG=k / BAREMETAL_DIAG_LAG_COUNT=1): how many earlier
+        // submissions may still be on the GPU while this one is prepared, encoded and committed.
+        #[cfg(target_os = "macos")]
+        baremetal_metal::gfx::diag_lag_wait();
+        #[cfg(target_os = "macos")]
+        if diag_record_check_on() {
+            diag_records_check(|m| self.backend.work_done(m));
+        }
+        // LOCAL DIAG (BAREMETAL_DIAG_TITLE_WRITES=1): sample one submission in eight.
+        #[cfg(target_os = "macos")]
+        if diag_tw_on() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| baremetal_metal::gfx::set_diag_completion(diag_tw_check));
+            DIAG_TW_SAMPLE.with(|c| c.set(diag_tw_programs().is_some() || diag_tw_cbv_only() || (self.submissions.get() + 1) % 8 == 0));
+        }
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
         self.pay_held_fills();
@@ -6289,6 +7244,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
         let _table_scope = self.table_scope();
+        // LOCAL DIAG (not for commit, BAREMETAL_DIAG_PREP_WAIT_GPU=1): the split test's second half:
+        // the start-up work above (spans, aliases, releases) runs as usual; the per-command
+        // preparation and encoding below start once the GPU has run everything before.
+        #[cfg(target_os = "macos")]
+        if env_set!("BAREMETAL_DIAG_PREP_WAIT_GPU") {
+            let _ = baremetal_metal::gfx::wait_flights(std::time::Duration::from_secs(2));
+        }
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
@@ -6830,11 +7792,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
+        // LOCAL DIAG (BAREMETAL_DIAG_EARLY_UPLOADS): this submission's GPU copy destinations, pending until its work is done.
+        #[cfg(target_os = "macos")]
+        if diag_early_on() {
+            let ranges: Vec<(u64, u64)> = cmds.iter().filter_map(|cmd| match cmd {
+                Cmd::Copy { dst, len, .. } => Some((*dst, *dst + *len as u64)),
+                _ => None,
+            }).collect();
+            if !ranges.is_empty() {
+                DIAG_EARLY_NEXT.with(|n| n.borrow_mut().extend(ranges));
+            }
+        }
+        // LOCAL DIAG (BAREMETAL_DIAG_TITLE_WRITES): copy/fill destinations are GPU-written title memory.
+        if diag_tw_on() {
+            for cmd in cmds.iter() {
+                match cmd {
+                    Cmd::Copy { dst, len, .. } | Cmd::Fill { dst, len, .. } => diag_tw_writable(*dst, *len as u64),
+                    _ => {}
+                }
+            }
+        }
+        // LOCAL DIAG (not for commit, BAREMETAL_DIAG_HEAP_WRITERS=1): GPU copies or fills into descriptor memory.
+        if diag_heap_writers_on() {
+            for cmd in cmds.iter() {
+                match cmd {
+                    Cmd::Copy { dst, len, .. } => self.diag_heap_overlap(*dst, *len as u64, 0, 0, "copy dst", None, Some(true)),
+                    Cmd::Fill { dst, len, .. } => self.diag_heap_overlap(*dst, *len as u64, 0, 0, "fill dst", None, Some(true)),
+                    _ => {}
+                }
+            }
+        }
+        // LOCAL DIAG (not for commit, BAREMETAL_DIAG_ENCODE_WAIT_GPU=1): the split test's last part:
+        // all preparation above runs as usual; the backend's encoding and commit (residency sets
+        // included) start once the GPU has run everything before.
+        #[cfg(target_os = "macos")]
+        if env_set!("BAREMETAL_DIAG_ENCODE_WAIT_GPU") {
+            let _ = baremetal_metal::gfx::wait_flights(std::time::Duration::from_secs(2));
+        }
         // `HEAP_EAGER`: the records the title changed since they were last seen are mirrored before
         // this submission's queue copies are taken (the side tables here, the entries when the
         // backend encodes it), so the copies hold what the title wrote before it submitted.
         #[cfg(target_os = "macos")]
-        if baremetal_metal::gfx::heap_copies_on() && heap_eager_on() {
+        // LOCAL DIAG (BAREMETAL_DIAG_EAGER_ALWAYS=1): also with HEAP_COPIES=0 (entries in place).
+        if (baremetal_metal::gfx::heap_copies_on() || env_set!("BAREMETAL_DIAG_EAGER_ALWAYS")) && heap_eager_on() {
             self.mirror_changed_records();
         }
         // `HEAP_COPIES`: the side-table copies take this submission's writes first.
@@ -6850,6 +7850,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             passes.insert(0, Pass::Blit(ops));
         }
+        // LOCAL DIAG (BAREMETAL_DIAG_STALE=1): before every 30th submission goes to the backend (its queue
+        // copies are taken there), the resource-heap entries whose title record changed since they were
+        // mirrored: stale views the copy would hold.
+        #[cfg(target_os = "macos")]
+        if diag_stale_on() && self.submissions.get() % 30 == 0 {
+            self.diag_stale_scan();
+        }
+        #[cfg(target_os = "macos")]
+        let diag_mark = self.backend.work_mark(); // LOCAL DIAG
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
@@ -6858,6 +7867,50 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 signals,
             },
         );
+        // The side-table staging buffers go back once the work just committed (which reads them)
+        // has finished ([`Self::staging_for`]).
+        for staging in self.staged_now.take() {
+            self.retire_staging(staging);
+        }
+        // LOCAL DIAG (BAREMETAL_DIAG_TITLE_WRITES): the sampled ranges wait for this submission's last
+        // command buffer's completion handler.
+        #[cfg(target_os = "macos")]
+        if DIAG_TW_SAMPLE.with(std::cell::Cell::get) && let Some(after) = self.backend.work_mark() {
+            let list = DIAG_TW_LIST.with(|l| std::mem::take(&mut *l.borrow_mut()));
+            DIAG_TW_REG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            DIAG_TW_RANGES.fetch_add(list.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            DIAG_TW_LAST_MARK.store(after, std::sync::atomic::Ordering::Relaxed);
+            if !list.is_empty() {
+                DIAG_TW.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(after, list);
+            }
+        }
+        // LOCAL DIAG (BAREMETAL_DIAG_EARLY_UPLOADS): the copy destinations wait for this submission's mark.
+        #[cfg(target_os = "macos")]
+        if diag_early_on() && let Some(after) = self.backend.work_mark() {
+            let ranges = DIAG_EARLY_NEXT.with(|n| std::mem::take(&mut *n.borrow_mut()));
+            let mut p = DIAG_EARLY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            p.retain(|&(_, _, m)| !self.backend.work_done(m));
+            p.extend(ranges.into_iter().map(|(a, b)| (a, b, after)));
+        }
+        // LOCAL DIAG (BAREMETAL_DIAG_READERS): this submission's work mark.
+        #[cfg(target_os = "macos")]
+        if diag_readers_on() && let Some(after) = self.backend.work_mark() {
+            diag_note_submitted(self.submissions.get(), after);
+        }
+        // LOCAL DIAG: the sampled tables of this submission wait for its work to finish.
+        #[cfg(target_os = "macos")]
+        if diag_record_check_on() && let Some(after) = self.backend.work_mark() {
+            let _ = diag_mark;
+            DIAG_RECORDS.with(|d| {
+                let mut d = d.borrow_mut();
+                let tables = std::mem::take(&mut d.0);
+                if !tables.is_empty() {
+                    let n = d.2;
+                    d.1.push_back((after, std::time::Instant::now(), n, tables));
+                }
+                d.2 += 1;
+            });
+        }
         #[cfg(target_os = "macos")]
         if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
             self.texture_gpu_writes.borrow_mut().submitted(mark, texture_writes);
@@ -7459,6 +8512,15 @@ struct EagerHeap {
     retry: Vec<(usize, u32)>,
 }
 
+/// [`NativeHost::view_buffer`] from a map of the registered resources the caller borrowed (a
+/// parallel bake scan's worker must not borrow the host's cells). Plain data: no `Rc` is touched.
+pub(crate) fn buffer_of_view<T>(view: &crate::descriptor::View, resources: &HashMap<usize, Res<T>>) -> Option<(u64, u32)> {
+    match decode(view, resources)? {
+        Decoded::Buffer { addr, size } if addr != 0 && size != 0 => Some((addr, size)),
+        _ => None,
+    }
+}
+
 /// `HEAP_EAGER`: at most this many records a pass could not mirror are kept for the next.
 #[cfg(target_os = "macos")]
 const EAGER_RETRY: usize = 16384;
@@ -7518,8 +8580,717 @@ fn mirror_ranges() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_RANGES").as_deref() == Ok("1"))
 }
 
+// LOCAL DIAG (not for commit): the black-pop study. Why the last `mirror_record` on this thread put
+// its entry off (0 none or another path, 1 placed SRV deferred, 2 record not a view, 3 resource not
+// known, 4 texture not made), and per second the bound-table entries left showing their old view.
+thread_local! {
+    static PUT_OFF_WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn put_off_why(why: u8) {
+    PUT_OFF_WHY.with(|c| c.set(why));
+}
+
+fn note_put_off(shows_other: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // Off unless asked (`BAREMETAL_DIAG_PUT_OFF=1`): a global lock and a clock read per entry left
+    // as it was cost ~0.5% of the host thread in a world frame.
+    if !env_set!("BAREMETAL_DIAG_PUT_OFF") {
+        PUT_OFF_WHY.with(|c| c.set(0));
+        return;
+    }
+    static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let why = PUT_OFF_WHY.with(|c| c.replace(0)).min(4) as usize;
+    COUNTS[why * 2 + usize::from(shows_other)].fetch_add(1, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+        *last = Some(std::time::Instant::now());
+        let c: Vec<u64> = COUNTS.iter().map(|a| a.swap(0, Relaxed)).collect();
+        tracing::warn!(
+            other_path = format!("{}/{}", c[0], c[1]), placed_deferred = format!("{}/{}", c[2], c[3]),
+            not_a_view = format!("{}/{}", c[4], c[5]), resource_unknown = format!("{}/{}", c[6], c[7]),
+            texture_not_made = format!("{}/{}", c[8], c[9]),
+            "DIAG_PUT_OFF: bound-table entries left as they were since the last line (showing nothing/showing another view)"
+        );
+    }
+}
+
+// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_RECORD_CHECK=1`): the black-pop study. Bound descriptor
+// tables sampled at preparation (one in 8, at most 2,000 a second), with their records as mirrored;
+// once the submission's work has finished, the records are read again (safely) and compared: a
+// change means the title's records were written after the host mirrored them and before or while
+// the GPU ran the work that read them. Per second: tables checked, tables changed, records changed,
+// and the first 20 changed records in full.
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static DIAG_RECORDS: std::cell::RefCell<(
+        Vec<(u64, usize, usize, Vec<u8>)>,
+        std::collections::VecDeque<(u64, std::time::Instant, u64, Vec<(u64, usize, usize, Vec<u8>)>)>,
+        u64,
+    )> = const { std::cell::RefCell::new((Vec::new(), std::collections::VecDeque::new(), 0)) };
+}
+
+fn diag_record_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_RECORD_CHECK").is_some())
+}
+
+fn diag_record_sample() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: AtomicU64 = AtomicU64::new(0);
+    static BUDGET: std::sync::Mutex<(Option<std::time::Instant>, u64)> = std::sync::Mutex::new((None, 0));
+    if N.fetch_add(1, Relaxed) % 8 != 0 {
+        return false;
+    }
+    let mut b = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    if b.0.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+        *b = (Some(std::time::Instant::now()), 0);
+    }
+    b.1 += 1;
+    b.1 <= 2000
+}
+
+fn diag_records_check(done: impl Fn(u64) -> bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TABLES: AtomicU64 = AtomicU64::new(0);
+    static CHANGED: AtomicU64 = AtomicU64::new(0);
+    static RECORDS: AtomicU64 = AtomicU64::new(0);
+    static UNREAD: AtomicU64 = AtomicU64::new(0);
+    static SHOWN: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let ready: Vec<_> = DIAG_RECORDS.with(|d| {
+        let mut d = d.borrow_mut();
+        let now_n = d.2;
+        let mut out = Vec::new();
+        while d.1.front().is_some_and(|(mark, ..)| done(*mark)) {
+            let (_, at, n, tables) = d.1.pop_front().expect("front");
+            out.push((at, now_n.saturating_sub(n), tables));
+        }
+        out
+    });
+    for (made, later, tables) in ready {
+        for (start, first, step, bytes) in tables {
+            TABLES.fetch_add(1, Relaxed);
+            let n = bytes.len() / 12;
+            let mut now = vec![0u8; 12];
+            let mut changed = 0u64;
+            for i in 0..n {
+                let handle = start + ((first + i) * step) as u64;
+                if !super::safe_read(handle as *const u8, &mut now) {
+                    UNREAD.fetch_add(1, Relaxed);
+                    break;
+                }
+                if now[..] != bytes[i * 12..i * 12 + 12] {
+                    changed += 1;
+                    if SHOWN.fetch_add(1, Relaxed) < 20 {
+                        tracing::warn!(
+                            heap = format!("{start:#x}"), index = first + i, table_first = first, table_len = n,
+                            old = format!("{:02x?}", &bytes[i * 12..i * 12 + 12]), new = format!("{now:02x?}"),
+                            age_ms = made.elapsed().as_millis() as u64, submissions_later = later,
+                            "DIAG_RECORD_CHECK: a record changed between mirroring and the end of the work that read it"
+                        );
+                    }
+                }
+            }
+            if changed > 0 {
+                CHANGED.fetch_add(1, Relaxed);
+                RECORDS.fetch_add(changed, Relaxed);
+            }
+        }
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+        *last = Some(std::time::Instant::now());
+        tracing::warn!(
+            tables = TABLES.swap(0, Relaxed), tables_changed = CHANGED.swap(0, Relaxed),
+            records_changed = RECORDS.swap(0, Relaxed), unreadable = UNREAD.swap(0, Relaxed),
+            "DIAG_RECORD_CHECK: sampled bound tables compared since the last line"
+        );
+    }
+}
+
+/// LOCAL DIAG (not for commit): `BAREMETAL_DIAG_HEAP_WRITERS=1`.
+fn diag_heap_writers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_HEAP_WRITERS").is_some())
+}
+
+// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_READERS=1`): which programs still read, on the GPU, the
+// bound-table entries a later draw's preparation rewrites with a changed title record. Per slot: the
+// submission and program that last bound it through a table; per submission: its work mark.
+fn diag_readers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_READERS").is_some())
+}
+
+thread_local! {
+    static DIAG_READ_TABLES: std::cell::RefCell<Vec<(u64, usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    #[allow(clippy::type_complexity)]
+    static DIAG_SLOT_READERS: std::cell::RefCell<std::collections::HashMap<u64, (Vec<u32>, Vec<u16>)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    #[allow(clippy::type_complexity)]
+    static DIAG_PROGRAMS: std::cell::RefCell<(Vec<String>, std::collections::HashMap<String, u16>)> =
+        std::cell::RefCell::new((vec!["(none)".to_string()], std::collections::HashMap::new()));
+    static DIAG_SUBMITTED: std::cell::RefCell<std::collections::VecDeque<(u64, u64)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    #[allow(clippy::type_complexity)]
+    static DIAG_PAIRS: std::cell::RefCell<(std::collections::HashMap<(u16, u16), u64>, u64, u64, Option<std::time::Instant>)> =
+        std::cell::RefCell::new((std::collections::HashMap::new(), 0, 0, None));
+}
+
+fn diag_program_id(name: &str) -> u16 {
+    DIAG_PROGRAMS.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(&id) = p.1.get(name) {
+            return id;
+        }
+        let id = p.0.len().min(u16::MAX as usize) as u16;
+        p.0.push(name.to_string());
+        p.1.insert(name.to_string(), id);
+        id
+    })
+}
+
+fn diag_note_submitted(seq: u64, mark: u64) {
+    DIAG_SUBMITTED.with(|d| {
+        let mut d = d.borrow_mut();
+        d.push_back((seq, mark));
+        while d.len() > 4096 {
+            d.pop_front();
+        }
+    });
+}
+
+fn diag_mark_table(start: u64, count: usize, at: usize, end: usize, seq: u64, program: &str) {
+    let id = diag_program_id(program);
+    DIAG_SLOT_READERS.with(|r| {
+        let mut r = r.borrow_mut();
+        let (seqs, progs) = r.entry(start).or_insert_with(|| (Vec::new(), Vec::new()));
+        if seqs.len() < count {
+            seqs.resize(count, 0);
+            progs.resize(count, 0);
+        }
+        let end = end.min(count);
+        if at < end {
+            seqs[at..end].fill(seq as u32);
+            progs[at..end].fill(id);
+        }
+    });
+}
+
+fn diag_readers_wait() -> bool {
+    static WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| std::env::var("BAREMETAL_DIAG_READERS").as_deref() == Ok("wait"))
+}
+
+fn diag_reader_hazard(start: u64, index: usize, writer: &str, seq: u64, done: impl Fn(u64) -> bool) {
+    let start_heap = start;
+    let reader = DIAG_SLOT_READERS.with(|r| {
+        r.borrow().get(&start).and_then(|(s, p)| s.get(index).map(|&q| (q, p[index])))
+    });
+    let Some((rseq, rprog)) = reader else { return };
+    if rseq == 0 {
+        return;
+    }
+    let wid = diag_program_id(writer);
+    DIAG_PAIRS.with(|d| {
+        let mut d = d.borrow_mut();
+        if u64::from(rseq) == seq {
+            d.2 += 1; // the same submission bound it earlier
+        } else {
+            let mark = DIAG_SUBMITTED.with(|s| s.borrow().iter().rev().find(|(q, _)| *q == u64::from(rseq)).map(|x| x.1));
+            if let Some(m) = mark.filter(|&m| !done(m)) {
+                d.1 += 1;
+                *d.0.entry((rprog, wid)).or_insert(0) += 1;
+                let names = DIAG_PROGRAMS.with(|p| p.borrow().0.clone());
+                // Rare (~0.2/s): each one logged, and with `=wait` waited out (at most 2 s) before the write.
+                let start = std::time::Instant::now();
+                if diag_readers_wait() {
+                    while !done(m) && start.elapsed() < std::time::Duration::from_secs(2) {
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                }
+                tracing::warn!(
+                    reader = names.get(rprog as usize).map_or("?", |s| s.as_str()), writer, heap = format!("{start_heap:#x}"),
+                    index, submissions_back = seq.saturating_sub(u64::from(rseq)), waited_us = start.elapsed().as_micros() as u64,
+                    "DIAG_READERS_HIT: a title-changed entry rewritten while its last reader may still run"
+                );
+            }
+        }
+        if d.3.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+            d.3 = Some(std::time::Instant::now());
+            let mut pairs: Vec<((u16, u16), u64)> = d.0.drain().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1));
+            let names = DIAG_PROGRAMS.with(|p| p.borrow().0.clone());
+            let top: Vec<String> = pairs.iter().take(12).map(|((r, w), n)| {
+                format!("{} <- {}: {n}", names.get(*r as usize).map_or("?", |s| s.as_str()), names.get(*w as usize).map_or("?", |s| s.as_str()))
+            }).collect();
+            tracing::warn!(
+                in_flight_readers = d.1, same_submission = d.2, top = ?top,
+                "DIAG_READERS: title-changed entries rewritten while their last reader may still run (reader <- writer)"
+            );
+            d.1 = 0;
+            d.2 = 0;
+        }
+    });
+}
+
+// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_TITLE_WRITES=1`): title memory a sampled submission's work
+// reads (constant buffers named by its bound tables, root views), hashed at preparation and again
+// in its last command buffer's completion handler, before the title can learn the work finished: a
+// difference is a title CPU write while our GPU still needed the data.
+fn diag_tw_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_TITLE_WRITES").is_some())
+}
+
+thread_local! {
+    static DIAG_TW_SAMPLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[allow(clippy::type_complexity)]
+    static DIAG_TW_LIST: std::cell::RefCell<Vec<(u64, u32, u64, &'static str, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DIAG_TW_HEAD: std::cell::RefCell<std::collections::HashMap<u64, [u8; 32]>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[allow(clippy::type_complexity)]
+static DIAG_TW: std::sync::Mutex<Option<std::collections::HashMap<u64, Vec<(u64, u32, u64, &'static str, String)>>>> =
+    std::sync::Mutex::new(None);
+
+fn diag_tw_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for c in bytes.chunks(8) {
+        let mut w = [0u8; 8];
+        w[..c.len()].copy_from_slice(c);
+        h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn diag_cmd_counts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_CMD_COUNTS").is_some())
+}
+
+thread_local! {
+    static DIAG_CMDS: std::cell::RefCell<(u64, std::collections::BTreeMap<String, (u32, u32)>)> =
+        std::cell::RefCell::new((u64::MAX, std::collections::BTreeMap::new()));
+}
+
+/// One program's command in this frame (present count when prepared); a frame's counts are logged as one
+/// `DIAG_CMDS` line when the next frame's first command comes: `hash:commands/records` per program (the last shader
+/// hash of its name).
+fn diag_cmd_count(name: &str, records: u32) {
+    let frame = super::glue::present_count();
+    DIAG_CMDS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != frame {
+            if c.0 != u64::MAX && !c.1.is_empty() {
+                let total: u32 = c.1.values().map(|v| v.0).sum();
+                let list: Vec<String> = c.1.iter().map(|(k, (n, r))| format!("{k}:{n}/{r}")).collect();
+                eprintln!("DIAG_CMDS frame={} total={total} list={}", c.0, list.join(","));
+            }
+            c.1.clear();
+            c.0 = frame;
+        }
+        let key = name.rsplit(' ').next().unwrap_or(name).to_owned();
+        let e = c.1.entry(key).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += records;
+    });
+}
+
+/// LOCAL DIAG: `BAREMETAL_DIAG_CBV_DUMP=a,b,...` (program name parts, e.g. shader hashes).
+fn diag_cbv_dump() -> Option<&'static Vec<String>> {
+    static WANT: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    WANT.get_or_init(|| {
+        std::env::var("BAREMETAL_DIAG_CBV_DUMP")
+            .ok()
+            .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())
+            .filter(|v| !v.is_empty())
+    })
+    .as_ref()
+}
+
+fn diag_cbv_words(buf: &[u8]) -> String {
+    static WORDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *WORDS.get_or_init(|| std::env::var("BAREMETAL_DIAG_CBV_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64));
+    buf.chunks_exact(4).take(n).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(",")
+}
+
+impl<B: DescriptorBackend> NativeHost<B> {
+    /// `DIAG_CBV` lines for the first command of this frame (present count when prepared) whose program
+    /// contains `want`: per root slot, `const` (inline words), `view` (256 bytes at a root view's address) or
+    /// `table` (each constant buffer the table names in its first 256 entries, in order: first 64 words + hash).
+    fn diag_cbv_dump_command(&self, want: &str, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let frame = super::glue::present_count();
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if FRAME.swap(frame, Relaxed) != frame {
+                seen.clear();
+            }
+            if seen.iter().any(|s| s == want) {
+                return;
+            }
+            seen.push(want.to_owned());
+        }
+        for (slot, r) in root.iter().enumerate() {
+            match r {
+                Some(Root::Constants(c)) => {
+                    let w: Vec<String> = c.iter().take(64).map(|x| format!("{x:08x}")).collect();
+                    eprintln!("DIAG_CBV frame={frame} prog={want} slot={slot} kind=const n={} w={}", c.len(), w.join(","));
+                }
+                Some(Root::View(a)) => {
+                    let mut buf = vec![0u8; 256];
+                    if *a != 0 && super::safe_read(*a as *const u8, &mut buf) {
+                        eprintln!("DIAG_CBV frame={frame} prog={want} slot={slot} kind=view hash={:016x} w={}", diag_tw_hash(&buf), diag_cbv_words(&buf));
+                    }
+                }
+                Some(Root::Table(h, at)) => {
+                    let end = Self::table_span(h, slot, *at, binding).end.min(*at + 256);
+                    // `BAREMETAL_DIAG_VIEWS_DUMP=1`: what each entry names (resource object, placed view or
+                    // constant buffer size), to see an entry name another resource in some frames.
+                    if env_set!("BAREMETAL_DIAG_VIEWS_DUMP") {
+                        let mut toks = Vec::with_capacity(end.saturating_sub(*at));
+                        for index in *at..end {
+                            let rec = self.entry_record(h, index);
+                            let tok = match crate::descriptor::view_records().get(rec).as_deref() {
+                                Ok(crate::descriptor::View::Constant(_, size)) => format!("c{size}"),
+                                Ok(crate::descriptor::View::Shader(r, _)) => format!("s{r:x}"),
+                                Ok(crate::descriptor::View::Unordered(r, _, _)) => format!("u{r:x}"),
+                                Ok(crate::descriptor::View::Placed(uav, _, v)) => {
+                                    format!("{}@{:x}", if *uav { "q" } else { "p" }, u64::from(v[10]) | u64::from(v[11]) << 32)
+                                }
+                                Ok(_) => "x".to_owned(),
+                                Err(_) => "-".to_owned(),
+                            };
+                            toks.push(tok);
+                        }
+                        eprintln!("DIAG_VIEWS frame={frame} prog={want} slot={slot} n={} v={}", toks.len(), toks.join(","));
+                    }
+                    let mut ord = 0;
+                    for index in *at..end {
+                        let rec = self.entry_record(h, index);
+                        if let Ok(v) = crate::descriptor::view_records().get(rec) {
+                            if let crate::descriptor::View::Constant(addr, size) = v.as_ref() {
+                                let (addr, size) = (*addr, *size);
+                                if addr == 0 || size == 0 || size > (1 << 20) {
+                                    continue;
+                                }
+                                let mut buf = vec![0u8; size as usize];
+                                if super::safe_read(addr as *const u8, &mut buf) {
+                                    eprintln!(
+                                        "DIAG_CBV frame={frame} prog={want} slot={slot} kind=table ord={ord} size={size} hash={:016x} w={}",
+                                        diag_tw_hash(&buf),
+                                        diag_cbv_words(&buf)
+                                    );
+                                }
+                                ord += 1;
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+fn diag_tw_note(addr: u64, size: u32, kind: &'static str, program: &str) {
+    if addr == 0 || size == 0 || size > (1 << 20) {
+        return;
+    }
+    // `BAREMETAL_DIAG_TW_CBV_ONLY=1`: constants only (table CBVs and root views), every submission, light enough
+    // to keep the frame rate the lighting dips need.
+    if diag_tw_cbv_only() && kind == "table srv" {
+        return;
+    }
+    // `BAREMETAL_DIAG_TW_PROGRAMS=a,b,...`: only draws whose program name contains one of these, in every
+    // submission (root views carry no program and are left out then).
+    if let Some(filter) = diag_tw_programs() {
+        if !filter.iter().any(|f| program.contains(f.as_str())) {
+            return;
+        }
+    }
+    let mut buf = vec![0u8; size as usize];
+    if !super::safe_read(addr as *const u8, &mut buf) {
+        return;
+    }
+    let h = diag_tw_hash(&buf);
+    let mut head = [0u8; 32];
+    let n = buf.len().min(32);
+    head[..n].copy_from_slice(&buf[..n]);
+    DIAG_TW_HEADS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(addr, head);
+    DIAG_TW_LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if !l.iter().any(|e| e.0 == addr && e.1 == size) {
+            l.push((addr, size, h, kind, format!("{program} @frame {}", super::glue::present_count())));
+        }
+    });
+}
+
+fn diag_tw_check(serial: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    static CHANGED: AtomicU64 = AtomicU64::new(0);
+    static SHOWN: AtomicU64 = AtomicU64::new(0);
+    static SHOWN_HEAD: AtomicU64 = AtomicU64::new(0);
+    static CHANGED_GPU: AtomicU64 = AtomicU64::new(0);
+    static CHANGED_CPU: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static BY: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    DIAG_TW_CALLS.fetch_add(1, Relaxed);
+    DIAG_TW_LAST_SERIAL.store(serial, Relaxed);
+    // The submission's last command buffer has the serial below its mark; a later one may be checked
+    // instead when pieces follow: every registered mark at or below serial + 1 is due.
+    let lists: Vec<Vec<(u64, u32, u64, &'static str, String)>> = {
+        let mut g = DIAG_TW.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Default::default);
+        let due: Vec<u64> = m.keys().copied().filter(|&k| k <= serial + 1).collect();
+        due.into_iter().filter_map(|k| m.remove(&k)).collect()
+    };
+    let list: Option<Vec<_>> = if lists.is_empty() { None } else { Some(lists.into_iter().flatten().collect()) };
+    if let Some(list) = list {
+        for (addr, size, h, kind, program) in list {
+            CHECKED.fetch_add(1, Relaxed);
+            let mut buf = vec![0u8; size as usize];
+            if !super::safe_read(addr as *const u8, &mut buf) {
+                continue;
+            }
+            // LOCAL DIAG (BAREMETAL_DIAG_BUF_STATS=1): each buffer range the watched programs read, at completion: the
+            // mean of its finite float words and the share of zero words, for the lighting-dip study.
+            if kind == "table srv" && env_set!("BAREMETAL_DIAG_BUF_STATS") {
+                let (mut sum, mut n, mut zeros) = (0f64, 0u64, 0u64);
+                for c in buf.chunks_exact(4) {
+                    let u = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    if u == 0 {
+                        zeros += 1;
+                    }
+                    let v = f32::from_bits(u);
+                    if v.is_finite() && v.abs() < 1e7 {
+                        sum += f64::from(v);
+                        n += 1;
+                    }
+                }
+                let words = (buf.len() / 4).max(1) as f64;
+                let frame = program.rsplit("@frame ").next().unwrap_or("?");
+                eprintln!("DIAG_BUF frame={frame} at={addr:#x} size={size} mean={:.6e} zeros={:.4}", if n > 0 { sum / n as f64 } else { 0.0 }, zeros as f64 / words);
+            }
+            if diag_tw_hash(&buf) != h {
+                CHANGED.fetch_add(1, Relaxed);
+                let gpu = diag_tw_is_writable(addr, u64::from(size));
+                if gpu { CHANGED_GPU.fetch_add(1, Relaxed); } else { CHANGED_CPU.fetch_add(1, Relaxed); }
+                if !gpu {
+                    tracing::warn!(at = format!("{addr:#x}"), size, kind, program, serial,
+                        "DIAG_TITLE_WRITES_CPU: title memory a submission read was changed by the CPU before its work finished");
+                }
+                if SHOWN_HEAD.fetch_add(1, Relaxed) < 24 {
+                    let old = DIAG_TW_HEADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&addr).copied());
+                    let n = buf.len().min(32);
+                    tracing::warn!(at = format!("{addr:#x}"), size, kind, program, gpu_writable = gpu,
+                        old = old.map(|o| format!("{:02x?}", &o[..n])).unwrap_or_default(), new = format!("{:02x?}", &buf[..n]),
+                        "DIAG_TITLE_WRITES_BYTES: a changed range, first bytes at preparation and at completion");
+                }
+                *BY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default)
+                    .entry(format!("{kind} {program}")).or_insert(0) += 1;
+                if SHOWN.fetch_add(1, Relaxed) < 30 {
+                    tracing::warn!(at = format!("{addr:#x}"), size, kind, program, serial,
+                        "DIAG_TITLE_WRITES: title memory a submission read changed before its work finished");
+                }
+            }
+        }
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+        *last = Some(std::time::Instant::now());
+        let mut by: Vec<(String, u64)> = BY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+        by.sort_by(|a, b| b.1.cmp(&a.1));
+        by.truncate(8);
+        tracing::warn!(checked = CHECKED.swap(0, Relaxed), changed = CHANGED.swap(0, Relaxed), top = ?by,
+            changed_gpu_writable = CHANGED_GPU.swap(0, Relaxed), changed_cpu_only = CHANGED_CPU.swap(0, Relaxed),
+            registered = DIAG_TW_REG.load(Relaxed), ranges = DIAG_TW_RANGES.load(Relaxed), calls = DIAG_TW_CALLS.load(Relaxed),
+            last_mark = DIAG_TW_LAST_MARK.load(Relaxed), last_serial = DIAG_TW_LAST_SERIAL.load(Relaxed),
+            "DIAG_TITLE_WRITES: sampled ranges compared at completion since the last line");
+    }
+}
+
+static DIAG_TW_REG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_TW_RANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_TW_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_TW_LAST_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_TW_LAST_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static DIAG_TW_HEADS: std::sync::Mutex<Option<std::collections::HashMap<u64, [u8; 32]>>> = std::sync::Mutex::new(None);
+/// LOCAL DIAG: title ranges some GPU work may write (writable buffer views seen, copy/fill destinations).
+#[allow(clippy::type_complexity)]
+static DIAG_TW_WRITABLE: std::sync::Mutex<Option<(std::collections::HashSet<(u64, u64)>, Vec<(u64, u64)>)>> = std::sync::Mutex::new(None);
+
+fn diag_tw_writable(addr: u64, len: u64) {
+    if addr == 0 || len == 0 {
+        return;
+    }
+    let mut g = DIAG_TW_WRITABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let (set, list) = g.get_or_insert_with(Default::default);
+    if list.len() < 50_000 && set.insert((addr, len)) {
+        list.push((addr, len));
+    }
+}
+
+fn diag_tw_is_writable(addr: u64, len: u64) -> bool {
+    let g = DIAG_TW_WRITABLE.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_some_and(|(_, list)| list.iter().any(|&(a, l)| addr < a.saturating_add(l) && addr.saturating_add(len) > a))
+}
+
+fn diag_tw_cbv_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_TW_CBV_ONLY").is_some())
+}
+
+fn diag_tw_programs() -> Option<&'static Vec<String>> {
+    static F: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::env::var("BAREMETAL_DIAG_TW_PROGRAMS").ok().map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())).as_ref()
+}
+
+// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_EARLY_UPLOADS=1`): title memory GPU copies write that are still queued
+// (destination range, the submission's work mark), to find texture uploads that read that memory before the copy
+// has run (an EARLY upload: stale or empty texels go into the copy).
+pub(crate) fn diag_early_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_EARLY_UPLOADS").is_some())
+}
+
+thread_local! {
+    static DIAG_EARLY_NEXT: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) static DIAG_EARLY_PENDING: std::sync::Mutex<Vec<(u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
 /// `UAV_VIEWS_GPU_WRITTEN` (on unless 0).
 fn uav_views_gpu_written() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| baremetal_core::switches::UAV_VIEWS_GPU_WRITTEN.on())
+}
+
+/// LOCAL DIAG (`BAREMETAL_DIAG_HOST_DEFER_TAGS`): whether rewrites tagged `tag` are held.
+fn diag_defer_tag(tag: &str) -> bool {
+    static TAGS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    match TAGS.get_or_init(|| std::env::var("BAREMETAL_DIAG_HOST_DEFER_TAGS").ok().map(|v| v.split(',').map(|s| s.trim().to_string()).collect())) {
+        None => true,
+        Some(list) => list.iter().any(|t| t == tag),
+    }
+}
+
+/// LOCAL DIAG (`BAREMETAL_DIAG_REMIRROR_LOG=1`): one line a rewrite of the entries showing a key (n = usize::MAX: held).
+fn diag_remirror_log(tag: &str, key: usize, n: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_REMIRROR_LOG").is_some()) {
+        return;
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    if n == usize::MAX {
+        eprintln!("DIAG_REMIRROR t={t:.3} tag={tag} key={key:x} held");
+    } else {
+        eprintln!("DIAG_REMIRROR t={t:.3} tag={tag} key={key:x} n={n}");
+    }
+}
+
+/// LOCAL DIAG (`BAREMETAL_DIAG_STALE=1`): see `NativeHost::diag_stale_scan`.
+#[cfg(target_os = "macos")]
+fn diag_stale_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_STALE").is_some())
+}
+
+/// LOCAL DIAG (`BAREMETAL_DIAG_EAGER_LOG=1`): per second, HEAP_EAGER's mirrors of changed records: made, put off
+/// (the record names what the host has not made yet), failed; with wall time.
+#[cfg(target_os = "macos")]
+fn diag_eager_count(r: &Result<bool, String>) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_EAGER_LOG").is_some()) {
+        return;
+    }
+    static N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    N[match r { Ok(true) => 0, Ok(false) => 1, Err(_) => 2 }].fetch_add(1, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|l| l.elapsed().as_secs() >= 1) {
+        *last = Some(std::time::Instant::now());
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        eprintln!("DIAG_EAGER_N t={t:.3} made={} put_off={} failed={}", N[0].swap(0, Relaxed), N[1].swap(0, Relaxed), N[2].swap(0, Relaxed));
+    }
+}
+
+/// LOCAL DIAG (`BAREMETAL_DIAG_EAGER_FULL=n`): HEAP_EAGER's full pass every n submissions instead of EAGER_FULL.
+#[cfg(target_os = "macos")]
+fn diag_eager_full() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("BAREMETAL_DIAG_EAGER_FULL").ok().and_then(|v| v.parse().ok()).unwrap_or(EAGER_FULL))
+}
+
+/// LOCAL DIAG (`BAREMETAL_DIAG_TYPED_ALL=1`): per second, typed entries promoted by heap-indexing shaders.
+fn diag_typed_count(n: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    N.fetch_add(n as u64, Relaxed);
+    CALLS.fetch_add(1, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|l| l.elapsed().as_secs() >= 1) {
+        *last = Some(std::time::Instant::now());
+        eprintln!("DIAG_TYPED_ALL calls={} promoted={}", CALLS.swap(0, Relaxed), N.swap(0, Relaxed));
+    }
+}
+
+/// LOCAL DIAG: the cause of the entry writes made while it lives (BAREMETAL_DIAG_COPY_DIFF=cause), the one before
+/// put back when it goes.
+#[cfg(target_os = "macos")]
+struct DiagCause(u8);
+#[cfg(target_os = "macos")]
+impl DiagCause {
+    fn set(c: u8) -> Self {
+        Self(baremetal_metal::gfx::set_write_cause(c))
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for DiagCause {
+    fn drop(&mut self) {
+        baremetal_metal::gfx::set_write_cause(self.0);
+    }
+}
+
+/// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_MIRROR_REPEAT=1`): table re-mirrors per frame: total, distinct entries,
+/// repeats of an entry with the same record bytes as earlier in the frame (avoidable) and with a new record (needed).
+fn diag_mirror_repeat(heap: u64, index: usize, record: [u8; 12]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_MIRROR_REPEAT").is_some()) {
+        return;
+    }
+    struct S { frame: u64, seen: HashMap<(u64, usize), [u8; 12]>, n: [u64; 4], frames: u64, last: Option<std::time::Instant> }
+    static STATE: std::sync::Mutex<Option<S>> = std::sync::Mutex::new(None);
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = g.get_or_insert_with(|| S { frame: u64::MAX, seen: HashMap::default(), n: [0; 4], frames: 0, last: None });
+    let frame = crate::frame::current();
+    if frame != st.frame {
+        st.frame = frame;
+        st.seen.clear();
+        st.frames += 1;
+    }
+    st.n[0] += 1;
+    match st.seen.insert((heap, index), record) {
+        None => st.n[1] += 1,
+        Some(old) if old == record => st.n[2] += 1,
+        Some(_) => st.n[3] += 1,
+    }
+    if st.last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10)) {
+        st.last = Some(std::time::Instant::now());
+        let f = st.frames.max(1);
+        tracing::info!(frames = st.frames, per_frame_total = st.n[0] / f, distinct = st.n[1] / f, same_record_repeats = st.n[2] / f,
+            new_record_repeats = st.n[3] / f, "DIAG_MIRROR_REPEAT: table re-mirrors per frame");
+        st.n = [0; 4];
+        st.frames = 0;
+    }
 }

@@ -1,5 +1,5 @@
 //! Allocation transitions shared by descriptor writes and CPU lifetime tests.
-use std::collections::{HashMap, HashSet};
+use baremetal_core::fast_hash::{HashMap, HashSet};
 
 /// Change one entry's allocation. Equal allocations (including changed views of one buffer)
 /// need no count change. The returned last reference must be retained until reconciliation.
@@ -53,7 +53,7 @@ mod tests {
     #[test]
     fn random_writes_match_recount_and_committed_membership() {
         let mut slots = [None; 97];
-        let (mut counts, mut retired, mut in_set) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (mut counts, mut retired, mut in_set) = (HashMap::default(), HashMap::default(), HashSet::default());
         let mut seed = 0x243f6a8885a308d3u64;
         for n in 0..100_000 {
             seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
@@ -63,12 +63,12 @@ mod tests {
             let (_, gone) = replace(&mut counts, slots[index], next.zip(resource.as_ref()));
             if let Some((id, resource)) = gone { retired.insert(id, resource); }
             slots[index] = next;
-            let mut old_bookkeeping = HashMap::new();
+            let mut old_bookkeeping = HashMap::default();
             for id in slots.iter().flatten() { *old_bookkeeping.entry(*id).or_insert(0) += 1; }
             assert_eq!(counts.iter().map(|(&id, (n, _))| (id, *n)).collect::<HashMap<_, _>>(), old_bookkeeping);
             for id in &in_set { assert!(counts.contains_key(id) || retired.contains_key(id)); }
             if n % 37 == 0 || n == 99_999 {
-                let (mut adds, mut removes) = (HashSet::new(), HashSet::new());
+                let (mut adds, mut removes) = (HashSet::default(), HashSet::default());
                 reconcile(&counts, &mut in_set, &retired,
                     |r| { assert!(adds.insert(**r)); }, |r| { assert!(removes.insert(**r)); });
                 assert!(adds.is_disjoint(&removes));
@@ -82,7 +82,7 @@ mod tests {
     fn removed_allocation_is_owned_through_commit_and_readdition_cancels_removal() {
         let resource = Rc::new(7);
         let weak = Rc::downgrade(&resource);
-        let (mut counts, mut retired, mut in_set) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (mut counts, mut retired, mut in_set) = (HashMap::default(), HashMap::default(), HashSet::default());
         replace(&mut counts, None, Some((7, &resource)));
         reconcile(&counts, &mut in_set, &retired, |_| {}, |_| unreachable!());
         drop(resource);

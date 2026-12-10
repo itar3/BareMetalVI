@@ -47,7 +47,7 @@ fn lowered(builder_coherent: bool) -> lower::Lowered {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     lower::lower(&lower::Parts {
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
         volume_uav_range: false,
         native: &native,
         p: &p,

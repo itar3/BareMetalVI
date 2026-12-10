@@ -39,7 +39,8 @@ fn build() -> (Vec<u8>, PathBuf) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let fixtures = root.join("crates/baremetal-recomp/tests/fixtures");
-    for lib in ["kernel32", "xgameruntime"] {
+    // xaudio2_9: the probe also calls XAudio2Create (`guest_audio_refs`, since the lifter of 76bb1217).
+    for lib in ["kernel32", "xgameruntime", "xaudio2_9"] {
         run(Command::new("/opt/homebrew/opt/llvm/bin/llvm-dlltool")
             .args(["-m", "i386:x86-64", "-d"])
             .arg(fixtures.join(format!("{lib}.def")))
@@ -62,7 +63,7 @@ fn build() -> (Vec<u8>, PathBuf) {
         .arg(dir.join("hleprobe.dll"))
         .arg(fixtures.join("hleprobe.c"))
         .arg(format!("-L{}", dir.display()))
-        .args(["-lkernel32", "-lxgameruntime"]));
+        .args(["-lkernel32", "-lxgameruntime", "-lxaudio2_9"]));
     let pe = std::fs::read(dir.join("hleprobe.dll")).unwrap();
 
     let unit = lift_image(&Image::parse(&pe).unwrap()).unwrap();
@@ -97,7 +98,8 @@ fn lifted_code_calls_the_real_hle_on_arm64() {
     let resolver = HleResolver::new(HostPolicy::default());
     let (imports, missing) = arm64::rt_imports(&resolver, &image.info.imports);
     assert!(missing.is_empty(), "not served: {missing:?}");
-    assert_eq!(imports.len(), 12);
+    // kernel32, xgameruntime and XAudio2Create (xaudio2_9).
+    assert_eq!(imports.len(), 13);
 
     let host = Host::load(&dylib, &pe, &imports).expect("load");
     // The loader's TEB (static TLS, last error) is the one `gs:` reads, from here on.
@@ -130,6 +132,10 @@ fn lifted_code_calls_the_real_hle_on_arm64() {
     let mut id = 0u32;
     assert_eq!(call("guest_title_id", &[&raw mut id as u64]), 0);
     assert_eq!(id, baremetal_hle::runtime::title().id);
+
+    // xaudio2_9: XAudio2Create's engine counts its references as COM does (created at 1).
+    let refs = call("guest_audio_refs", &[]);
+    assert_eq!(refs, 2 << 32 | 1 << 16, "AddRef 2, Release 1, Release 0: {refs:#x}");
 
     // Another thread: its own TEB, its own last error, its own id, through the loader's thread start.
     let main_thread = call("guest_thread_id", &[]);

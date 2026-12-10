@@ -995,6 +995,13 @@ fn a_compute_store_into_bgr5a1() {
 #[test]
 fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_split_producers() {
     let Some(m) = backend() else { return };
+    // `HEAP_COPIES` (on by default): a heap address is one of the queue's copy, the queue a
+    // submission names first (`begin_submission`, as the GPU host's `execute` does). Taken before
+    // that, they were the previous test queue's copy, which never got the entries written after its
+    // last submission: the producer read an empty table and wrote nothing (fails since 596ae1a2).
+    let q = m.create_queue().unwrap();
+    m.begin_submission(&q);
+    let run = |m: &Metal, work: &[Dispatch<'_, Metal>]| run_on(m, &q, work);
     let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();
     let a = Arena::new(&m, INDIRECT_ARENA.div_ceil(page_size()));
     let (dst, records, counter) = (a.region.len / 2, N * 4, N * 4 + 256);
@@ -1076,7 +1083,14 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
     run(&m, &chained);
     assert_eq!(m.gate_dispatches() - before, 2, "barrier_before splits indirect gate batches");
     let out: Vec<u32> = a.read(dst, N);
-    assert!(out.iter().enumerate().all(|(i, v)| *v == i as u32 * 3 + 9));
+    let wrong = out.iter().enumerate().filter(|&(i, v)| *v != i as u32 * 3 + 9).count();
+    assert!(
+        wrong == 0,
+        "{wrong} of {N} wrong; first {:?}, last {:?}; the consumer's record {:?}",
+        &out[..4],
+        &out[N - 4..],
+        a.read::<u32>(gen_rec, 3)
+    );
 
     // A direct dispatch interleaved between two indirect dispatches with `barrier_before: false`
     // stays in the same concurrent wave and gates both indirect records in a single gate dispatch.
@@ -1291,3 +1305,4 @@ fn an_upload_target_writes_a_row_band_of_a_bc_mip() {
     assert_eq!(&out[row..3 * row], &band[..], "the band in block rows 1 and 2");
     assert_eq!(&out[3 * row..], &[0x11; 16][..], "block row 3 untouched");
 }
+

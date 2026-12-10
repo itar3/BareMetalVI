@@ -322,6 +322,19 @@ fn stop_gpu_on_signals() {
 #[global_allocator]
 static ALLOC: baremetal_gpu::CountingAlloc = baremetal_gpu::CountingAlloc;
 
+/// `BAREMETAL_TRACE_HEAP`: the host heap's call sites, sampled (`baremetal_core::heap_profile`); with
+/// the switch unset, the system allocator after one flag check. LOCAL DIAG (memory analysis).
+#[cfg(all(target_os = "macos", not(feature = "mimalloc")))]
+#[global_allocator]
+static ALLOC: baremetal_core::heap_profile::Profiler = baremetal_core::heap_profile::Profiler(std::alloc::System);
+
+/// Feature `mimalloc`: the same profiler over mimalloc's per-thread heaps instead of the system's
+/// (as the Windows port larp did, #2100). Only Rust's own blocks move: the title's allocations, Metal
+/// and the system frameworks keep the system heaps.
+#[cfg(all(target_os = "macos", feature = "mimalloc"))]
+#[global_allocator]
+static ALLOC: baremetal_core::heap_profile::Profiler<mimalloc::MiMalloc> = baremetal_core::heap_profile::Profiler(mimalloc::MiMalloc);
+
 /// The project was called victory: a `VICTORY_X` switch still sets `BAREMETAL_X` unless that
 /// is set, so older scripts and notes keep working.
 fn old_switch_names() {
@@ -337,6 +350,7 @@ fn old_switch_names() {
 
 fn main() -> Result<()> {
     old_switch_names();
+    baremetal_core::heap_profile::init();
     baremetal_core::logging::init("info");
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();

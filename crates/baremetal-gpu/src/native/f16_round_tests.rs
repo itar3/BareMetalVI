@@ -56,6 +56,20 @@ fn console_f16(x: u32) -> u32 {
 /// A pool of [`LEN`] bytes shown to the title at [`VA`].
 struct Pool {
     mem: Alias,
+    /// The table it is registered in: released from it before the memory goes, as the runtime
+    /// releases a pool before unmapping it (see `tests::Pool`).
+    table: Option<(std::sync::Arc<crate::native::memory::PoolTable>, PoolInfo)>,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if let Some((table, info)) = self.table.take()
+            && table.knows_pool(info.id)
+        {
+            table.unmapped(VA as usize, LEN);
+            table.pool_released(&info);
+        }
+    }
 }
 
 impl Pool {
@@ -70,7 +84,7 @@ impl Pool {
         let m = t.host.memory();
         m.pool_created(&info);
         m.mapped(VA as usize, LEN, &info, 0);
-        Pool { mem }
+        Pool { mem, table: Some((m, info)) }
     }
 
     fn get(&self, n: usize) -> Vec<u32> {

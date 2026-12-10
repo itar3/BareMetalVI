@@ -513,6 +513,7 @@ impl PresentBackend for Metal {
             let pending = self.begin_present_dependencies(queue, &cb)?;
             let e = Encoding::new(
                 cb.renderCommandEncoderWithDescriptor(&pass)
+                    .map(crate::gfx::rec::RenderEnc::Direct)
                     .ok_or("no render encoder")?,
             );
             for (i, (source, state)) in sources.iter().zip(&states).enumerate() {
@@ -583,6 +584,7 @@ fn copy_frame(
 ) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize)> {
     let (w, h) = (target.width(), target.height());
     let buf = m.dev.newBufferWithLength_options(w * h * 4, MTLResourceOptions::StorageModeShared)?;
+    crate::ledger::track(&*buf, crate::ledger::Site::Present, buf.length() as u64);
     let blit = cb.blitCommandEncoder()?;
     // SAFETY: the whole texture into a buffer of exactly its rows.
     unsafe {
@@ -609,6 +611,7 @@ fn probe_pixels(
         _ => return None,
     };
     let buf = m.dev.newBufferWithLength_options(36, MTLResourceOptions::StorageModeShared)?;
+    crate::ledger::track(&*buf, crate::ledger::Site::Small, buf.length() as u64);
     let blit = cb.blitCommandEncoder()?;
     let (w, h) = (src.width(), src.height());
     for (i, (fy, fx)) in [1, 2, 3].iter().flat_map(|y| [1, 2, 3].map(|x| (*y, x))).enumerate() {

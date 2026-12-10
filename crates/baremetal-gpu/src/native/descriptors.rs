@@ -8,7 +8,7 @@
 //! and resource description.
 
 use crate::descriptor::View;
-use std::collections::HashMap;
+use baremetal_core::fast_hash::HashMap;
 use baremetal_backend::resources::{
     Address, BorderColor, Compare, Filter, Format, SamplerDesc, SamplerReduction, ViewDesc, ViewDim,
 };
@@ -175,6 +175,17 @@ pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -
 
 /// The DXGI formats of textures the native host knows.
 pub fn format(dxgi: u32) -> Option<Format> {
+    // [`format_of`] for every DXGI number below 256, made once: a hot call (~1.9% of the host
+    // thread in a world frame, mostly through `TextureInfo::desc`). The answers depend only on
+    // the number and on a switch read once per process.
+    static TABLE: std::sync::OnceLock<[Option<Format>; 256]> = std::sync::OnceLock::new();
+    match TABLE.get_or_init(|| std::array::from_fn(|i| format_of(i as u32))).get(dxgi as usize) {
+        Some(known) => *known,
+        None => format_of(dxgi),
+    }
+}
+
+fn format_of(dxgi: u32) -> Option<Format> {
     let pc = crate::resource::pc_format(dxgi);
     if baremetal_core::switch_on!(baremetal_core::switches::IMAGE_FORMATS) {
         match pc {
@@ -276,7 +287,7 @@ static UNTYPED: std::sync::Mutex<Option<HashMap<(u64, usize), u32>>> = std::sync
 /// `BAREMETAL_TRACE_FORMATS`: remembers a typed buffer view written as a plain buffer entry.
 pub(super) fn note_untyped(heap: u64, index: usize, view: &View, typed: bool) {
     let mut map = UNTYPED.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let map = map.get_or_insert_with(HashMap::default);
     let typed_view = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER && d[7] == 0 && d[8] & FLAG_RAW == 0 => Some(d[0]),
         View::Unordered(_, _, Some(d)) if d[1] == BUFFER && d[5] == 0 && d[8] & FLAG_RAW == 0 => Some(d[0]),
@@ -800,7 +811,7 @@ mod tests {
         use super::{BUFFER, FLAG_RAW, Res, TEXTURE_2D, stride_word};
         use crate::descriptor::View;
         use baremetal_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-        let resources: std::collections::HashMap<usize, Res<()>> = [(7, Res::Buffer(0x1000, 0x1000)), (9, Res::Texture(()))].into();
+        let resources: baremetal_core::fast_hash::HashMap<usize, Res<()>> = [(7, Res::Buffer(0x1000, 0x1000)), (9, Res::Texture(()))].into_iter().collect();
         let word = |view: View| stride_word(&view, &resources);
         let srv = |format: u32, dimension: u32, stride: u32, flags: u32| {
             let mut d = [0u32; 10];
@@ -957,7 +968,7 @@ mod tests {
                 let mut placed = [0; 16];
                 placed[..10].copy_from_slice(&d);
                 for view in [object, View::Placed(unordered, resource, placed)] {
-                    let Some(Decoded::Image { mips, slices, format, .. }) = decode(&view, &Resources::new()) else { panic!("3D view") };
+                    let Some(Decoded::Image { mips, slices, format, .. }) = decode(&view, &Resources::default()) else { panic!("3D view") };
                     assert_eq!(mips, Some((1, if unordered { 1 } else { 2 })));
                     assert_eq!(slices, None);
                     assert_eq!(format, Some(Format::Rgb10a2Unorm));
@@ -979,7 +990,7 @@ mod tests {
                 let mut placed = [0; 16];
                 placed[..10].copy_from_slice(&d);
                 for view in [object, View::Placed(unordered, resource, placed)] {
-                    let word = stride_word(&view, &HashMap::<usize, Res<()>>::new());
+                    let word = stride_word(&view, &HashMap::<usize, Res<()>>::default());
                     assert_eq!(word, kind);
                     assert_eq!(word & VIEW_STRIDE_BITS, 0);
                 }
@@ -997,7 +1008,7 @@ mod tests {
         resource[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
 
         for view in [View::Shader(7, Some(srv)), View::Placed(false, resource, placed)] {
-            let Some(Decoded::Image { mips, .. }) = decode(&view, &Resources::new()) else {
+            let Some(Decoded::Image { mips, .. }) = decode(&view, &Resources::default()) else {
                 panic!("expected a texture view");
             };
             assert_eq!(mips, Some((2, u32::MAX)));
@@ -1017,7 +1028,7 @@ mod tests {
             (placed[0], placed[1], placed[2], placed[5]) = (28, TEXTURE_2D, mapping, 1);
             let srv: [u32; 10] = placed[..10].try_into().unwrap();
             for view in [View::Shader(7, Some(srv)), View::Placed(false, resource, placed)] {
-                let Some(Decoded::Image { swizzle, .. }) = decode(&view, &Resources::new()) else {
+                let Some(Decoded::Image { swizzle, .. }) = decode(&view, &Resources::default()) else {
                     panic!("expected a texture view");
                 };
                 assert_eq!(swizzle, want, "{mapping:#x}");
@@ -1045,7 +1056,7 @@ mod tests {
             let lods: Vec<f32> = views
                 .iter()
                 .take(if unordered { 1 } else { 2 })
-                .map(|v| match decode(v, &Resources::new()) {
+                .map(|v| match decode(v, &Resources::default()) {
                     Some(Decoded::Image { min_lod, .. }) => min_lod,
                     d => panic!("expected a texture view, got {d:?}"),
                 })
@@ -1063,7 +1074,7 @@ mod tests {
 
     #[test]
     fn default_srv_uses_the_whole_registered_resource() {
-        let resources = Resources::from([(7, Res::Texture(())), (8, Res::Buffer(0x1000, 256))]);
+        let resources = [(7, Res::Texture(())), (8, Res::Buffer(0x1000, 256))].into_iter().collect::<Resources>();
         assert_eq!(
             decode(&View::Shader(7, None), &resources),
             Some(Decoded::Image { resource: 7, dim: None, mips: None, slices: None, format: None, min_lod: 0.0, swizzle: ViewDesc::IDENTITY })
@@ -1140,7 +1151,7 @@ mod tests {
                 let mut placed = [0; 16];
                 placed[..10].copy_from_slice(&words);
                 for view in [object, View::Placed(unordered, resource, placed)] {
-                    let decoded = decode(&view, &Resources::new());
+                    let decoded = decode(&view, &Resources::default());
                     if count == 0 {
                         assert_eq!(decoded, None);
                     } else {
@@ -1180,7 +1191,7 @@ mod tests {
                 let mut placed = [0; 16];
                 placed[..10].copy_from_slice(&words);
                 for view in [object, View::Placed(unordered, resource, placed)] {
-                    assert_eq!(decode(&view, &Resources::new()), None, "dimension {dim}");
+                    assert_eq!(decode(&view, &Resources::default()), None, "dimension {dim}");
                 }
                 // No format named at all keeps the texture's own (`format: None`), which is the
                 // whole resource's format rather than a reinterpretation.
@@ -1188,7 +1199,7 @@ mod tests {
                 placed[..10].copy_from_slice(&words);
                 let object = if unordered { View::Unordered(7, 0, Some(words)) } else { View::Shader(7, Some(words)) };
                 for view in [object, View::Placed(unordered, resource, placed)] {
-                    let Some(Decoded::Image { format, .. }) = decode(&view, &Resources::new()) else {
+                    let Some(Decoded::Image { format, .. }) = decode(&view, &Resources::default()) else {
                         panic!("a view without a format must keep the texture's, dimension {dim}");
                     };
                     assert_eq!(format, None, "dimension {dim}");
@@ -1199,7 +1210,7 @@ mod tests {
 
     #[test]
     fn buffer_views_give_the_console_descriptor_words() {
-        let base = Resources::from([(7, Res::Buffer(0x12_3456_7000, 0x1_0000))]);
+        let base = [(7, Res::Buffer(0x12_3456_7000, 0x1_0000))].into_iter().collect::<Resources>();
         let structured = super::buffer_dword3(false);
         let raw = super::buffer_dword3(true);
         // OOB_SELECT (bits 28-29) tells raw (3) from structured (0); RESOURCE_LEVEL is set.
@@ -1243,7 +1254,7 @@ mod tests {
     #[test]
     fn an_acceleration_structure_view_gives_its_location_as_the_address() {
         // No resource (D3D12 passes null), dimension 11, `Location` in dwords 4-5 (#54).
-        let base = HashMap::<usize, Res<()>>::new();
+        let base = HashMap::<usize, Res<()>>::default();
         let mut srv = [0u32; 10];
         srv[1] = 11;
         srv[4] = 0x8e48_0100;
@@ -1254,7 +1265,7 @@ mod tests {
         srv[5] = 0;
         assert_eq!(buffer_words(&View::Shader(0, Some(srv)), &base), None);
         // A non-null resource is ignored: the address is still `Location`, not the buffer's.
-        let base = Resources::from([(7, Res::Buffer(0x1000_0000, 0x1_0000))]);
+        let base = [(7, Res::Buffer(0x1000_0000, 0x1_0000))].into_iter().collect::<Resources>();
         srv[4] = 0x8e48_0100;
         srv[5] = 0xa;
         assert_eq!(buffer_words(&View::Shader(7, Some(srv)), &base), Some([0x8e48_0100, 0xa, u32::MAX, raw]));
@@ -1265,7 +1276,7 @@ mod tests {
 
     #[test]
     fn buffer_views_decode_to_raw_ranges() {
-        let base = Resources::from([(7, Res::Buffer(0x1000_0000, 0x1_0000))]);
+        let base = [(7, Res::Buffer(0x1000_0000, 0x1_0000))].into_iter().collect::<Resources>();
         // A raw SRV: 16 elements of 4 bytes from element 4.
         let mut srv = [0u32; 10];
         srv[1] = BUFFER;
@@ -1332,7 +1343,7 @@ mod tests {
             let mut words = [0; 27];
             words[6..9].copy_from_slice(&[mode, 3, 3]);
             words[17..21].copy_from_slice(&rgba.map(f32::to_bits));
-            let Some(Decoded::Sampler { desc, .. }) = decode(&View::ConsoleSampler(words), &Resources::new()) else {
+            let Some(Decoded::Sampler { desc, .. }) = decode(&View::ConsoleSampler(words), &Resources::default()) else {
                 panic!("expected a sampler");
             };
             desc
@@ -1360,7 +1371,7 @@ mod tests {
         let sampler = |min| {
             let mut words = [0; 27];
             words[2] = min;
-            let Some(Decoded::Sampler { desc, .. }) = decode(&View::ConsoleSampler(words), &Resources::new())
+            let Some(Decoded::Sampler { desc, .. }) = decode(&View::ConsoleSampler(words), &Resources::default())
             else {
                 panic!("expected a sampler");
             };
@@ -1379,7 +1390,7 @@ mod tests {
         w[1] = 1; // bilinear magnification
         w[3] = 2; // linear mips
         w[6..9].copy_from_slice(&[1, 2, 3]);
-        let Some(Decoded::Sampler { desc, .. }) = decode(&View::ConsoleSampler(w), &Resources::new())
+        let Some(Decoded::Sampler { desc, .. }) = decode(&View::ConsoleSampler(w), &Resources::default())
         else {
             panic!("not a sampler");
         };
@@ -1393,7 +1404,7 @@ mod tests {
 
     #[test]
     fn typed_and_structured_buffer_views_carry_texture_buffer_formats() {
-        let resources = Resources::from([(8, Res::Buffer(0x1000, 4096))]);
+        let resources = [(8, Res::Buffer(0x1000, 4096))].into_iter().collect::<Resources>();
         let srv = |fmt, stride, flags| {
             let mut d = [0u32; 10];
             (d[0], d[1], d[6], d[7], d[8]) = (fmt, BUFFER, 8, stride, flags);
@@ -1445,7 +1456,7 @@ mod tests {
         let mut cube = [0u32; 10];
         (cube[0], cube[1], cube[4], cube[5], cube[6]) = (28, TEXTURE_CUBE, 1, 3, 2.5f32.to_bits());
         assert_eq!(
-            decode(&View::Shader(7, Some(cube)), &Resources::new()),
+            decode(&View::Shader(7, Some(cube)), &Resources::default()),
             Some(Decoded::Image {
                 resource: 7,
                 dim: Some(ViewDim::Cube),
@@ -1461,7 +1472,7 @@ mod tests {
         (cube_arr[0], cube_arr[1], cube_arr[4], cube_arr[5], cube_arr[6], cube_arr[7], cube_arr[8]) =
             (28, TEXTURE_CUBE_ARRAY, 2, u32::MAX, 6, 2, 3.0f32.to_bits());
         assert_eq!(
-            decode(&View::Shader(7, Some(cube_arr)), &Resources::new()),
+            decode(&View::Shader(7, Some(cube_arr)), &Resources::default()),
             Some(Decoded::Image {
                 resource: 7,
                 dim: Some(ViewDim::CubeArray),
@@ -1473,12 +1484,12 @@ mod tests {
             })
         );
         cube_arr[7] = 0;
-        assert_eq!(decode(&View::Shader(7, Some(cube_arr)), &Resources::new()), None);
+        assert_eq!(decode(&View::Shader(7, Some(cube_arr)), &Resources::default()), None);
 
         let mut srv1d = [0u32; 10];
         (srv1d[0], srv1d[1], srv1d[4], srv1d[5], srv1d[6]) = (28, TEXTURE_1D, 1, 2, 2.0f32.to_bits());
         assert_eq!(
-            decode(&View::Shader(7, Some(srv1d)), &Resources::new()),
+            decode(&View::Shader(7, Some(srv1d)), &Resources::default()),
             Some(Decoded::Image {
                 resource: 7,
                 dim: Some(ViewDim::D2),
@@ -1494,7 +1505,7 @@ mod tests {
         (srv1d_arr[0], srv1d_arr[1], srv1d_arr[4], srv1d_arr[5], srv1d_arr[6], srv1d_arr[7]) =
             (28, TEXTURE_1D_ARRAY, 0, 1, 2, 3);
         assert_eq!(
-            decode(&View::Shader(7, Some(srv1d_arr)), &Resources::new()),
+            decode(&View::Shader(7, Some(srv1d_arr)), &Resources::default()),
             Some(Decoded::Image {
                 resource: 7,
                 dim: Some(ViewDim::D2Array),
@@ -1509,7 +1520,7 @@ mod tests {
         let mut uav3d = [0u32; 10];
         (uav3d[0], uav3d[1], uav3d[2], uav3d[4]) = (28, TEXTURE_3D, 2, u32::MAX);
         assert_eq!(
-            decode(&View::Unordered(7, 0, Some(uav3d)), &Resources::new()),
+            decode(&View::Unordered(7, 0, Some(uav3d)), &Resources::default()),
             Some(Decoded::Image {
                 resource: 7,
                 dim: Some(ViewDim::D3),
@@ -1536,7 +1547,7 @@ mod tests {
         w[7..11].copy_from_slice(&[1.0f32; 4].map(f32::to_bits));
         w[11] = 0.25f32.to_bits();
         w[12] = 8.0f32.to_bits();
-        let Some(Decoded::Sampler { desc, lod_bias }) = decode(&View::Sampler(w), &Resources::new())
+        let Some(Decoded::Sampler { desc, lod_bias }) = decode(&View::Sampler(w), &Resources::default())
         else {
             panic!("expected a decoded D3D12 sampler");
         };
@@ -1550,7 +1561,7 @@ mod tests {
         // D3D12_FILTER_ANISOTROPIC = 0x55 with MaxAnisotropy = 8.
         w[0] = 0x55;
         w[5] = 8;
-        let Some(Decoded::Sampler { desc: aniso, .. }) = decode(&View::Sampler(w), &Resources::new())
+        let Some(Decoded::Sampler { desc: aniso, .. }) = decode(&View::Sampler(w), &Resources::default())
         else {
             panic!("expected anisotropic D3D12 sampler");
         };

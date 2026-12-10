@@ -181,7 +181,7 @@ fn pass_image(stage: AmbientStage, image: &Texture) -> Result<RawTexture, String
 impl Metal {
     pub(super) fn encode_ambient(
         &self,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        cb: &super::rec::Cb,
         pass: &AmbientPass<Rc<Texture>>,
         order: Option<&Order<'_>>,
     ) -> Result<(), String> {

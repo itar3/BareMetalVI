@@ -200,6 +200,76 @@ pub(crate) fn log() {
     tracing::info!("frame waits: {waits}, {at_once} of them ended at once; presents sharing a flip tick: {shared}");
 }
 
+/// LOCAL DIAG (not for commit): each presented frame's token and the work mark taken when the host
+/// had committed everything before its present (`note_flip_mark`, posted in order after it).
+static FLIP_MARKS: Mutex<std::collections::BTreeMap<u64, (u64, Instant)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// LOCAL DIAG: records `token`'s mark (on the host thread, after the frame's submissions).
+pub(crate) fn note_flip_mark(token: u64, mark: u64) {
+    let mut m = FLIP_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    m.insert(token, (mark, Instant::now()));
+    while m.len() > 64 {
+        let first = *m.keys().next().expect("non-empty");
+        m.remove(&first);
+    }
+}
+
+/// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_PRESENT_WAIT_PREV=1`): the present of frame `token` waits
+/// (at most 2 s) until the previous presented frame's work has all finished on the GPU, as the
+/// console's flip queue holds the title. Counts logged every 5 s.
+pub(crate) fn diag_present_wait_prev(token: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static PREV: Mutex<Option<u64>> = Mutex::new(None);
+    static PRESENTS: AtomicU64 = AtomicU64::new(0);
+    static WAITED: AtomicU64 = AtomicU64::new(0);
+    static WAITED_US: AtomicU64 = AtomicU64::new(0);
+    static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let prev = PREV.lock().unwrap_or_else(|e| e.into_inner()).replace(token);
+    PRESENTS.fetch_add(1, Relaxed);
+    if let Some(prev) = prev {
+        let start = Instant::now();
+        let mut waited = false;
+        loop {
+            if flip_done(prev) == Some(true) {
+                break;
+            }
+            if start.elapsed() >= Duration::from_secs(2) {
+                TIMEOUTS.fetch_add(1, Relaxed);
+                break;
+            }
+            waited = true;
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        if waited {
+            WAITED.fetch_add(1, Relaxed);
+        }
+        WAITED_US.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+        *last = Some(Instant::now());
+        tracing::warn!(
+            presents = PRESENTS.swap(0, Relaxed), waited = WAITED.swap(0, Relaxed),
+            waited_ms = WAITED_US.swap(0, Relaxed) / 1000, timeouts = TIMEOUTS.swap(0, Relaxed),
+            "DIAG_PRESENT_WAIT_PREV: presents that waited for the previous frame to finish on the GPU"
+        );
+    }
+}
+
+/// LOCAL DIAG: whether frame `token`'s work has all finished on the GPU: `Some(false)` while not,
+/// `None` when its present has not been processed yet and no later one has.
+fn flip_done(token: u64) -> Option<bool> {
+    let m = FLIP_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    match m.get(&token) {
+        Some(&(mark, since)) => Some(baremetal_metal::gfx::frame_done(mark) || since.elapsed() > Duration::from_secs(2)),
+        // Older than the marks kept, or a later frame processed: over.
+        None if m.keys().next().is_some_and(|&first| token < first) => Some(true),
+        None if m.keys().next_back().is_some_and(|&last| token < last) => Some(true),
+        None => None,
+    }
+}
+
 /// Device method (`GetFrameStatistics`): for the frame `token`, one 0x38-byte record per kind
 /// asked for in `kinds` (0x10000 flip, 0x1000 vblank, 0x100), `count` in as the room and out as
 /// the number written; the record's type is at +0, a "dropped" byte at +8, the token at +0x10
@@ -223,6 +293,52 @@ pub(crate) extern "system" fn statistics(
     let now = EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1;
     // SAFETY: the title passes its count and room for that many records.
     let room = unsafe { count.read() } as usize;
+    // LOCAL DIAG (not for commit, BAREMETAL_DIAG_FLIP_AFTER_GPU=1): the fix test: a frame's flip is
+    // reported once its work has finished on the GPU, as the console's flip follows the frame.
+    let done = flip_done(token);
+    if std::env::var_os("BAREMETAL_DIAG_FLIP_AFTER_GPU").is_some() && done != Some(true) {
+        // SAFETY: the title passes its count.
+        unsafe { count.write(0) };
+        static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = HELD.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(held = n, "DIAG_FLIP_AFTER_GPU: statistics asked before the frame finished on the GPU, answered none so far");
+        }
+        return S_OK;
+    }
+    // LOCAL DIAG (not for commit, BAREMETAL_DIAG_FRAME_LAG=1): which frames the title asks about,
+    // against the newest token handed out, how often, for which kinds; and how often the frame
+    // asked about had not finished on the GPU yet (answered "flipped" all the same).
+    if std::env::var_os("BAREMETAL_DIAG_FRAME_LAG").is_some() {
+        static EARLY: std::sync::Mutex<(u64, u64, u64, Option<Instant>)> = std::sync::Mutex::new((0, 0, 0, None));
+        let mut e = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+        e.0 += 1;
+        match done {
+            Some(false) => e.1 += 1,
+            None => e.2 += 1,
+            Some(true) => {}
+        }
+        if e.3.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            tracing::info!(asked = e.0, not_finished_on_gpu = e.1, not_presented_yet = e.2, "frame statistics answered \"flipped\" since the last line");
+            *e = (0, 0, 0, Some(Instant::now()));
+        }
+    }
+    if std::env::var_os("BAREMETAL_DIAG_FRAME_LAG").is_some() {
+        static SEEN: std::sync::Mutex<(std::collections::BTreeMap<i64, u64>, u64, Option<Instant>, u32)> =
+            std::sync::Mutex::new((std::collections::BTreeMap::new(), 0, None, 0));
+        let newest = FRAME.load(Ordering::Relaxed) as i64;
+        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        *g.0.entry(token as i64 - newest).or_insert(0) += 1;
+        g.1 += 1;
+        g.3 |= kinds;
+        if g.2.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            tracing::info!(calls = g.1, kinds = format!("{:#x}", g.3), room, "frame statistics asked since the last line, by token minus the newest token: {:?}", g.0);
+            g.0.clear();
+            g.1 = 0;
+            g.3 = 0;
+            g.2 = Some(Instant::now());
+        }
+    }
     let mut written = 0;
     for kind in [0x10000u32, 0x1000, 0x100] {
         if kinds & kind == 0 || written == room {

@@ -21,7 +21,7 @@
 //! The approach of pool windows, and the measurement that one buffer over a pool wires all of it,
 //! come from the GPL-3.0 fork Deya012/gta6-native-macos-metal-rust (`windows.rs`, #79 there).
 
-use std::collections::HashMap;
+use baremetal_core::fast_hash::HashMap;
 
 /// Bytes of a window unless `BAREMETAL_POOL_WINDOW_MIB` says otherwise: at most 250 windows over a
 /// Series S title's 7.8 GiB, under the page table's 255 view pairs (`addr::PAIRS`).
@@ -39,6 +39,16 @@ pub fn on() -> bool {
     })
 }
 
+/// `BAREMETAL_POOL_WINDOWS_TEXTURES_OUT=1` (with windows): windows that hold only textures are left
+/// out of the page table ([`Live::exclude`]): the GPU samples a texture through its host copy, never
+/// through these bytes, so their pages need not be resident for it. Their pages show a trap page
+/// instead of the pool, so a GPU write there is seen ([`Live::trap_hit`]) and the pool's windows go
+/// back in.
+pub fn textures_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && baremetal_core::env_on("BAREMETAL_POOL_WINDOWS_TEXTURES_OUT"))
+}
+
 /// `BAREMETAL_POOL_WINDOWS_ALL_LIVE=1`: every mapped window is in the page table, live or not.
 /// The GPU may write title memory by address before the CPU touches it (the intro video's frames
 /// are decoded so): a window the table leaves out maps to the null page, which drops those writes.
@@ -47,15 +57,16 @@ pub fn all_live() -> bool {
     *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_POOL_WINDOWS_ALL_LIVE"))
 }
 
-/// The window size in use: [`WINDOW`], or `BAREMETAL_POOL_WINDOW_MIB=<n>` (a power of two from 4
-/// to 1024). A multiple of the title's 64 KiB page and of the host's 16 KiB page.
+/// The window size in use: [`WINDOW`], or `BAREMETAL_POOL_WINDOW_MIB=<n>` (a power of two from 1
+/// to 1024). A multiple of the title's 64 KiB page and of the host's 16 KiB page. 1 MiB windows
+/// over a Series S title's 7.8 GiB need about 7,800 view pairs ([`super::addr::PAIRS`]).
 pub fn window() -> u64 {
     static W: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *W.get_or_init(|| {
         std::env::var("BAREMETAL_POOL_WINDOW_MIB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|n| n.is_power_of_two() && (4..=1024).contains(n))
+            .filter(|n| n.is_power_of_two() && (1..=1024).contains(n))
             .map_or(WINDOW, |n| n << 20)
     })
 }
@@ -88,6 +99,14 @@ pub struct Live {
     pools: HashMap<usize, Vec<bool>>,
     /// Changes whenever a window becomes live or a pool goes: what a page table was built for.
     pub version: u64,
+    /// Windows GPU work named (a buffer view, a root view, a span over them): never left out.
+    named: std::collections::HashSet<(usize, u64)>,
+    /// Windows left out of the page table ([`textures_out`]).
+    excluded: std::collections::HashSet<(usize, u64)>,
+    /// Pools whose trap page the GPU wrote: none of their windows is left out again.
+    trapped: std::collections::HashSet<usize>,
+    /// Changes whenever `excluded` does: what a page table was built for.
+    pub excluded_version: u64,
 }
 
 impl Live {
@@ -114,6 +133,81 @@ impl Live {
         if self.pools.remove(&pool).is_some() {
             self.version += 1;
         }
+        self.named.retain(|&(p, _)| p != pool);
+        self.trapped.remove(&pool);
+        let before = self.excluded.len();
+        self.excluded.retain(|&(p, _)| p != pool);
+        if self.excluded.len() != before {
+            self.excluded_version += 1;
+        }
+    }
+
+    /// GPU work named window `w` of pool `pool`: it is live, and never left out again. Whether it
+    /// was left out until now (the page table must show it before that work runs).
+    pub fn mark_named(&mut self, pool: usize, len: u64, w: u64) -> bool {
+        self.mark(pool, len, w);
+        self.name(pool, w)
+    }
+
+    /// [`Self::mark_named`] without marking the window live (a span over it: its own buffer).
+    pub fn name(&mut self, pool: usize, w: u64) -> bool {
+        if !self.named.insert((pool, w)) {
+            return false;
+        }
+        let was = self.excluded.remove(&(pool, w));
+        if was {
+            self.excluded_version += 1;
+        }
+        was
+    }
+
+    /// Whether window `w` of pool `pool` is left out of the page table.
+    pub fn is_excluded(&self, pool: usize, w: u64) -> bool {
+        self.excluded.contains(&(pool, w))
+    }
+
+    /// Leaves out the windows of `want` from now on, less those GPU work named and those of
+    /// trapped pools; the others go back in. Returns the windows newly left out.
+    pub fn exclude(&mut self, want: std::collections::HashSet<(usize, u64)>) -> Vec<(usize, u64)> {
+        let want: std::collections::HashSet<(usize, u64)> =
+            want.into_iter().filter(|k| !self.named.contains(k) && !self.trapped.contains(&k.0)).collect();
+        if want == self.excluded {
+            return Vec::new();
+        }
+        let mut added: Vec<(usize, u64)> = want.difference(&self.excluded).copied().collect();
+        added.sort_unstable();
+        self.excluded = want;
+        self.excluded_version += 1;
+        added
+    }
+
+    /// Windows `back` go back into the page table (memory written there since they were left out).
+    /// Whether any was out.
+    pub fn include(&mut self, back: &[(usize, u64)]) -> bool {
+        let before = self.excluded.len();
+        for k in back {
+            self.excluded.remove(k);
+        }
+        let changed = self.excluded.len() != before;
+        if changed {
+            self.excluded_version += 1;
+        }
+        changed
+    }
+
+    /// The GPU wrote pool `pool`'s trap page: its windows go back in and stay in.
+    pub fn trap_hit(&mut self, pool: usize) {
+        self.trapped.insert(pool);
+        let before = self.excluded.len();
+        self.excluded.retain(|&(p, _)| p != pool);
+        if self.excluded.len() != before {
+            self.excluded_version += 1;
+        }
+    }
+
+    /// Windows left out now, and bytes.
+    pub fn excluded_count(&self) -> usize {
+        self.excluded.len()
     }
 
     /// Live windows over every pool.

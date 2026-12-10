@@ -383,6 +383,10 @@ pub trait ResourceBackend: ComputeBackend {
     /// Entry `index` names nothing any more: it reads as one never written, and what it kept
     /// alive and resident is let go.
     fn clear_entry(&self, heap: &Self::Heap, index: usize);
+    /// Item 2 phase 3a: the host's view-address table of `heap` (32-byte entries, `entries` of
+    /// them; null: none), which the backend may read to order work on what its buffer views cover
+    /// when some views have no entry of their own. The table lives as long as the heap.
+    fn set_view_addresses(&self, _heap: &Self::Heap, _table: *const u8, _entries: usize) {}
     /// Reconciles any pending retired allocations on `heap` now (without waiting for the heap to
     /// be bound in another submission), so cleared entries can be released once in-flight work
     /// completes.
@@ -399,6 +403,18 @@ pub trait ResourceBackend: ComputeBackend {
     }
 
     fn create_texture(&self, desc: &TextureDesc) -> Result<Self::Texture, String>;
+    /// The bytes and alignment a texture of `desc` takes in a shared block
+    /// ([`Self::create_texture_group`]). `None`: this backend does not share memory.
+    fn texture_size_and_align(&self, _desc: &TextureDesc) -> Option<(u64, u64)> {
+        None
+    }
+    /// Textures sharing one block of `size` bytes, each at its offset, as the title's render
+    /// targets share title memory: a place of it holds different targets at different times, never
+    /// two at once. Work on them is ordered as on one resource. Without shared memory, each is made
+    /// on its own (the default).
+    fn create_texture_group(&self, items: &[(TextureDesc, u64)], _size: u64) -> Result<Vec<Self::Texture>, String> {
+        items.iter().map(|(d, _)| self.create_texture(d)).collect()
+    }
     /// The memory the backend gave `tex` (0 where it cannot tell), for diagnostics.
     fn texture_bytes(&self, _tex: &Self::Texture) -> u64 {
         0

@@ -268,8 +268,11 @@ impl ResourceBackend for Recording {
     ) -> Result<usize, String> {
         unreachable!()
     }
+    /// No texture over title memory here: 0 makes `BAREMETAL_NATIVE_TEXTURE_ALIAS` (on in the play
+    /// configuration) decline and take the copy path (`Title::alias_sampled`), which these tests
+    /// check. Unreachable before, it failed 14 of them under the play configuration (9 Dec).
     fn linear_alignment(&self, _: Format) -> usize {
-        unreachable!()
+        0
     }
     fn upload_texture(&self, t: &usize, mip: usize, slice: usize, texels: &[u8], _: usize, _: usize) {
         self.uploads.borrow_mut().push((*t, mip, slice, texels.iter().all(|&b| b == 0)));
@@ -963,6 +966,96 @@ fn world_mix_mirror_benchmark() {
         median * 1e6 / (TABLES * 8) as f64, TABLES * 8, changed / frames as u64, h.quick_mirrored.get(), h.backend.replays.get(),
     );
     }
+}
+
+/// `BAREMETAL_TABLE_CLEAN_RANGES`: in one preparation, a table overlapping one already read reads
+/// only the entries no earlier table read. Tables without a binding check 16 entries: A at 16
+/// reads 16-31, then B at 8 (8-23) reads 8-15. A record the title rewrote in between with a plain
+/// store (no device call) is taken up where B reads and, with the ranges, not in 16-23, which A
+/// read in this preparation (as for a whole table found clean: from the next submission on);
+/// without them B reads all of 8-23 again.
+#[test]
+fn an_overlapping_table_reads_only_entries_no_earlier_table_read_with_clean_ranges() {
+    for ranges in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        h.clean_tables = table_clean::CleanTables::with_ranges(ranges);
+        let records = [0u32; 8 * 32];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 32).unwrap();
+        for i in 0..32 {
+            crate::descriptor::record(start + i * 32, crate::descriptor::View::Constant(0, 256));
+        }
+        let stamp = |i: usize| heap.mirrored.borrow().get(&i).map(|s| s.record);
+        let _tables = h.clean_tables.begin(true);
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 16))], None);
+        let (was10, was20) = (stamp(10), stamp(20));
+        assert!(was10.is_none() && was20.is_some(), "A read 16-31 only");
+        crate::descriptor::record(start + 10 * 32, crate::descriptor::View::Constant(0, 512));
+        crate::descriptor::record(start + 20 * 32, crate::descriptor::View::Constant(0, 512));
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 8))], None);
+        assert!(stamp(10).is_some(), "ranges {ranges}: B read 8-15");
+        if ranges {
+            assert_eq!(stamp(20), was20, "ranges: 16-23 were read by A in this preparation");
+        } else {
+            assert_ne!(stamp(20), was20, "no ranges: B reads all of 8-23 again");
+        }
+        // A new preparation reads them all again.
+        drop(_tables);
+        let _next = h.clean_tables.begin(true);
+        h.remirror_tables(&[Some(Root::Table(heap.clone(), 8))], None);
+        assert_ne!(stamp(20), was20, "ranges {ranges}: the next submission takes up entry 20");
+    }
+}
+
+/// `SideViews`: a set bit reads once, an entry never set reads clear, and one past the bits always
+/// may hold a side view.
+#[test]
+fn side_view_bits_are_taken_once_and_past_the_heap_always_held() {
+    let bits = super::super::list::SideViews::new(100);
+    assert!(!bits.take(5));
+    bits.set(5);
+    bits.set(64);
+    assert!(bits.take(5) && !bits.take(5), "taken once");
+    assert!(bits.take(64) && !bits.take(63));
+    assert!(bits.take(128) && bits.take(1 << 20), "past the bits: may hold one");
+    bits.set(1 << 20); // past the bits: nothing to set, and no panic
+}
+
+/// `BAREMETAL_SIDE_VIEW_BITS=1`: an entry that holds side views (set through the insert sites'
+/// bit) still has them all cleared by `forget_views`; one that never held one is skipped, and
+/// `verify` finds nothing to count for either.
+#[test]
+fn forget_views_with_side_view_bits_clears_what_an_entry_holds() {
+    use super::SideBits;
+    for mode in [SideBits::On, SideBits::Verify] {
+        super::SIDE_BITS_FORCED.with(|m| m.set(Some(mode)));
+        let h = NativeHost::new(Recording::default());
+        let records = [0u32; 8 * 16];
+        let heap = h.heap(HeapKind::Resource, records.as_ptr() as u64, 16).unwrap();
+        heap.twin_uavs.borrow_mut().insert(3, 77);
+        heap.depth_srvs.borrow_mut().insert(3, 78);
+        heap.side_views.set(3);
+        heap.unmapped.borrow_mut().insert(9, (0x1000, 64));
+        heap.side_views.set(9);
+        NativeHost::<Recording>::forget_views(&heap, 3);
+        NativeHost::<Recording>::forget_views(&heap, 9);
+        NativeHost::<Recording>::forget_views(&heap, 5);
+        assert!(!heap.twin_uavs.borrow().contains_key(&3) && !heap.depth_srvs.borrow().contains_key(&3), "{mode:?}");
+        assert!(!heap.unmapped.borrow().contains_key(&9), "{mode:?}");
+        super::SIDE_BITS_FORCED.with(|m| m.set(None));
+    }
+}
+
+/// `BAREMETAL_SIDE_VIEW_BITS=verify`: an insert that sets no bit is caught (a test panics).
+#[test]
+#[should_panic(expected = "holds a side view its bit does not show")]
+fn side_view_bits_verify_catches_an_insert_that_sets_no_bit() {
+    super::SIDE_BITS_FORCED.with(|m| m.set(Some(super::SideBits::Verify)));
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 8 * 16];
+    let heap = h.heap(HeapKind::Resource, records.as_ptr() as u64, 16).unwrap();
+    heap.twin_srvs.borrow_mut().insert(4, 5);
+    NativeHost::<Recording>::forget_views(&heap, 4);
 }
 
 /// Stable bound tables between draws, with a first scan at each submission boundary.
@@ -2102,6 +2195,8 @@ fn a_span_goes_by_its_mark_or_without_one_by_the_count() {
 /// this table, and a later mirrored descriptor write must update it in place.
 #[test]
 fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
+    // The descriptor words: without the own-view mark of `BAREMETAL_CBV_FROM_MEMORY` (word 4).
+    super::CBV_MARKS_FORCED.with(|m| m.set(Some(false)));
     let h = NativeHost::new(Recording::default());
     let records = [0u32; 16];
     let start = records.as_ptr() as u64;
@@ -2147,10 +2242,90 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     assert_eq!(&words()[8..], [0; 8]);
 }
 
+/// Item 2 phase 2 (`BAREMETAL_CBV_FROM_MEMORY`): a constant buffer one pool mapping holds is
+/// mirrored with no view of its own (its entry null, nothing followed across remaps: shaders read
+/// it through its view-address words and the title memory page table) and those words unmarked; one
+/// across two mappings keeps its own view, word 4 of its words marked (`own_view_mark`); a second
+/// mirror of the first is current.
+#[test]
+fn a_constant_buffer_one_mapping_holds_gets_no_view_with_cbv_from_memory() {
+    super::CBV_MARKS_FORCED.with(|m| m.set(Some(true)));
+    let h = NativeHost::new(Recording::default());
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 4 * 65536, memory_entry: None };
+    // Two title pages, adjacent at 0x23_0000_0000 but apart in the pool: two mappings.
+    h.memory.mapped(0x23_0000_0000, 65536, &pool, 0);
+    h.memory.mapped(0x23_0001_0000, 65536, &pool, 2 * 65536);
+    let records = [0u32; 16];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    let mut p = Prep {
+        root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
+        index: None, blit: vec![], indirect: None, count: None, heap: None,
+        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+    };
+    h.view_address_args(Some(&heap), &mut p).unwrap();
+    let table = heap.addresses.borrow().as_ref().unwrap().clone();
+    // SAFETY: the table owns two 32-byte entries and no backend work reads or writes it.
+    let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 16).to_vec() };
+    crate::descriptor::record(start, crate::descriptor::View::Constant(0x23_0000_1000, 256));
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(0x23_0000_FF00, 512));
+    assert!(h.mirror(start).unwrap(), "A mirrored");
+    // B's own view is made as before (across two mappings); what that path makes is its own test's.
+    let _ = h.mirror(start + 32);
+    assert_eq!(heap.heap.borrow().get(&0), Some(&(0, 0)), "A: no view of its own");
+    assert!(!heap.title_views.borrow().contains_key(&0), "A: nothing followed across remaps");
+    assert_eq!(words()[..5], [0x0000_1000, 0x23 | 16 << 16, 16, 0x0002_403C, 0], "A: address, stride 16, 16 records, unmarked");
+    assert_eq!(words()[12], 1, "B: across two mappings, its own view (word 4 marked)");
+    assert!(h.mirror(start).unwrap(), "A again: current");
+    assert_eq!(heap.heap.borrow().get(&0), Some(&(0, 0)), "A again: still no view");
+    super::CBV_MARKS_FORCED.with(|m| m.set(None));
+    drop(records);
+}
+
+/// Item 2 phase 3a (`BAREMETAL_CBV_FROM_MEMORY`): a read-only raw buffer view one mapping holds
+/// gets no view of its own (entry null) and unmarked view-address words; a writable view of the
+/// same buffer keeps its view (shaders write through it) and is marked in word 4.
+#[test]
+fn a_read_only_buffer_view_gets_no_view_and_a_writable_one_keeps_it_with_cbv_from_memory() {
+    super::CBV_MARKS_FORCED.with(|m| m.set(Some(true)));
+    let h = NativeHost::new(Recording::default());
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 65536, memory_entry: None };
+    h.memory.mapped(0x23_0000_0000, 65536, &pool, 0);
+    let key = 0x57D_0021usize;
+    h.register_buffer(key, 0x23_0000_1000, 256);
+    let records = [0u32; 16];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    let mut p = Prep {
+        root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
+        index: None, blit: vec![], indirect: None, count: None, heap: None,
+        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+    };
+    h.view_address_args(Some(&heap), &mut p).unwrap();
+    let table = heap.addresses.borrow().as_ref().unwrap().clone();
+    // SAFETY: the table owns two 32-byte entries and no backend work reads or writes it.
+    let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 16).to_vec() };
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[6], srv[8]) = (39, 1, 64, 1);
+    let mut uav = [0u32; 10];
+    (uav[1], uav[4], uav[8]) = (1, 64, 1);
+    crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &uav, start + 32);
+    assert!(h.mirror(start).unwrap() && h.mirror(start + 32).unwrap());
+    assert_eq!(heap.heap.borrow().get(&0), Some(&(0, 0)), "the SRV: no view of its own");
+    assert_eq!(words()[4], 0, "the SRV: one mapping holds it, read-only: unmarked");
+    assert!(heap.heap.borrow().get(&1).is_some_and(|&(p, n)| p != 0 && n == 256), "the UAV keeps its view");
+    assert_eq!(words()[12], 1, "the UAV: marked (its own view)");
+    super::CBV_MARKS_FORCED.with(|m| m.set(None));
+    drop(records);
+}
+
 /// A ray-tracing structure SRV (dimension 11, null resource) gets its `Location` in the view
 /// address table (#54); a null `Location` reads all 0.
 #[test]
 fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
+    // The descriptor words: without the own-view mark of `BAREMETAL_CBV_FROM_MEMORY` (word 4).
+    super::CBV_MARKS_FORCED.with(|m| m.set(Some(false)));
     let h = NativeHost::new(Recording::default());
     let records = [0u32; 8];
     let start = records.as_ptr() as u64;
@@ -2180,6 +2355,8 @@ fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
 /// Preparing the address table walks even entries outside the dispatch's bound root tables.
 #[test]
 fn view_addresses_never_dereference_native_resource_keys() {
+    // The descriptor words: without the own-view mark of `BAREMETAL_CBV_FROM_MEMORY` (word 4).
+    super::CBV_MARKS_FORCED.with(|m| m.set(Some(false)));
     use crate::descriptor::View;
     let h = NativeHost::new(Recording::default());
     let records = [0u32; 8];
@@ -2796,6 +2973,8 @@ fn fresh_copies_invalidate_after_release_registration_remap_and_span_refresh() {
 
 #[test]
 fn trimmed_view_clamps_at_the_same_title_mip_on_cache_hits_and_remirrors() {
+    // Copies that keep every level: `BAREMETAL_TEXTURE_SAMPLED_LEVELS` (play) trims them (its own tests).
+    let _all_levels = crate::native::shaders::sampled_levels_off();
     use crate::descriptor::View;
     let mut h = NativeHost::new(Recording::default());
     h.cache_mirrors = true;
@@ -3060,6 +3239,8 @@ fn batch_check_detects_a_plain_rewrite_between_overlapping_tables() {
     use crate::descriptor::{View, record};
     let mut host = NativeHost::new(Recording::default());
     host.descriptor_batch = descriptor_batch::Mode::Check;
+    // Clean ranges would skip the overlap the rewrite is in: this test is about whole-table reads.
+    host.clean_tables = table_clean::CleanTables::with_ranges(false);
     let mut slots = [0u32; 8 * 32];
     let heap = constant_views(&host, &mut slots);
     let mut list = NativeList::default();
@@ -3630,11 +3811,16 @@ fn entries_past_the_shaders_bound_are_counted_with_what_else_needs_them() {
 }
 
 /// A table skipped as clean is still needed by its draw (#15): an entry it covers, attempted past
-/// another table's bound in the same submission, is not counted as saved.
+/// another table's bound in the same submission, is not counted as saved. Whole tables: A reads its
+/// table again, entry 13 too (11 attempts). With clean ranges (`BAREMETAL_TABLE_CLEAN_RANGES`, the
+/// contact's count): entry 13 is clean from B's first check in this preparation, so A does not
+/// read it again (10).
 #[test]
 fn a_table_skipped_as_clean_still_needs_its_entries() {
     use super::super::descriptor_trace::{Past, Submission, capture};
-    let h = NativeHost::new(Recording::default());
+    for (ranges, attempts) in [(false, 11), (true, 10)] {
+    let mut h = NativeHost::new(Recording::default());
+    h.clean_tables = table_clean::CleanTables::with_ranges(ranges);
     let mut slots = [0u32; 8 * 32];
     let heap = constant_views(&h, &mut slots);
     let start = slots.as_ptr() as u64;
@@ -3652,9 +3838,10 @@ fn a_table_skipped_as_clean_still_needs_its_entries() {
         draw(&h, &heap, 0, &reading(2));
     });
     // B skipped as clean the second time (two tables checked, not three); A's attempts past its
-    // bound are its 10 entries never mirrored and entry 13, which B needs.
-    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 11, unneeded: 10, undetermined: 0, as_data: 0 });
+    // bound are its 10 entries never mirrored and, reading whole tables, entry 13, which B needs.
+    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts, unneeded: 10, undetermined: 0, as_data: 0 }, "ranges {ranges}");
     assert!(consistent(&c.past));
+    }
 }
 
 /// The trace is fed by the preparation of a real dispatch and a real draw (#15): their tables'

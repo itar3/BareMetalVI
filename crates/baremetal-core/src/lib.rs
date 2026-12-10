@@ -27,8 +27,36 @@ pub fn promote_host_thread() {
         unsafe extern "C" {
             fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
         }
+        lift_default_role();
         // SAFETY: changes only the calling thread's scheduling class.
         unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    }
+}
+
+/// With `BAREMETAL_HOST_QOS` (7 Dec): a process in the default Darwin role (one started from a background
+/// session, or headless: no window ever makes it focal) has every thread capped at the default QoS (base
+/// priority 31): user-interactive asks succeed and do nothing. Such a process takes the role a frontmost app
+/// has (UI_FOCAL: user-interactive threads at 47, also those promoted before). A role the system gave (a
+/// window's focal or non-focal role) is left as it is. Checked at each host thread's start: the app's own
+/// start-up can set the role back to the default.
+#[cfg(target_os = "macos")]
+fn lift_default_role() {
+    /// `PRIO_DARWIN_ROLE`, `PRIO_DARWIN_ROLE_DEFAULT` and `PRIO_DARWIN_ROLE_UI_FOCAL` in <sys/resource.h>.
+    const PRIO_DARWIN_ROLE: i32 = 6;
+    const ROLE_DEFAULT: i32 = 0;
+    const ROLE_UI_FOCAL: i32 = 1;
+    unsafe extern "C" {
+        fn getpriority(which: i32, who: u32) -> i32;
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    // SAFETY: reads and sets the calling process's own role.
+    let role = unsafe { getpriority(PRIO_DARWIN_ROLE, 0) };
+    if role == ROLE_DEFAULT {
+        let rc = unsafe { setpriority(PRIO_DARWIN_ROLE, 0, ROLE_UI_FOCAL) };
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("baremetal: process role was the default (QoS capped at default): set to UI focal (rc {rc}, BAREMETAL_HOST_QOS)");
+        }
     }
 }
 
@@ -37,3 +65,4 @@ pub use policy::{PolicyError, ensure_outside_repo};
 pub use switch::{env_flag, env_on};
 
 pub mod fast_hash;
+pub mod heap_profile;

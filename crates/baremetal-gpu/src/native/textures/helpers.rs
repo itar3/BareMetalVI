@@ -16,8 +16,10 @@ use super::{MIN_SYNC_HOT, PoolTable, ProbeJob, ProbeSample, probe_one};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
-/// Helper threads beside the calling thread: `textures::SYNC_THREADS` less the caller.
-pub(crate) const HELPERS: usize = super::SYNC_THREADS - 1;
+/// Helper threads beside the calling thread: [`super::sync_threads`] less the caller.
+pub(crate) fn helpers() -> usize {
+    super::sync_threads() - 1
+}
 
 /// Whether texture reads use the kept helpers (`BAREMETAL_TEXTURE_HELPERS`).
 pub(crate) fn on() -> bool {
@@ -76,7 +78,7 @@ fn pool() -> Option<&'static Pool> {
             busy: Mutex::new(()),
             helpers: AtomicUsize::new(0),
         }));
-        let started = (0..HELPERS)
+        let started = (0..helpers())
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("baremetal texture helper {i}"))
@@ -167,7 +169,7 @@ pub(crate) fn run(work: &(dyn Fn() + Sync)) -> bool {
 
 /// Threads a [`run`] spreads its work over: the helpers and the caller.
 #[cfg(any(target_os = "macos", test))]
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     pool().map_or(1, |p| p.helpers.load(Ordering::Acquire) + 1)
 }
 

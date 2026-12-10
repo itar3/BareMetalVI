@@ -77,6 +77,11 @@ pub(super) fn post(job: impl FnOnce() + Send + 'static) {
 
 /// Waits until every posted job has run; returns at once on the host thread itself or with
 /// nothing posted. Never called with `TITLE` held: the jobs take it.
+/// LOCAL DIAG (not for commit): jobs posted and not yet run.
+pub(crate) fn pending() -> usize {
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn drain() {
     if on() {
         drain_posted();
@@ -87,9 +92,59 @@ fn drain_posted() {
     if on_host_thread() {
         return;
     }
+    DRAIN_WAITERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel); // LOCAL DIAG
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     while *pending > 0 {
         pending = IDLE.wait(pending).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(pending);
+    DRAIN_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); // LOCAL DIAG
+}
+
+/// LOCAL DIAG (not for commit): title threads waiting in [`drain_posted`] now.
+static DRAIN_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_HOST_AFTER_TITLE=ms`): the late-snapshot test. A posted
+/// submission starts only once the title waits for the host thread (its next present, release or
+/// remap: it has finished what it wrote after `ExecuteCommandLists`) or `ms` after it was posted.
+/// The host thread still never waits for the GPU. Counts logged every 5 s.
+fn diag_wait_for_title(posted_at: std::time::Instant) {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let Some(ms) = *MS.get_or_init(|| std::env::var("BAREMETAL_DIAG_HOST_AFTER_TITLE").ok().and_then(|v| v.parse().ok())) else {
+        return;
+    };
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static BY_DRAIN: AtomicU64 = AtomicU64::new(0);
+    static BY_TIME: AtomicU64 = AtomicU64::new(0);
+    static ALREADY: AtomicU64 = AtomicU64::new(0);
+    static WAITED_US: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let start = std::time::Instant::now();
+    let limit = std::time::Duration::from_millis(ms);
+    if DRAIN_WAITERS.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        ALREADY.fetch_add(1, Relaxed);
+    } else {
+        loop {
+            if DRAIN_WAITERS.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                BY_DRAIN.fetch_add(1, Relaxed);
+                break;
+            }
+            if posted_at.elapsed() >= limit {
+                BY_TIME.fetch_add(1, Relaxed);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+    WAITED_US.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+        *last = Some(std::time::Instant::now());
+        tracing::warn!(
+            title_already_waiting = ALREADY.swap(0, Relaxed), started_by_title_wait = BY_DRAIN.swap(0, Relaxed),
+            started_by_timeout = BY_TIME.swap(0, Relaxed), waited_ms = WAITED_US.swap(0, Relaxed) / 1000,
+            "DIAG_HOST_AFTER_TITLE: submissions started since the last line"
+        );
     }
 }
 
@@ -105,7 +160,9 @@ pub(super) fn post_submit(queue: This, lists: &[This]) -> bool {
     if let Some(ops) = super::split::all_ops(lists) {
         let queue = queue as usize;
         let posted = SubmitTiming::posted(queue as This);
+        let posted_at = std::time::Instant::now(); // LOCAL DIAG
         post(move || {
+            diag_wait_for_title(posted_at); // LOCAL DIAG
             let started = posted.started();
             if let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| {
                 UnderTitle(super::split::replay_all(t, &ops))
@@ -123,7 +180,9 @@ pub(super) fn post_submit(queue: This, lists: &[This]) -> bool {
     };
     let queue = queue as usize;
     let posted = SubmitTiming::posted(queue as This);
+    let posted_at = std::time::Instant::now(); // LOCAL DIAG
     post(move || {
+        diag_wait_for_title(posted_at); // LOCAL DIAG
         let started = posted.started();
         submit_from(queue as This, &[], Some(copied));
         started.done();

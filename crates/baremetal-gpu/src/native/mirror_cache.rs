@@ -220,16 +220,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(pages) = &*heap.strides.borrow() {
             Self::write_stride_words(pages, index, c.stride, c.image_word);
         }
-        if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
+        if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); heap.side_views.set(index); }
         if let Some(title) = c.title {
             heap.title_views.borrow_mut().insert(index, title);
         } else {
             let mut title = heap.title_views.borrow_mut();
             if !title.is_empty() { title.remove(&index); }
         }
-        if let Some(key) = c.twin_uav { heap.twin_uavs.borrow_mut().insert(index, key); }
-        if let Some(key) = c.twin_srv { heap.twin_srvs.borrow_mut().insert(index, key); }
-        if let Some(key) = c.depth_srv { heap.depth_srvs.borrow_mut().insert(index, key); }
+        if let Some(key) = c.twin_uav { heap.twin_uavs.borrow_mut().insert(index, key); heap.side_views.set(index); }
+        if let Some(key) = c.twin_srv { heap.twin_srvs.borrow_mut().insert(index, key); heap.side_views.set(index); }
+        if let Some(key) = c.depth_srv { heap.depth_srvs.borrow_mut().insert(index, key); heap.side_views.set(index); }
         heap.shows(index, c.image);
         heap.typed_pending.borrow_mut().set(index, c.pending.0, c.pending.1);
         heap.mark_mirrored(index, (*c.stamp).clone());

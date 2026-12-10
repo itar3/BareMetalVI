@@ -1634,6 +1634,8 @@ mod tests {
 
     #[test]
     fn fast_path_drops_oversized_direct_dispatches_and_draws() {
+        // Looks at the list's commands as the calls record them: the direct recording.
+        let _direct = crate::native::glue::direct_recording();
         let Some(_) = glue::with_title(|_| ()) else {
             return;
         };
@@ -1682,6 +1684,8 @@ mod tests {
 
     #[test]
     fn root_table_reset_and_interleaved_commands_record_while_title_is_held() {
+        // Looks at the list's commands as the calls record them: the direct recording.
+        let _direct = crate::native::glue::direct_recording();
         let Some(_) = glue::with_title(|_| ()) else {
             return;
         };
@@ -1727,6 +1731,7 @@ mod tests {
         let srv_addr = srv_heap as usize;
         let samp_addr = samp_heap as usize;
         run_while_title_held(move || {
+            let _direct = crate::native::glue::direct_recording();
             let la = addr_a as This;
             let lb = addr_b as This;
             let heaps = [srv_addr as This, samp_addr as This];
@@ -1849,6 +1854,8 @@ mod tests {
 
     #[test]
     fn dematerialize_state_clears_stale_fast_heaps_when_slow_path_binds_none() {
+        // Looks at the list's commands as the calls record them: the direct recording.
+        let _direct = crate::native::glue::direct_recording();
         let Some(_) = glue::with_title(|_| ()) else {
             return;
         };
@@ -1876,6 +1883,7 @@ mod tests {
 
         let list_addr = list as usize;
         run_while_title_held(move || {
+            let _direct = crate::native::glue::direct_recording();
             let l = list_addr as This;
             glue::set_pipeline(l, pso_key as This);
             glue::dispatch(l, 2, 1, 1);
@@ -1955,6 +1963,8 @@ mod tests {
 
     #[test]
     fn warm_fast_path_dispatches_preserve_intervening_barriers() {
+        // Looks at the list's commands as the calls record them: the direct recording.
+        let _direct = crate::native::glue::direct_recording();
         let Some(_) = glue::with_title(|_| ()) else {
             return;
         };
@@ -1972,6 +1982,7 @@ mod tests {
         // Recording while `TITLE` is held guarantees `D1`, `D2`, and `D3` take `list_local`'s
         // warm fast path (`l.fast.cmds`), while `glue::barrier` appends to `l.list.cmds`.
         run_while_title_held(move || {
+            let _direct = crate::native::glue::direct_recording();
             let l = list_addr as This;
             glue::set_pipeline(l, pso_key as This);
             glue::dispatch(l, 1, 1, 1);

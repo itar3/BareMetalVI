@@ -147,7 +147,7 @@ impl<R, V> Dense<R, V> {
 
     /// The keys the residency set holds as of the last reconciliation.
     #[cfg(test)]
-    pub fn membership(&self) -> std::collections::HashSet<usize> {
+    pub fn membership(&self) -> baremetal_core::fast_hash::HashSet<usize> {
         self.allocations.iter().flatten().filter(|a| a.committed).map(|a| a.key).collect()
     }
 
@@ -309,7 +309,8 @@ impl<R, V> Dense<R, V> {
 mod tests {
     use super::*;
     use crate::residency::{reconcile, replace};
-    use std::{collections::{HashMap, HashSet}, rc::Rc};
+    use baremetal_core::fast_hash::{HashMap, HashSet};
+    use std::rc::Rc;
 
     /// The old maps and the dense state under the same random writes: counts after every write,
     /// the adds and removes of every commit, and the committed membership.
@@ -326,9 +327,9 @@ mod tests {
         const SLOTS: usize = 8195;
         let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(SLOTS, true);
         let mut slots: Vec<Option<(usize, bool)>> = vec![None; SLOTS];
-        let (mut counts, mut retired, mut membership) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (mut counts, mut retired, mut membership) = (HashMap::default(), HashMap::default(), HashSet::default());
         // One object per key while the old maps hold it, as one Metal object has one address.
-        let mut objects: HashMap<usize, Rc<usize>> = HashMap::new();
+        let mut objects: HashMap<usize, Rc<usize>> = HashMap::default();
         let mut seed = 0x243f6a8885a308d3u64;
         let mut commits = 0;
         for n in 0..200_000 {
@@ -361,14 +362,14 @@ mod tests {
             // Every member, old and new, is owned until the commit that removes it.
             for id in &membership { assert!(counts.contains_key(id) || retired.contains_key(id)); }
             if n % 37 == 0 || n == 199_999 {
-                let (mut adds, mut removes) = (HashSet::new(), HashSet::new());
+                let (mut adds, mut removes) = (HashSet::default(), HashSet::default());
                 let before = dense.membership();
                 dense.reconcile(
                     |r| { assert!(adds.insert(**r), "added twice"); assert!(!before.contains(&**r), "added a member"); },
                     |r| { assert!(removes.insert(**r), "removed twice"); assert!(before.contains(&**r), "removed a non-member"); },
                 );
                 assert!(adds.is_disjoint(&removes));
-                let (mut old_adds, mut old_removes) = (HashSet::new(), HashSet::new());
+                let (mut old_adds, mut old_removes) = (HashSet::default(), HashSet::default());
                 reconcile(&counts, &mut membership, &retired, |r| { old_adds.insert(**r); }, |r| { old_removes.insert(**r); });
                 commits += usize::from(!old_removes.is_empty());
                 assert_eq!((adds, removes), (old_adds, old_removes));

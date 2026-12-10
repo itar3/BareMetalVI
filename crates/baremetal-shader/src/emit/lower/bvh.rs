@@ -258,7 +258,24 @@ impl Lower<'_> {
         let c = self.cur;
         let seven = self.s.m.i32(7);
         let ty = self.s.m.bin(c, Bin::And, node, seven);
+        let four = self.s.m.i32(4);
+        let six = self.s.m.i32(6);
+        let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
+        let t6 = self.s.m.bin(c, Bin::And, ty, six);
+        let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
+        let none = self.s.m.i32(INVALID);
+        // Each test only where a lane's node is of its kind (8 Dec): both ran for every node and
+        // one result was dropped, and the walks are most of the ray-traced passes' GPU time (the
+        // distant shadow trace ~24 ms a frame in the story scene). A group whose lanes all meet
+        // boxes (the upper levels) or all meet triangles skips the other test; each result is
+        // the one the select took before, and a lane whose node is neither still gets `none`.
+        let at = self.begin_guarded(Some(is_tri));
+        let tri = self.bvh_triangle(&w, ty, ray);
+        let pairs: Vec<(V, V)> = tri.iter().map(|&t| (t, none)).collect();
+        let tri = self.end_guarded(at, &pairs);
+        let at_box = self.begin_guarded(Some(is_box));
         // The rest of a box32 node, read only for one.
+        let c = self.cur;
         let five = self.s.m.i32(5);
         let is32 = self.s.m.cmp(c, pred::EQ, ty, five);
         let at = self.begin_guarded(Some(is32));
@@ -266,6 +283,7 @@ impl Lower<'_> {
             Ok(t) => t,
             Err(why) => {
                 self.end_guarded(at, &[]);
+                self.end_guarded(at_box, &[]);
                 return Err(why);
             }
         };
@@ -274,18 +292,10 @@ impl Lower<'_> {
         let tail = self.end_guarded(at, &pairs);
         let w: Vec<V> = w.into_iter().chain(tail).collect();
         let boxes = self.bvh_box(&w, ty, ray);
-        let tri = self.bvh_triangle(&w, ty, ray);
+        let pairs: Vec<(V, V)> = boxes.iter().map(|&b| (b, none)).collect();
+        let boxes = self.end_guarded(at_box, &pairs);
         let c = self.cur;
-        let four = self.s.m.i32(4);
-        let six = self.s.m.i32(6);
-        let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
-        let t6 = self.s.m.bin(c, Bin::And, ty, six);
-        let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
-        let none = self.s.m.i32(INVALID);
-        Ok(std::array::from_fn(|k| {
-            let x = self.s.m.select(c, is_box, boxes[k], none);
-            self.s.m.select(c, is_tri, tri[k], x)
-        }))
+        Ok(std::array::from_fn(|k| self.s.m.select(c, is_tri, tri[k], boxes[k])))
     }
 
     /// `n` dwords of the node from dword `from`.
@@ -295,7 +305,9 @@ impl Lower<'_> {
             Nodes::Raw(address) => return self.raw_load(address, 4 * from, n),
         };
         let c = self.cur;
-        let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        // Nodes are 64-byte aligned (`base * 256 + (pointer & !7) * 8`) and each call reads four
+        // dwords at a multiple of 16 bytes into one, so the calls declare 16-byte alignment (8 Dec).
+        let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(16));
         let mut out = Vec::new();
         for k in (0..n).step_by(4) {
             let m = (n - k).min(4);
@@ -335,7 +347,9 @@ impl Lower<'_> {
         // A node (64 bytes, 64-byte aligned) lies in one 64 KiB page.
         let (h, at) = self.memory(lo, hi, 4 * dwords, false, None);
         let c = self.cur;
-        let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        // Nodes are 64-byte aligned (`base * 256 + (pointer & !7) * 8`) and each call reads four
+        // dwords at a multiple of 16 bytes into one, so the calls declare 16-byte alignment (8 Dec).
+        let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(16));
         let mut out = Vec::new();
         for k in (0..dwords).step_by(4) {
             let m = (dwords - k).min(4);

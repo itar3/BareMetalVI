@@ -38,9 +38,11 @@ pub const CHUNK: u64 = 1 << 31;
 /// title's big pool alone, plus every other pool): from then on the pages of further pools read
 /// as zero and dropped their writes, so models drew nothing, textures and lights came out black
 /// and GPU results the title reads back (streaming feedback) were lost, differently each run. A
-/// pair costs two heap entries in every resource heap; the translator clamps heap indices at
-/// `NULL_BUFFER_VIEW` (2^21 - 2), far above the title's heaps plus 2 x 2048.
-pub const PAIRS: usize = 2048;
+/// pair costs two heap entries in every resource heap (each is `HEAP_VIEWS` long anyway); the
+/// translator clamps heap indices at `NULL_BUFFER_VIEW` (2^21 - 2), far above the title's heaps
+/// plus 2 x 16384. 16384 leaves room for 1 MiB windows (`BAREMETAL_POOL_WINDOW_MIB=1`: about
+/// 7,800 over a Series S title's pools).
+pub const PAIRS: usize = 16384;
 
 /// Pairs a heap may use: [`PAIRS`], or fewer with `BAREMETAL_VIEW_PAIRS=<n>` (for A/B runs against the
 /// old 256; at least 2).
@@ -80,6 +82,22 @@ pub struct PairKey {
     /// What the pool is cut by: [`CHUNK`], or a window (`BAREMETAL_POOL_WINDOWS`, `super::windows`),
     /// whose pair shows the window and the next one (the window's buffer).
     pub unit: u64,
+}
+
+/// [`PairKey::chunk`] of a pool's trap pair (`BAREMETAL_POOL_WINDOWS_TEXTURES_OUT`): the pages of
+/// windows left out of the table show it, a zeroed page of the host's own, so the GPU reads zeros
+/// there and its writes land where the host can see them.
+pub const TRAP: u64 = u64::MAX;
+
+impl PairKey {
+    /// The trap pair of pool `pool` (its own mapping at `base`, `len` bytes).
+    pub fn trap(pool: usize, base: usize, len: u64) -> PairKey {
+        PairKey { pool, base, len, chunk: TRAP, unit: PAGE }
+    }
+
+    pub fn is_trap(&self) -> bool {
+        self.chunk == TRAP
+    }
 }
 
 /// A mapping of the pool table, as the table builder reads it.
@@ -166,9 +184,32 @@ impl Pairs {
         freed
     }
 
+    /// Window `chunk` (of `unit` bytes) of pool `pool` left the table: its pair is free.
+    /// Returns the 1-based pair indices that were cleared.
+    pub fn release_window(&mut self, pool: usize, chunk: u64, unit: u64) -> Vec<u32> {
+        let mut freed = Vec::new();
+        for (idx, k) in self.keys.iter_mut().enumerate() {
+            if let Some(key) = *k
+                && key.pool == pool
+                && key.chunk == chunk
+                && key.unit == unit
+            {
+                *k = None;
+                self.index.remove(&key);
+                self.free.insert(idx);
+                self.epoch += 1;
+                freed.push(idx as u32 + 1);
+            }
+        }
+        freed
+    }
+
     /// The bytes of the pool a pair shows: from `chunk * unit`, a chunk and a page long (a window:
-    /// the window), as far as the pool goes.
+    /// the window), as far as the pool goes. A trap pair shows its trap page.
     pub fn span(key: &PairKey) -> (u64, u32) {
+        if key.is_trap() {
+            return (0, PAGE as u32);
+        }
         let from = key.chunk * key.unit;
         let reach = if key.unit == CHUNK { CHUNK + PAGE } else { key.unit };
         (from, (key.len - from).min(reach) as u32)
@@ -188,6 +229,19 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
 /// [`build`] with pools cut by `unit`; a page whose cut `live(pool, chunk)` says is not in use stays
 /// the null page (`BAREMETAL_POOL_WINDOWS`: its window has no buffer, and the title never wrote it).
 pub fn build_in(maps: &[Mapping], pairs: &mut Pairs, first: u32, unit: u64, live: &dyn Fn(usize, u64) -> bool) -> Vec<u32> {
+    build_traps_in(maps, pairs, first, unit, live, &|_, _| false)
+}
+
+/// [`build_in`] where a cut `live` leaves out but `trap(pool, chunk)` names shows the pool's trap
+/// page ([`PairKey::trap`]) instead of the null page.
+pub fn build_traps_in(
+    maps: &[Mapping],
+    pairs: &mut Pairs,
+    first: u32,
+    unit: u64,
+    live: &dyn Fn(usize, u64) -> bool,
+    trap: &dyn Fn(usize, u64) -> bool,
+) -> Vec<u32> {
     let null = pair_index(first, 0);
     let mut words = vec![0u32; LEVEL_1];
     for _ in 0..BLOCK / 2 {
@@ -216,9 +270,13 @@ pub fn build_in(maps: &[Mapping], pairs: &mut Pairs, first: u32, unit: u64, live
                 chunk: pool_at / unit,
                 unit,
             };
-            if !live(key.pool, key.chunk) {
+            let (key, in_view) = if live(key.pool, key.chunk) {
+                (key, pool_at - key.chunk * unit)
+            } else if trap(key.pool, key.chunk) {
+                (PairKey::trap(m.pool, m.base, m.pool_len), 0)
+            } else {
                 continue;
-            }
+            };
             let pair = match last {
                 Some((k, pair)) if k == key => pair,
                 _ => {
@@ -234,7 +292,6 @@ pub fn build_in(maps: &[Mapping], pairs: &mut Pairs, first: u32, unit: u64, live
                 words.extend((0..BLOCK / 2).flat_map(|_| [null, 0]));
             }
             let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
-            let in_view = pool_at - key.chunk * unit;
             words[at] = pair_index(first, pair);
             words[at + 1] = (page as u32).wrapping_sub(in_view as u32);
         }
@@ -257,6 +314,21 @@ pub fn update_in(
     first: u32,
     unit: u64,
     live: &dyn Fn(usize, u64) -> bool,
+) -> bool {
+    update_traps_in(words, changed, maps, pairs, first, unit, live, &|_, _| false)
+}
+
+/// [`update_in`] with trap pages, as [`build_traps_in`].
+#[allow(clippy::too_many_arguments)]
+pub fn update_traps_in(
+    words: &mut Vec<u32>,
+    changed: &[(u64, u64)],
+    maps: &[Mapping],
+    pairs: &mut Pairs,
+    first: u32,
+    unit: u64,
+    live: &dyn Fn(usize, u64) -> bool,
+    trap: &dyn Fn(usize, u64) -> bool,
 ) -> bool {
     let null = pair_index(first, 0);
     // A new block is a change; otherwise the words of the pages reset are compared at the end.
@@ -300,9 +372,13 @@ pub fn update_in(
                     continue;
                 }
                 let key = PairKey { pool: m.pool, base: m.base, len: m.pool_len, chunk: pool_at / unit, unit };
-                if !live(key.pool, key.chunk) {
+                let (key, in_view) = if live(key.pool, key.chunk) {
+                    (key, pool_at - key.chunk * unit)
+                } else if trap(key.pool, key.chunk) {
+                    (PairKey::trap(m.pool, m.base, m.pool_len), 0)
+                } else {
                     continue;
-                }
+                };
                 let pair = match last {
                     Some((k, pair)) if k == key => pair,
                     _ => {
@@ -319,7 +395,6 @@ pub fn update_in(
                     differs = true;
                 }
                 let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
-                let in_view = pool_at - key.chunk * unit;
                 words[at] = pair_index(first, pair);
                 words[at + 1] = (page as u32).wrapping_sub(in_view as u32);
             }
@@ -444,8 +519,6 @@ pub struct SideCopy<B: ComputeBackend> {
     pub live: Vec<(usize, usize)>,
 }
 
-
-
 impl<B: ComputeBackend> Pages<B> {
     pub fn new(backend: &B, bytes: usize) -> Result<Pages<B>, String> {
         let len = bytes.max(1).next_multiple_of(1 << 14);
@@ -509,7 +582,6 @@ impl<B: ComputeBackend> Pages<B> {
         }
         runs
     }
-
 
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees the old
     /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees each
@@ -799,6 +871,37 @@ mod tests {
         // A root view in a live window: its pair and offset (the host marks the window first).
         let (view, off) = mapped_root_view_in(Some(&maps[0]), &mut pairs, FIRST, va, unit);
         assert_eq!((view, u64::from(off)), (pair_index(FIRST, 1), 0x5_0040));
+    }
+
+    /// `BAREMETAL_POOL_WINDOWS_TEXTURES_OUT`: a window left out shows its pool's trap pair, each
+    /// page at offset 0 of the trap page (any address in it lands inside the page); the windows
+    /// shown keep their pairs; an incremental update over the window says the same; releasing the
+    /// window's pair frees that pair alone.
+    #[test]
+    fn a_window_left_out_shows_the_pools_trap_page() {
+        let unit = 1u64 << 20;
+        let len = 4 * unit;
+        let at = 0x10_0000_0000u64;
+        let maps = [map(at, len, 7, len, 0)];
+        let live = |_: usize, w: u64| w != 2;
+        let trap = |pool: usize, w: u64| pool == 7 && w == 2;
+        let mut pairs = Pairs::default();
+        let words = build_traps_in(&maps, &mut pairs, FIRST, unit, &live, &trap);
+        let va = at + unit + 0x1_2340;
+        assert_eq!(resolve(&words, &pairs, va), Some((7, unit + 0x1_2340)), "a window shown: its own pair");
+        let va = at + 2 * unit + 3 * PAGE + 0x40;
+        let (view, off) = lookup(&words, va).expect("the trap page");
+        let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
+        assert!(key.is_trap() && key.pool == 7, "{key:?}");
+        assert_eq!(off, 0x40, "the page's own offset in the trap page");
+        assert_eq!(Pairs::span(&key), (0, PAGE as u32));
+        let mut again = build_traps_in(&maps, &mut pairs, FIRST, unit, &|_, _| true, &|_, _| false);
+        assert!(update_traps_in(&mut again, &[(at + 2 * unit, at + 3 * unit)], &maps, &mut pairs, FIRST, unit, &live, &trap));
+        assert_eq!(lookup(&again, va), lookup(&words, va), "an update over the window agrees with a whole build");
+        let freed = pairs.release_window(7, 2, unit);
+        assert_eq!(freed.len(), 1);
+        assert!(pairs.keys.iter().flatten().all(|k| !(k.chunk == 2 && k.unit == unit)));
+        assert!(pairs.keys.iter().flatten().any(|k| k.is_trap()), "the trap pair stays");
     }
 
     /// What the lookup says an address of the title is: the pair's view and where in the pool.

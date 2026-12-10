@@ -29,6 +29,7 @@ pub mod mem;
 pub mod metal;
 #[cfg(target_os = "macos")]
 pub mod memory_trace;
+pub mod ledger;
 #[cfg(target_os = "macos")]
 pub mod msc;
 #[cfg(target_os = "macos")]

@@ -94,6 +94,9 @@ metrics! {
     TableClean => ("table_clean", Count),
     TableScan => ("table_scan", Count),
     TableEntriesSkipped => ("table_entries_skipped", Count),
+    TableEntriesScanned => ("table_entries_scanned", Count),
+    PageMappings => ("page_mappings", Count),
+    PageMappingRanges => ("page_mapping_ranges", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
     MissStale => ("miss_stale", Count),
@@ -102,6 +105,8 @@ metrics! {
     MissConstant => ("miss_constant", Count),
     MissTyped => ("miss_typed", Count),
     MissBuffer => ("miss_buffer", Count),
+    MissBufferRo => ("miss_buffer_ro", Count),
+    MissBufferRw => ("miss_buffer_rw", Count),
     MissImage => ("miss_image", Count),
     MissSampler => ("miss_sampler", Count),
     MissNull => ("miss_null", Count),
@@ -111,6 +116,7 @@ metrics! {
     MissDeadView => ("miss_dead_view", Count),
     MissUnregistered => ("miss_unregistered", Count),
     MirrorQuick => ("mirror_quick", Count),
+    CbvFromMemory => ("cbv_from_memory", Count),
     RecordLoads => ("record_loads", Count),
     RegionQueries => ("region_queries", Count),
     CacheWorking => ("cache_working", Count),
@@ -306,6 +312,16 @@ pub fn maximum(metric: Metric, n: u64) {
 #[inline]
 pub fn start() -> Option<Instant> {
     enabled().then(Instant::now)
+}
+
+/// [`start`] for the TITLE lock sites. LOCAL DIAG: also with tracing off while a sampler
+/// (`BAREMETAL_SELF_SAMPLE` / `BAREMETAL_SAMPLE_ALL`) follows the lock holder, so a lean run
+/// (no frame-time trace) can be profiled.
+#[inline]
+pub fn lock_start() -> Option<Instant> {
+    #[cfg(target_os = "macos")]
+    if crate::self_sample::on() { return Some(Instant::now()); }
+    start()
 }
 
 fn nanos(time: Duration) -> u64 {

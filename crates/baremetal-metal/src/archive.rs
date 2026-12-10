@@ -565,6 +565,7 @@ impl Archive {
         d.setBinaryArchives(None);
         let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLRenderPipelineDescriptor| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok();
         let kept = self.keep_late("render", objc2_foundation::NSCopying::copy(d), add);
+        diag_archive_miss("render", crash_key); // LOCAL DIAG
         let p = compile_render(dev, d, crash_key, Some(kept))?;
         self.queue("render pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
@@ -586,6 +587,7 @@ impl Archive {
         }
         d.setBinaryArchives(None);
         let kept = self.keep_late("mesh", objc2_foundation::NSCopying::copy(d), add);
+        diag_archive_miss("mesh", crash_key); // LOCAL DIAG
         let p = compile_mesh(dev, d, crash_key, Some(kept))?;
         self.queue("mesh pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
@@ -622,6 +624,7 @@ impl Archive {
         d.setBinaryArchives(None);
         let add = |a: &ProtocolObject<dyn MTLBinaryArchive>, d: &MTLComputePipelineDescriptor| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok();
         let kept = self.keep_late("compute", objc2_foundation::NSCopying::copy(d), add);
+        diag_archive_miss("compute", crash_key); // LOCAL DIAG
         let p = compile_compute(dev, d, crash_key, Some(kept))?;
         self.queue("compute pipeline added to the archive", objc2_foundation::NSCopying::copy(d), add);
         Ok(p)
@@ -2296,4 +2299,13 @@ mod tests {
         assert_eq!(b.save_within(Duration::from_millis(250)), 3, "the first write took the time the other adds had");
         *b.fault.lock().unwrap() = None;
     }
+}
+
+/// LOCAL DIAG (not for commit, `BAREMETAL_DIAG_ARCHIVE_MISS=1`): every archive miss compiled, with its kind and key.
+fn diag_archive_miss(kind: &str, key: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_DIAG_ARCHIVE_MISS").is_some()) {
+        return;
+    }
+    eprintln!("DIAG_ARCHIVE_MISS kind={kind} key={key}");
 }

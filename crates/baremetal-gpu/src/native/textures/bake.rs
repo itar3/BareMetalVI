@@ -99,6 +99,44 @@ impl Work {
 
 /// Nanoseconds spent scanning and reviving heap-indexed draw sources.
 pub(crate) static BAKE_NS: AtomicU64 = AtomicU64::new(0);
+/// `BAKE_PARALLEL` counts for the summary line: submissions scanned in parallel, left serial for too
+/// few commands, left serial with the helpers busy; heap-indexing commands and nanoseconds of the
+/// list scans, parallel and serial.
+static PAR_RAN: AtomicU64 = AtomicU64::new(0);
+static PAR_SMALL: AtomicU64 = AtomicU64::new(0);
+static PAR_BUSY: AtomicU64 = AtomicU64::new(0);
+static PAR_CMDS: AtomicU64 = AtomicU64::new(0);
+static PAR_NS: AtomicU64 = AtomicU64::new(0);
+static SER_CMDS: AtomicU64 = AtomicU64::new(0);
+static SER_NS: AtomicU64 = AtomicU64::new(0);
+/// Buffers read, their words searched and table spans visited by every scan (all threads), for
+/// the summary line: a parallel scan's workers that read what another worker read show here.
+static BUF_READS: AtomicU64 = AtomicU64::new(0);
+static BUF_WORDS: AtomicU64 = AtomicU64::new(0);
+static TABLE_SPANS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread's share of [`BUF_READS`], [`BUF_WORDS`] and [`TABLE_SPANS`] not yet added in
+    /// ([`flush_scan_counts`]): counted without an atomic per read.
+    static SCAN_COUNTS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+fn count_scan(i: usize, n: u64) {
+    SCAN_COUNTS.with(|c| {
+        let mut v = c.get();
+        v[i] += n;
+        c.set(v);
+    });
+}
+
+fn flush_scan_counts() {
+    let v = SCAN_COUNTS.with(|c| c.replace([0; 3]));
+    for (total, n) in [&BUF_READS, &BUF_WORDS, &TABLE_SPANS].into_iter().zip(v) {
+        if n != 0 {
+            total.fetch_add(n, Relaxed);
+        }
+    }
+}
 
 /// `BAREMETAL_BAKE_RESCAN_AGE`: `N` (submissions) or `verify` (32, scanning anyway); unset, `0` or `off` is off.
 fn rescan_age() -> Option<(u64, bool)> {
@@ -212,6 +250,7 @@ fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
 
 fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
     host: &crate::native::host::NativeHost<B>,
+    resources: Option<&ResourceMap<B>>,
     memory: &PoolTable,
     source: StageTextureIndex,
     roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
@@ -235,7 +274,7 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
         }
         match crate::descriptor::view_record(record)? {
             View::Constant(address, size) if constant && address != 0 && size != 0 => Some((address, size)),
-            view @ (View::Shader(..) | View::Placed(false, ..)) => host.view_buffer(&view),
+            view @ (View::Shader(..) | View::Placed(false, ..)) => buffer_of(host, resources, &view),
             _ => None,
         }
     };
@@ -276,6 +315,7 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
 /// slot inside the view when its offset adds a slot stride (#230).
 fn texture_index_addresses<'a, B: PresentBackend + DescriptorBackend + 'a>(
     host: &crate::native::host::NativeHost<B>,
+    resources: Option<&ResourceMap<B>>,
     memory: &PoolTable,
     source: StageTextureIndex,
     roots: impl Iterator<Item = (usize, &'a Root<B>)> + Clone,
@@ -286,7 +326,7 @@ fn texture_index_addresses<'a, B: PresentBackend + DescriptorBackend + 'a>(
     for slot in 0..slots {
         let byte_offset = source.byte_offset.wrapping_add(slot * source.stride);
         let source = StageTextureIndex { byte_offset, ..source };
-        let Some(address) = texture_index_address(host, memory, source, roots.clone(), deps.as_deref_mut()) else { break };
+        let Some(address) = texture_index_address(host, resources, memory, source, roots.clone(), deps.as_deref_mut()) else { break };
         out.push(address);
     }
     out
@@ -316,9 +356,80 @@ fn table_span_end<B: GraphicsBackend>(b: &Binding, slot: usize, at: usize, th: &
     (at + max_e).min(th.count)
 }
 
+thread_local! {
+    /// A parallel scan's worker ([`Title::scan_in_parallel`]): the pool mappings it found
+    /// ([`PoolTable::linear_window`]), read without the pool table's lock while the worker holds
+    /// [`PoolTable::hold_pools`]. The lock over every read made the workers wait for each other
+    /// (SA4, 9 Dec: the scan ran slower on five threads than on one). None outside such a scan.
+    static WINDOWS: std::cell::RefCell<Option<Vec<(usize, usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reads made through a worker's windows (tests: the windows were used).
+#[cfg(test)]
+pub(crate) static WINDOW_READS: AtomicU64 = AtomicU64::new(0);
+
+/// A worker's windows for as long as it lives: none again when it drops, also when the worker
+/// panics (a helper outlives a panic, and windows without the pools held must not be read).
+struct WindowsHeld;
+
+impl WindowsHeld {
+    fn start() -> Self {
+        WINDOWS.with(|w| *w.borrow_mut() = Some(Vec::new()));
+        WindowsHeld
+    }
+}
+
+impl Drop for WindowsHeld {
+    fn drop(&mut self) {
+        WINDOWS.with(|w| *w.borrow_mut() = None);
+    }
+}
+
+/// [`read_title_bytes`] through a worker's windows: `Some(true)` read; `None` for the lock path
+/// (not a worker, a range no one mapping holds, or nothing mapped there).
+fn read_in_window(memory: &PoolTable, addr: u64, out: &mut [u8]) -> Option<bool> {
+    WINDOWS.with(|w| {
+        let mut w = w.borrow_mut();
+        let windows = w.as_mut()?;
+        let at = usize::try_from(addr).ok()?;
+        let end = at.checked_add(out.len())?;
+        let (start, _, host) = match windows.iter().find(|&&(s, e, _)| s <= at && end <= e) {
+            Some(&window) => window,
+            None => {
+                let window = memory.linear_window(addr)?;
+                if !(window.0 <= at && end <= window.1) {
+                    return None;
+                }
+                if windows.len() >= 16 {
+                    windows.remove(0);
+                }
+                windows.push(window);
+                window
+            }
+        };
+        let ptr = (host + (at - start)) as *const u8;
+        #[cfg(test)]
+        WINDOW_READS.fetch_add(1, Relaxed);
+        // SAFETY: inside one mapping of a pool whose own mapping stays mapped while the worker holds
+        // `hold_pools`. Volatile reads, as on the lock path.
+        let (words, tail) = out.as_chunks_mut::<4>();
+        for (i, dst) in words.iter_mut().enumerate() {
+            *dst = unsafe { ptr.add(i * 4).cast::<[u8; 4]>().read_volatile() };
+        }
+        let base = words.len() * 4;
+        for (j, b) in tail.iter_mut().enumerate() {
+            *b = unsafe { ptr.add(base + j).read_volatile() };
+        }
+        Some(true)
+    })
+}
+
 fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
     if out.is_empty() || addr == 0 {
         return false;
+    }
+    if let Some(read) = read_in_window(memory, addr, out) {
+        return read;
     }
     if memory
         .with_linear_mapping(addr, out.len() as u64, |_, ptr, _| {
@@ -440,8 +551,115 @@ struct ScanPart<B: PresentBackend + DescriptorBackend> {
     seen_buffers: HashSet<(u64, u64, usize), FxBuild>,
     seen_texture_words: HashSet<(u64, u64), FxBuild>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64), FxBuild>,
-    seen_indices: HashSet<(u64, usize), FxBuild>,
-    by_heap: HashMap<u64, (Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64), FxBuild>,
+    seen_indices: SeenIndices,
+    /// Per heap (its first entry's address): the heap and the pipeline name, as the pointers of
+    /// the `Rc`s the scanned lists, held segments and memo keep alive until the scan is finished
+    /// (a parallel scan's workers must not touch an `Rc`'s count: [`heap_rc`] and [`name_rc`]
+    /// make them `Rc`s again on the calling thread), the candidate indices and the draws.
+    by_heap: HashMap<u64, (*const NativeHeap<B>, Vec<usize>, *const str, u64), FxBuild>,
+}
+
+/// The registered resources a parallel scan's worker reads ([`crate::native::host::NativeHost::resource_map`],
+/// borrowed once by the calling thread).
+type ResourceMap<B> = baremetal_core::fast_hash::HashMap<usize, crate::native::descriptors::Res<Rc<<B as baremetal_backend::resources::ResourceBackend>::Texture>>>;
+
+/// The title address and length of the buffer `view` shows: the host's answer, or on a parallel
+/// scan's worker the same answer from the map the calling thread borrowed.
+fn buffer_of<B: PresentBackend + DescriptorBackend>(
+    host: &crate::native::host::NativeHost<B>,
+    resources: Option<&ResourceMap<B>>,
+    view: &View,
+) -> Option<(u64, u32)> {
+    match resources {
+        Some(map) => crate::native::host::buffer_of_view(view, map),
+        None => host.view_buffer(view),
+    }
+}
+
+/// A worker's scan on its way to the calling thread ([`Title::scan_in_parallel`]): it holds no
+/// `Rc` (its parts keep pointers, its held-segment records are unset).
+struct WorkerScan<B: PresentBackend + DescriptorBackend>(HeapDrawScan<B>);
+
+// SAFETY: as said above: nothing in it is shared with another thread once it is handed over.
+unsafe impl<B: PresentBackend + DescriptorBackend> Send for WorkerScan<B> {}
+
+/// `BAKE_PARALLEL`: the fewest heap-indexing commands a submission's scan is spread over threads for.
+fn bake_parallel_min() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| baremetal_core::switches::BAKE_PARALLEL.var().ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0))
+}
+
+/// Runs `work` on the texture helpers and this thread at once ([`super::helpers::run`]); in the
+/// tests, without helpers, on three threads of a scope and this one.
+fn run_parallel(work: &(dyn Fn() + Sync)) -> bool {
+    if super::helpers::run(work) {
+        return true;
+    }
+    if cfg!(test) {
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| work());
+            }
+            work();
+        });
+        return true;
+    }
+    false
+}
+
+/// The `Rc` behind a scan's heap pointer ([`ScanPart::by_heap`]), counted once more.
+///
+/// # Safety
+/// `p` came from `Rc::as_ptr` of an `Rc` still alive.
+unsafe fn heap_rc<B: PresentBackend + DescriptorBackend>(p: *const NativeHeap<B>) -> Rc<NativeHeap<B>> {
+    // SAFETY: the caller's.
+    unsafe {
+        Rc::increment_strong_count(p);
+        Rc::from_raw(p)
+    }
+}
+
+/// [`heap_rc`] for a pipeline name.
+///
+/// # Safety
+/// As [`heap_rc`].
+unsafe fn name_rc(p: *const str) -> Rc<str> {
+    // SAFETY: the caller's.
+    unsafe {
+        Rc::increment_strong_count(p);
+        Rc::from_raw(p)
+    }
+}
+
+/// The heap indices a scan found, per heap, as bits: a scan sets one for every word of every
+/// constant buffer it reads, and a hash set insert per word cost about a third of the scan.
+#[derive(Default)]
+struct SeenIndices(HashMap<u64, Vec<u64>, FxBuild>);
+
+impl SeenIndices {
+    /// Heap `heap`'s bits, for [`Self::set`] in a loop.
+    fn bits(&mut self, heap: u64) -> &mut Vec<u64> {
+        self.0.entry(heap).or_default()
+    }
+
+    /// Sets `index`'s bit; whether it was clear (as `HashSet::insert` answers).
+    fn set(bits: &mut Vec<u64>, index: usize) -> bool {
+        let (word, bit) = (index / 64, 1u64 << (index % 64));
+        if word >= bits.len() {
+            bits.resize(word + 1, 0);
+        }
+        let new = bits[word] & bit == 0;
+        bits[word] |= bit;
+        new
+    }
+
+    fn insert(&mut self, heap: u64, index: usize) -> bool {
+        Self::set(self.bits(heap), index)
+    }
+
+    fn contains(&self, heap: u64, index: usize) -> bool {
+        self.0.get(&heap).and_then(|bits| bits.get(index / 64)).is_some_and(|w| w & (1 << (index % 64)) != 0)
+    }
 }
 
 impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
@@ -450,7 +668,7 @@ impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
             seen_buffers: HashSet::default(),
             seen_texture_words: HashSet::default(),
             seen_tables: HashSet::default(),
-            seen_indices: HashSet::default(),
+            seen_indices: SeenIndices::default(),
             by_heap: HashMap::default(),
         }
     }
@@ -475,6 +693,9 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// With `bufs`: the records and words read besides.
     deps: Option<HeldDeps<B>>,
     since: Option<std::time::Instant>,
+    /// A parallel scan's worker: the registered resources the calling thread borrowed for the
+    /// whole parallel part (the host's cells are not read from a worker).
+    resources: Option<*const ResourceMap<B>>,
 }
 
 /// A buffer a held segment's scan read: where, how big, whether the first 256 bytes stood in for
@@ -503,6 +724,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             bufs: None,
             deps: None,
             since: None,
+            resources: None,
         }
     }
 
@@ -552,13 +774,18 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             self.since = Some(std::time::Instant::now());
             title.host.begin_mirror_scope();
         }
-        let Self { memory, buf, records, found, draws, dispatches, fp, probe_only, bufs, deps, .. } = self;
+        let Self { memory, buf, records, found, draws, dispatches, fp, probe_only, bufs, deps, resources, .. } = self;
         let probe_only = *probe_only;
+        // SAFETY: set only for a worker of a parallel scan, whose caller holds the borrow it points
+        // to until every worker is done.
+        let resources = resources.map(|r| unsafe { &*r });
+        // The table records' hash: read only by held-segment checks and probes.
+        let hashing = probe_only || held_once().is_some() || rescan_age().is_some();
         let ScanPart { seen_buffers, seen_texture_words, seen_tables, seen_indices, by_heap } =
             if work == Work::Draws { draws } else { dispatches };
         let entry = by_heap
             .entry(heap.start)
-            .or_insert_with(|| (heap.clone(), Vec::new(), b.name.clone(), 0));
+            .or_insert_with(|| (Rc::as_ptr(heap), Vec::new(), Rc::as_ptr(&b.name), 0));
         entry.3 += 1;
         let count = heap.count;
         let heap_start = heap.start;
@@ -568,7 +795,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let prepare = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
         if prepare || trace {
             for source in texture_index_sources(b) {
-                for address in texture_index_addresses(&title.host, memory, source.1, roots.clone(), deps.as_mut()) {
+                for address in texture_index_addresses(&title.host, resources, memory, source.1, roots.clone(), deps.as_mut()) {
                     if !seen_texture_words.insert((heap_start, address)) {
                         continue;
                     }
@@ -578,7 +805,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         if trace {
                             title.trace_table_texture_index("before_sync", b, heap, source, (address, index), draw_record);
                         }
-                        if prepare && index < count && seen_indices.insert((heap_start, index)) {
+                        if prepare && index < count && seen_indices.insert(heap_start, index) {
                             entry.1.push(index);
                         }
                     }
@@ -586,7 +813,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             }
         }
         let mut scan_bytes = |indices: &mut Vec<usize>,
-                              seen_indices: &mut HashSet<(u64, usize), FxBuild>,
+                              seen_indices: &mut SeenIndices,
                               addr: u64,
                               max_len: usize,
                               fallback_256: bool,
@@ -595,6 +822,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 return;
             }
             let (n, hash) = read_buffer(memory, buf, addr, max_len, fallback_256, bufs.is_some());
+            count_scan(0, 1);
+            count_scan(1, (n / 4) as u64);
             if let Some(bufs) = bufs.as_mut() {
                 let pool = memory.resolve(addr, n as u64).map(|(p, _)| p.id);
                 bufs.push(BufRec { addr, len: max_len, fallback: fallback_256, hash, src, pool });
@@ -606,10 +835,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 fp.set((fp.get().rotate_left(5) ^ (addr ^ n as u64)).wrapping_mul(0x517c_c1b7_2722_0a95));
                 return;
             }
+            let bits = seen_indices.bits(heap_start);
             for c in buf[..n].as_chunks::<4>().0 {
                 let idx = u32::from_le_bytes(*c) as usize;
                 // Skip zero padding words in constant/parameter buffers.
-                if idx > 0 && idx < count && seen_indices.insert((heap_start, idx)) {
+                if idx > 0 && idx < count && SeenIndices::set(bits, idx) {
                     indices.push(idx);
                 }
             }
@@ -621,7 +851,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 Root::Constants(c) => {
                     for &w in c {
                         let idx = w as usize;
-                        if idx < count && seen_indices.insert((heap_start, idx)) {
+                        if idx < count && seen_indices.insert(heap_start, idx) {
                             entry.1.push(idx);
                         }
                     }
@@ -636,15 +866,20 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     if !seen_tables.insert((heap_start, th.start, *at, end, sbuf_mask)) {
                         continue;
                     }
+                    count_scan(2, 1);
                     // The span's records, then their views under one lock of the view table, as
                     // `NativeHost::classify` reads a bound table's: a lock and a copy of the view
                     // for each record were most of this loop's time (#345). Buffers are read
                     // after the lock is dropped.
                     records.clear();
                     records.extend((*at..end).map(|e| host.entry_record(th, e)));
-                    for r in records.iter() {
-                        for c in r.as_chunks::<4>().0 {
-                            fp.set((fp.get().rotate_left(5) ^ u64::from(u32::from_le_bytes(*c))).wrapping_mul(HASH_MUL));
+                    // The hash is read only by the held-segment checks and probes
+                    // (`BAREMETAL_BAKE_HELD_ONCE`, `BAREMETAL_BAKE_RESCAN_AGE`): skipped without them.
+                    if hashing {
+                        for r in records.iter() {
+                            for c in r.as_chunks::<4>().0 {
+                                fp.set((fp.get().rotate_left(5) ^ u64::from(u32::from_le_bytes(*c))).wrapping_mul(HASH_MUL));
+                            }
                         }
                     }
                     if let Some(d) = deps.as_mut() {
@@ -672,7 +907,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 scan_bytes(&mut entry.1, seen_indices, cb_addr, len, false, "table_cbv");
                             }
                             TableSource::Parameters(view) => {
-                                if let Some((sb_addr, sb_size)) = host.view_buffer(&view)
+                                if let Some((sb_addr, sb_size)) = buffer_of(host, resources, &view)
                                     && (sb_size as usize) <= SBUF_BYTES
                                 {
                                     scan_bytes(&mut entry.1, seen_indices, sb_addr, sb_size as usize, false, "table_params");
@@ -702,6 +937,30 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         (indices, buffers)
     }
 
+    /// Adds what a parallel scan's worker found ([`Title::scan_in_parallel`]): the union of the
+    /// indices and the sum of the draws (in tests also the buffers, words and tables it read).
+    fn absorb_worker(&mut self, other: HeapDrawScan<B>) {
+        for (into, from) in [(&mut self.draws, other.draws), (&mut self.dispatches, other.dispatches)] {
+            for (start, (heap, indices, name, draws)) in from.by_heap {
+                let entry = into.by_heap.entry(start).or_insert((heap, Vec::new(), name, 0));
+                entry.3 += draws;
+                for i in indices {
+                    if into.seen_indices.insert(start, i) {
+                        entry.1.push(i);
+                    }
+                }
+            }
+            // The game finishes the scan right after a parallel part (`keep_heap_draw_sources`):
+            // nothing visits it again, so the seen sets are merged for the tests' `found` only
+            // (merging them was most of the merge's time, SA5).
+            if cfg!(test) {
+                into.seen_buffers.extend(from.seen_buffers);
+                into.seen_texture_words.extend(from.seen_texture_words);
+                into.seen_tables.extend(from.seen_tables);
+            }
+        }
+    }
+
     /// Adds what an earlier scan found.
     pub(crate) fn absorb(&mut self, title: &Title<B>, found: &HeapFound<B>) {
         if found.is_empty() {
@@ -717,10 +976,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 .draws
                 .by_heap
                 .entry(heap.start)
-                .or_insert_with(|| (heap.clone(), Vec::new(), name.clone(), 0));
+                .or_insert_with(|| (Rc::as_ptr(heap), Vec::new(), Rc::as_ptr(name), 0));
             entry.3 += draws;
             for &i in indices {
-                if self.draws.seen_indices.insert((heap.start, i)) {
+                if self.draws.seen_indices.insert(heap.start, i) {
                     entry.1.push(i);
                 }
             }
@@ -729,6 +988,13 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         for cmd in &list.cmds {
+            self.visit_cmd(title, cmd);
+        }
+    }
+
+    /// One command of a list ([`Self::visit_native_list`]): a heap-indexing draw or dispatch.
+    fn visit_cmd(&mut self, title: &Title<B>, cmd: &Cmd<B>) {
+        {
             match cmd {
                 Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
                     self.visit_draw(
@@ -740,7 +1006,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     );
                 }
                 Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
-                    let Some(b) = &pso.binding else { continue };
+                    let Some(b) = &pso.binding else { return };
                     self.visit_dispatch(
                         title,
                         b,
@@ -762,6 +1028,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for (part, work) in [(scan.draws, Work::Draws), (scan.dispatches, Work::Dispatches)] {
             for (_, (heap, mut indices, pipeline, draws)) in part.by_heap {
                 indices.sort_unstable();
+                // SAFETY: the scan's lists, held segments and memo keep both alive until here.
+                let (heap, pipeline) = unsafe { (heap_rc(heap), name_rc(pipeline)) };
                 self.ensure_heap_draw_sources(&heap, &indices, &pipeline, draws, work);
             }
         }
@@ -780,11 +1048,140 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return;
         }
         let mut scan = HeapDrawScan::new(self.host.memory());
-        for list in lists {
-            scan.visit_native_list(self, list);
+        let lists: Vec<&NativeList<B>> = lists.collect();
+        let started = std::time::Instant::now();
+        if self.scan_in_parallel(&mut scan, &lists, bake_parallel_min()) {
+            PAR_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        } else {
+            for list in &lists {
+                scan.visit_native_list(self, list);
+            }
+            SER_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            flush_scan_counts();
+            let heap_cmds = lists.iter().flat_map(|l| l.cmds.iter()).filter(|c| matches!(c, Cmd::Draw { binding: Some(_), heaps: (Some(_), _), .. } | Cmd::Dispatch { heaps: (Some(_), _), .. })).count();
+            SER_CMDS.fetch_add(heap_cmds as u64, Relaxed);
         }
         self.scan_held(&mut scan);
         self.finish_heap_draw_scan(scan);
+    }
+
+    /// `BAKE_PARALLEL=N`: `lists` scanned by the texture helpers and this thread at once when they
+    /// hold at least `min` heap-indexing commands: each thread takes chunks of commands into a scan
+    /// of its own, merged here in thread order ([`HeapDrawScan::absorb_worker`]): the same indices
+    /// and draws as the serial scan (only which command's pipeline names a heap may differ). The
+    /// workers read the host only where nothing writes while they run: the records through the
+    /// readability answers this thread caches first, the views through the view table's read lock,
+    /// the buffers a view shows from the resource map this thread borrows for the whole part, title
+    /// memory through the pool table's lock; they clone no `Rc` (a scan keeps pointers: [`ScanPart`]).
+    /// False (nothing scanned): the switch off, a trace or the held-segment checks on (they read
+    /// what a worker must not), too few commands, or no thread free to help.
+    pub(crate) fn scan_in_parallel(&self, scan: &mut HeapDrawScan<B>, lists: &[&NativeList<B>], min: Option<usize>) -> bool {
+        let Some(min) = min else { return false };
+        if heap_draw_trace_spec().is_some() || held_once().is_some() || rescan_age().is_some() || scan.bufs.is_some() || scan.deps.is_some() {
+            return false;
+        }
+        let cmds: Vec<&Cmd<B>> = lists
+            .iter()
+            .flat_map(|l| l.cmds.iter())
+            .filter(|c| match c {
+                Cmd::Draw { binding: Some(_), heaps: (Some(_), _), .. } => true,
+                Cmd::Dispatch { pso, heaps: (Some(_), _), .. } => pso.binding.is_some(),
+                _ => false,
+            })
+            .collect();
+        if cmds.len() < min.max(1) {
+            PAR_SMALL.fetch_add(1, Relaxed);
+            return false;
+        }
+        // The scope the first visit opens, opened here: the workers only read it.
+        if scan.since.is_none() {
+            scan.since = Some(std::time::Instant::now());
+            self.host.begin_mirror_scope();
+        }
+        // Every heap a worker may read records of, asked once in this scope: the workers then take
+        // the cached answer, which writes nothing.
+        let mut asked: HashSet<usize, FxBuild> = HashSet::default();
+        for c in &cmds {
+            let (root, heap) = match c {
+                Cmd::Draw { root, heaps: (Some(h), _), .. } | Cmd::Dispatch { root, heaps: (Some(h), _), .. } => (root, h),
+                _ => continue,
+            };
+            let tables = root.iter().flatten().filter_map(|r| match r {
+                Root::Table(th, _) => Some(th),
+                _ => None,
+            });
+            for h in std::iter::once(heap).chain(tables) {
+                if asked.insert(Rc::as_ptr(h) as usize) {
+                    self.host.records_readable(h);
+                }
+            }
+        }
+        let resources = self.host.resource_map();
+        let threads = super::helpers::threads().max(if cfg!(test) { 4 } else { 1 });
+        let outs: Vec<std::sync::Mutex<Option<WorkerScan<B>>>> = (0..threads).map(|_| std::sync::Mutex::new(None)).collect();
+        let (next, slot) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        struct Shared<'s, B: PresentBackend + DescriptorBackend> {
+            title: &'s Title<B>,
+            cmds: &'s [&'s Cmd<B>],
+            outs: &'s [std::sync::Mutex<Option<WorkerScan<B>>>],
+            map: *const ResourceMap<B>,
+            memory: std::sync::Arc<PoolTable>,
+            since: Option<std::time::Instant>,
+        }
+        // SAFETY: while the work runs this thread runs it too and changes nothing it shares: the
+        // workers read the title, the commands and the map as said above and write only their own
+        // scans and slots.
+        unsafe impl<B: PresentBackend + DescriptorBackend> Sync for Shared<'_, B> {}
+        let shared = Shared { title: self, cmds: &cmds, outs: &outs, map: &*resources, memory: self.host.memory(), since: scan.since };
+        // Guided pieces: each claim takes a share of what is left (at least `MIN_PIECE`), so the first
+        // pieces are long runs of neighbouring commands (which name the same buffers and tables: a
+        // worker reads each once) and the last ones short (the workers end together). 32-command
+        // pieces dealt round the workers had each read what the others read (9 Dec, SA5: ~2.5x
+        // the serial work per command).
+        const MIN_PIECE: usize = 16;
+        let share = 2 * threads;
+        let (shared, next, slot) = (&shared, &next, &slot);
+        let work = move || {
+            let me = slot.fetch_add(1, Relaxed);
+            // The pools stay mapped while this worker reads them through its windows.
+            // Dropped in reverse order: the windows go before the pools are let go.
+            let _pools = shared.memory.hold_pools();
+            let _windows = WindowsHeld::start();
+            let mut part = HeapDrawScan::new(shared.memory.clone());
+            part.since = shared.since;
+            part.resources = Some(shared.map);
+            let total = shared.cmds.len();
+            let mut at = next.load(Relaxed);
+            while at < total {
+                let piece = ((total - at) / share).max(MIN_PIECE).min(total - at);
+                if let Err(now) = next.compare_exchange_weak(at, at + piece, Relaxed, Relaxed) {
+                    at = now;
+                    continue;
+                }
+                for c in &shared.cmds[at..at + piece] {
+                    part.visit_cmd(shared.title, c);
+                }
+                at = next.load(Relaxed);
+            }
+            part.resources = None;
+            flush_scan_counts();
+            if let Some(out) = shared.outs.get(me) {
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorkerScan(part));
+            }
+        };
+        if !run_parallel(&work) {
+            PAR_BUSY.fetch_add(1, Relaxed);
+            return false;
+        }
+        PAR_RAN.fetch_add(1, Relaxed);
+        PAR_CMDS.fetch_add(cmds.len() as u64, Relaxed);
+        drop(resources);
+        for out in outs {
+            if let Some(WorkerScan(part)) = out.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                scan.absorb_worker(part);
+            }
+        }
+        true
     }
 
     /// Scans the held segments into `scan`. With `BAREMETAL_BAKE_RESCAN_AGE=N` a segment scanned
@@ -859,7 +1256,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     for (heap, indices, ..) in &fresh {
                         for &i in indices {
                             let known = found.iter().any(|f| f.0.start == heap.start && f.1.contains(&i));
-                            let seen = |p: &ScanPart<B>| p.seen_indices.contains(&(heap.start, i));
+                            let seen = |p: &ScanPart<B>| p.seen_indices.contains(heap.start, i);
                             seg_missed += u64::from(!known && !seen(&scan.draws) && !seen(&scan.dispatches));
                         }
                     }
@@ -908,8 +1305,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         sub.visit_native_list(self, list);
         let fp = sub.fp.get();
         let deps = sub.deps.take().expect("set above");
-        let mut found: HeapFound<B> = std::mem::take(&mut sub.draws.by_heap).into_values().collect();
-        found.extend(std::mem::take(&mut sub.dispatches.by_heap).into_values());
+        // SAFETY: `list` keeps the heaps and the bindings' names alive.
+        let rc = |(heap, indices, name, draws): (*const NativeHeap<B>, Vec<usize>, *const str, u64)| unsafe {
+            (heap_rc(heap), indices, name_rc(name), draws)
+        };
+        let mut found: HeapFound<B> = std::mem::take(&mut sub.draws.by_heap).into_values().map(rc).collect();
+        found.extend(std::mem::take(&mut sub.dispatches.by_heap).into_values().map(rc));
         (found, fp, sub.bufs.take().unwrap_or_default(), deps)
     }
 
@@ -1148,6 +1549,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let mut queue_upload = false;
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
+                t.diag_read = serial; // LOCAL DIAG
                 let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                 if t.uploads == 0 && !t.info.render_target() && !t.gpu_written && !is_depth {
                     queue_upload = true;
@@ -1237,6 +1639,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 made_again = m,
                 still_null = s,
                 ms,
+                par_ran = PAR_RAN.load(Relaxed),
+                par_small = PAR_SMALL.load(Relaxed),
+                par_busy = PAR_BUSY.load(Relaxed),
+                par_cmds = PAR_CMDS.load(Relaxed),
+                par_ms = PAR_NS.load(Relaxed) / 1_000_000,
+                ser_cmds = SER_CMDS.load(Relaxed),
+                ser_ms = SER_NS.load(Relaxed) / 1_000_000,
+                buf_reads = BUF_READS.load(Relaxed),
+                buf_words = BUF_WORDS.load(Relaxed),
+                table_spans = TABLE_SPANS.load(Relaxed),
                 "heap-indexed draws and the textures their constants name (BAREMETAL_BAKE_SOURCES)"
             );
         }
@@ -1348,7 +1760,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     if named && frame.is_multiple_of(17) {
                         let roots = root.iter().enumerate().filter_map(|(i, r)| Some((i, r.as_ref()?)));
                         for source in texture_index_sources(b) {
-                            for address in texture_index_addresses(&self.host, &memory, source.1, roots.clone(), None) {
+                            for address in texture_index_addresses(&self.host, None, &memory, source.1, roots.clone(), None) {
                                 let mut word = [0; 4];
                                 if read_title_bytes(&memory, address, &mut word) {
                                     self.trace_table_texture_index(

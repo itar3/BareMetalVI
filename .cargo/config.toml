@@ -10,3 +10,7 @@ linker = "tools/macos/gnullvm-cc.sh"
 # `RUST_TEST_THREADS` in the environment, or `-- --test-threads=N`, overrides this.
 [env]
 RUST_TEST_THREADS = { value = "1", force = false }
+
+# 8 Dec: the M4 Pro this port runs on (measured with LTO in batch-compiler.sh).
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=apple-m4"]

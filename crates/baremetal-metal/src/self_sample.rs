@@ -37,6 +37,11 @@ fn sample_all() -> Option<&'static (String, f64, f64)> {
     .as_ref()
 }
 
+/// LOCAL DIAG: whether a sampler wants the TITLE holder (also with frame-time tracing off).
+pub fn on() -> bool {
+    path().is_some() || sample_all().is_some()
+}
+
 /// The calling thread took TITLE.
 pub fn holder_set() {
     if let Some(all) = sample_all() {

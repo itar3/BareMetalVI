@@ -1615,6 +1615,78 @@ fn a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it() {
     check_computed(&f, 0x2_0000, 0x6_0000);
 }
 
+/// Page tables replaced while the title remaps are reused once the work submitted with them has
+/// finished (`NativeHost::reuse_table`), and a dispatch after that still reads through the table as
+/// the pool maps the memory now.
+#[test]
+fn replaced_page_tables_are_reused_once_their_work_has_finished() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = shader(COMPUTED, 4);
+    let before = t.host.table_reuses.get();
+    // Dispatches of memory no pool shows, each after VA_A moved in the pool and each waited for.
+    let [e, g] = halves(0x55_0000_0000);
+    for k in 0..12 {
+        let offset = if k % 2 == 0 { 0x4_0000 } else { 0 };
+        t.host.memory().mapped(VA_A as usize, 0x8_0000, &f.info, offset);
+        dispatch(&mut t, &cs, &[e, g, e, g], false);
+    }
+    assert!(t.host.table_reuses.get() > before, "a replaced table came back once its work was done");
+    // As the fixture maps VA_A (pool offset 0x2_0000) again, through a reused table.
+    t.host.memory().mapped(VA_A as usize, 0x8_0000, &f.info, 0x2_0000);
+    prepare_computed(&f, 0x2_0000, 0x6_0000);
+    let [a, b] = halves(VA_A);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &cs, &[a, b, c, d], false);
+    check_computed(&f, 0x2_0000, 0x6_0000);
+}
+
+/// A side-table staging buffer is given out again only once the work committed before it was retired
+/// has finished, only for its size class, and only while nothing else holds it.
+#[test]
+fn side_table_staging_is_reused_once_its_work_has_finished() {
+    use baremetal_backend::backend::ComputeBackend;
+    use baremetal_backend::resources::{GraphicsBackend, PassSubmission};
+    use std::rc::Rc;
+    let Some(t) = title() else { return };
+    let h = &t.host;
+    let before = h.staging_reuses.get();
+    let a = h.staging_for(100).unwrap();
+    assert_eq!(a.len(), 16 << 10, "the smallest class");
+    let a_ptr = Rc::as_ptr(&a);
+    // Work held behind a fence the test signals, committed before `a` is retired.
+    let q = h.backend.create_queue().unwrap();
+    let (gate, done) = (h.backend.create_fence(0).unwrap(), h.backend.create_fence(0).unwrap());
+    h.backend
+        .submit_passes(&q, &PassSubmission { waits: &[(&gate, 1)], passes: &[], signals: &[(&done, 1)] })
+        .unwrap();
+    h.retire_staging(a);
+    let mark = h.backend.work_mark();
+    let fresh = h.staging_for(100).unwrap();
+    assert_ne!(Rc::as_ptr(&fresh), a_ptr, "not while the work committed before its retirement waits");
+    assert_eq!(h.staging_reuses.get(), before);
+    h.backend.signal(&gate, 1);
+    assert!(h.backend.wait(&done, 1, 5000), "the held work finished");
+    // The host learns it in the command buffer's completion handler, just after the fence.
+    let start = std::time::Instant::now();
+    while !mark.is_some_and(|m| h.backend.work_done(m)) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "the work was never marked done");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let other = h.staging_for(40 << 10).unwrap();
+    assert_eq!(other.len(), 64 << 10);
+    assert_eq!(h.staging_reuses.get(), before, "not for another size class");
+    let again = h.staging_for(100).unwrap();
+    assert_eq!(Rc::as_ptr(&again), a_ptr, "the same buffer once its work finished");
+    assert_eq!(h.staging_reuses.get(), before + 1);
+    // Retired while something else still holds it: not given out.
+    let kept = again.clone();
+    h.retire_staging(again);
+    let newer = h.staging_for(100).unwrap();
+    assert!(!Rc::ptr_eq(&newer, &kept), "not while held");
+    drop((fresh, other, newer, kept));
+}
+
 /// A described pipeline (a stream's: not a guessed one, not a mesh one) whose vertex and pixel
 /// programs of `baremetal_shader::native::synthetic::memory_pair`, translated as the host
 /// translates, both read title memory through the page table, and its picture when the address in
@@ -2054,6 +2126,294 @@ fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
     super::run(&t.host, &[&l]);
     assert_eq!(f.get(0x2_2000, 32), src[..32]);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+/// Scalar loads of two constant buffers a descriptor table names, then a raw UAV: A (256 bytes, one
+/// title page), B (512 bytes across the two title pages `split_pages` maps apart in the pool). Every
+/// value read is stored, in order, to the UAV.
+fn constant_reads() -> Vec<u32> {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (A)
+        0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (B)
+        0xF408_0402, 0xFA00_0040, // s_load_dwordx4 s[16:19], s[4:5], 0x40 (the UAV)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF428_0504, 0xFA00_0010, // s_buffer_load_dwordx4 s[20:23], s[8:11], 0x10
+        0xF420_0604, 0xFA00_0100, // s_buffer_load_dword s24, s[8:11], 0x100 (past A)
+        0xF428_0706, 0xFA00_00F8, // s_buffer_load_dwordx4 s[28:31], s[12:15], 0xf8 (B's page end)
+        0xF424_0806, 0xFA00_01F8, // s_buffer_load_dwordx2 s[32:33], s[12:15], 0x1f8 (B's last two)
+        0xF424_0886, 0xFA00_01FC, // s_buffer_load_dwordx2 s[34:35], s[12:15], 0x1fc (its last, past it)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0280, // v_mov_b32 v1, 0
+    ];
+    for (k, sgpr) in [20u32, 21, 22, 23, 24, 28, 29, 30, 31, 32, 33, 34, 35].into_iter().enumerate() {
+        words.push(0x7E04_0200 | sgpr); // v_mov_b32 v2, s<sgpr>
+        words.extend([0xE070_1000 | 4 * k as u32, 0x8004_0201]); // buffer_store_dword v2, v1, s[16:19], 0 offen offset:4k
+    }
+    // Item 2 phase 2: per-lane reads (`buffer_load_dword v3, v4, s[..], 0 idxen`: row v4 of 16
+    // bytes): A row 2 (its dword 8), A row 16 (past its 256 bytes), B row 16 (its dword 64, on
+    // its second page), stored after the scalar values.
+    for (k, (src, row)) in [(2u32, 0x82u32), (2, 0x90), (3, 0x90)].into_iter().enumerate() {
+        words.push(0x7E08_0200 | row); // v_mov_b32 v4, <row>
+        words.extend([0xE030_2000, 0x8000_0304 | src << 16]); // buffer_load_dword v3, v4, s[4src:], 0 idxen
+        words.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
+        words.extend([0xE070_1000 | 4 * (13 + k as u32), 0x8004_0301]); // buffer_store_dword v3, v1, s[16:19], 0 offen
+    }
+    words.push(0xBF81_0000); // s_endpgm
+    words
+}
+
+/// With `Options::cbv_from_memory`, table constant buffers read through title memory at the slot's
+/// address from the view-address table: A, which one pool mapping holds, through the title memory
+/// view of its first page; B, across two mappings (pages apart in the pool), through its own view,
+/// which the host marks in word 4 of its entry (`own_view_mark`); 0 past the end of each, not the
+/// pool's canary there. Scalar and per-lane reads alike (item 2 phase 2), with the host making no
+/// view of A (its entry stays null). Without the option (host and shader), A reads the same
+/// through its raw view.
+#[test]
+fn table_constant_buffers_read_through_title_memory_on_the_gpu() {
+    use baremetal_shader::native::{ResourceType, UsedResource};
+    let Some(mut t) = title() else { return };
+    super::super::host::CBV_MARKS_FORCED.with(|m| m.set(Some(true)));
+    let f = Fixture::new(&t);
+    split_pages(&t, &f);
+    let a: Vec<u32> = (0..64).map(|i| 0xA000_0000 + i).collect();
+    let b: Vec<u32> = (0..128).map(|i| 0xB000_0000 + i).collect();
+    f.put(0x2_1000, &a); // A at VA_A + 0x1000
+    f.put(0x4_FF00, &b[..64]); // B at SPLIT + 0xFF00: its first 256 bytes on the first page,
+    f.put(0x8_0000, &b[64..]); // the rest on the next, apart in the pool
+    let records = vec![0u32; 8 * 3];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 3).unwrap();
+    let out = 0x57D_0003usize;
+    t.host.register_buffer(out, VA_A + 0x2000, 4096);
+    crate::descriptor::record(start, crate::descriptor::View::Constant(VA_A + 0x1000, 256));
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(SPLIT + 0xFF00, 512));
+    let mut uav = [0u32; 10];
+    (uav[1], uav[4], uav[8]) = (1, 64, 1);
+    crate::descriptor::create_uav(std::ptr::null(), out as _, std::ptr::null(), &uav, start + 64);
+    for slot in 0..3 {
+        assert!(t.host.mirror(start + 32 * slot).unwrap(), "slot {slot}");
+    }
+    let used = |kind, table_offset_dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 0,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used: vec![used(ResourceType::Cbv, 0), used(ResourceType::Cbv, 8), used(ResourceType::Uav, 16)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+        code: constant_reads().iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let mut run = |on: bool| -> Vec<u32> {
+        if !on {
+            // Without the option on either side: the host makes the views again, and the shader
+            // reads A through its raw view. A view's record is the same for the same view, so each
+            // slot first shows another one (then its own is not current any more).
+            super::super::host::CBV_MARKS_FORCED.with(|m| m.set(Some(false)));
+            for (slot, view) in [(0u64, (VA_A + 0x1000, 256)), (1, (SPLIT + 0xFF00, 512))] {
+                let at = start + 32 * slot;
+                crate::descriptor::record(at, crate::descriptor::View::Constant(view.0, 16));
+                assert!(t.host.mirror(at).unwrap(), "slot {slot}: another view");
+                crate::descriptor::record(at, crate::descriptor::View::Constant(view.0, view.1));
+                assert!(t.host.mirror(at).unwrap(), "slot {slot}: its own again");
+            }
+        }
+        let options = baremetal_shader::emit::Options { cbv_from_memory: on, ..shaders::options() };
+        let cs = try_translate_native(&native, options).expect("emit");
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "constants") else {
+            panic!("not made: {:?}", t.shaders)
+        };
+        f.put(0x2_2000, &[CANARY; 19]);
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        f.get(0x2_2000, 19)
+    };
+    let on = run(true);
+    let want_a = [a[4], a[5], a[6], a[7], 0];
+    let want_b = [b[62], b[63], b[64], b[65], b[126], b[127], b[127], 0];
+    assert_eq!(on[..5], want_a, "A: dwords 4-7, then 0 past its 256 bytes");
+    assert_eq!(on[5..13], want_b, "B: across its pages, its last two, its last then 0");
+    assert_eq!(on[13..16], [a[8], 0, b[64]], "per lane: A row 2, A past its end, B row 16 on its second page");
+    assert_eq!(on[16..], [CANARY; 3], "written past the 16 stores");
+    let off = run(false);
+    assert_eq!(off[..5], want_a, "A through its raw view");
+    assert_eq!(off[13..15], [a[8], 0], "per lane: A row 2, A past its end, through its raw view");
+    super::super::host::CBV_MARKS_FORCED.with(|m| m.set(None));
+    drop(records);
+}
+
+/// Item 2 phase 3a: read-only buffer views read through title memory. A table holds a raw SRV and
+/// a structured SRV (16-byte elements) of buffer A (256 bytes), a writable raw UAV of A, and the
+/// output UAV. The program reads A raw at byte 0x20 and past its end (0x100), structured element 3
+/// dword 1 and element 16 (past its 16), and A through the UAV at 0x20; it stores the five in order.
+fn read_only_buffer_reads() -> Vec<u32> {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (raw SRV)
+        0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (structured SRV)
+        0xF408_0402, 0xFA00_0040, // s_load_dwordx4 s[16:19], s[4:5], 0x40 (A's UAV)
+        0xF408_0502, 0xFA00_0060, // s_load_dwordx4 s[20:23], s[4:5], 0x60 (the output)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E0A_0280, // v_mov_b32 v5, 0
+    ];
+    let store = |words: &mut Vec<u32>, k: u32| {
+        words.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
+        words.extend([0xE070_1000 | 4 * k, 0x8005_0205]); // buffer_store_dword v2, v5, s[20:23], 0 offen offset:4k
+    };
+    words.push(0x7E02_02A0); // v_mov_b32 v1, 32
+    words.extend([0xE030_1000, 0x8002_0201]); // buffer_load_dword v2, v1, s[8:11], 0 offen
+    store(&mut words, 0);
+    words.extend([0x7E02_02FF, 0x0000_0100]); // v_mov_b32 v1, 0x100
+    words.extend([0xE030_1000, 0x8002_0201]); // buffer_load_dword v2, v1, s[8:11], 0 offen
+    store(&mut words, 1);
+    words.extend([0x7E06_0283, 0x7E08_0284]); // v_mov_b32 v3, 3; v_mov_b32 v4, 4
+    words.extend([0xE030_3000, 0x8003_0203]); // buffer_load_dword v2, v[3:4], s[12:15], 0 idxen offen
+    store(&mut words, 2);
+    words.push(0x7E06_0290); // v_mov_b32 v3, 16
+    words.extend([0xE030_3000, 0x8003_0203]); // buffer_load_dword v2, v[3:4], s[12:15], 0 idxen offen
+    store(&mut words, 3);
+    words.push(0x7E02_02A0); // v_mov_b32 v1, 32
+    words.extend([0xE030_1000, 0x8004_0201]); // buffer_load_dword v2, v1, s[16:19], 0 offen
+    store(&mut words, 4);
+    words.push(0xBF81_0000); // s_endpgm
+    words
+}
+
+/// With `Options::cbv_from_memory`, read-only buffer views (raw and structured) a table names read
+/// through title memory at the slot's address (the host makes no view of them), 0 past their
+/// range, and a writable view of the same buffer reads through its own view (marked); without the
+/// option (host and shader) all of them read through their views, with the same values.
+#[test]
+fn read_only_buffer_views_read_through_title_memory_on_the_gpu() {
+    use baremetal_shader::native::{ResourceType, UsedResource};
+    let Some(mut t) = title() else { return };
+    super::super::host::CBV_MARKS_FORCED.with(|m| m.set(Some(true)));
+    let f = Fixture::new(&t);
+    let a: Vec<u32> = (0..64).map(|i| 0xC000_0000 + i).collect();
+    f.put(0x2_1000, &a);
+    let records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
+    let (ra, out) = (0x57D_0011usize, 0x57D_0012usize);
+    t.host.register_buffer(ra, VA_A + 0x1000, 256);
+    t.host.register_buffer(out, VA_A + 0x2000, 4096);
+    let raw_srv = || {
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[6], srv[8]) = (39, 1, 64, 1);
+        srv
+    };
+    let structured_srv = || {
+        let mut srv = [0u32; 10];
+        (srv[1], srv[6], srv[7]) = (1, 16, 16);
+        srv
+    };
+    let raw_uav = |n: u32| {
+        let mut uav = [0u32; 10];
+        (uav[1], uav[4], uav[8]) = (1, n, 1);
+        uav
+    };
+    let views = |srv_a: [u32; 10], structured: [u32; 10]| {
+        crate::descriptor::create_srv(std::ptr::null(), ra as _, &srv_a, start);
+        crate::descriptor::create_srv(std::ptr::null(), ra as _, &structured, start + 32);
+        crate::descriptor::create_uav(std::ptr::null(), ra as _, std::ptr::null(), &raw_uav(64), start + 64);
+        crate::descriptor::create_uav(std::ptr::null(), out as _, std::ptr::null(), &raw_uav(64), start + 96);
+    };
+    views(raw_srv(), structured_srv());
+    for slot in 0..4 {
+        assert!(t.host.mirror(start + 32 * slot).unwrap(), "slot {slot}");
+    }
+    let used = |kind, table_offset_dwords, stride| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride,
+        dwords: 4,
+        user_data: 4,
+        slot: 0,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used: vec![
+            used(ResourceType::Srv, 0, 0),
+            used(ResourceType::Srv, 8, 16),
+            used(ResourceType::Uav, 16, 0),
+            used(ResourceType::Uav, 24, 0),
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+        code: read_only_buffer_reads().iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let mut run = |on: bool| -> Vec<u32> {
+        if !on {
+            // Without the option on either side: the host makes the views again (each slot first
+            // shows another view, then its own, which is then not current), the shader reads
+            // through them.
+            super::super::host::CBV_MARKS_FORCED.with(|m| m.set(Some(false)));
+            let mut other = raw_srv();
+            other[6] = 1;
+            views(other, other);
+            for slot in 0..2 {
+                assert!(t.host.mirror(start + 32 * slot).unwrap(), "slot {slot}: another view");
+            }
+            views(raw_srv(), structured_srv());
+            for slot in 0..4 {
+                assert!(t.host.mirror(start + 32 * slot).unwrap(), "slot {slot}: its own again");
+            }
+        }
+        let options = baremetal_shader::emit::Options { cbv_from_memory: on, ..shaders::options() };
+        let cs = try_translate_native(&native, options).expect("emit");
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "read-only buffers") else {
+            panic!("not made: {:?}", t.shaders)
+        };
+        f.put(0x2_2000, &[CANARY; 8]);
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        f.get(0x2_2000, 8)
+    };
+    let want = [a[8], 0, a[13], 0, a[8], CANARY, CANARY, CANARY];
+    let on = run(true);
+    assert_eq!(on, want, "raw at 0x20, past its end, structured [3].1, past its 16 elements, through the UAV");
+    let off = run(false);
+    assert_eq!(off, want, "the same through the views");
+    super::super::host::CBV_MARKS_FORCED.with(|m| m.set(None));
+    drop(records);
 }
 
 #[test]

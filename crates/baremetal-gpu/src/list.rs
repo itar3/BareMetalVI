@@ -2784,6 +2784,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn native_dsv_clear_rejects_rectangles_and_unrepresented_views() {
+        // Looks at the list's commands as the calls record them: the direct recording.
+        let _direct = crate::native::glue::direct_recording();
         if baremetal_metal::msc::converter_for_test().is_none() {
             return;
         }
@@ -3050,6 +3052,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn barriers_and_syncs_mark_the_native_list_while_discard_and_split_begin_do_not() {
+        // Looks at the list's commands as the calls record them: the direct recording.
+        let _direct = crate::native::glue::direct_recording();
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);

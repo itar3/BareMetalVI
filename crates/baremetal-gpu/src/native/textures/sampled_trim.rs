@@ -485,6 +485,8 @@ mod tests {
     /// Off, nothing changes: the same views leave the copy whole.
     #[test]
     fn without_the_switch_a_copy_keeps_every_level() {
+        // Copies that keep every level: `BAREMETAL_TEXTURE_SAMPLED_LEVELS` (play) trims them (its own tests).
+        let _all_levels = crate::native::shaders::sampled_levels_off();
         let mut mem = Vec::new();
         let records = [0u32; 8 * 4];
         let start = records.as_ptr() as u64;

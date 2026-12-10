@@ -134,7 +134,7 @@ fn with_native_parts<R>(
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
     }))
 }
 

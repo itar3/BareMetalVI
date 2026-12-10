@@ -1533,7 +1533,7 @@ mod tests {
                 atomic_locks: false,
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
                 bias_as_gradients: false,
                 narrow_waves: false,
                 wave32_host: true,

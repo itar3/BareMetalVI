@@ -670,6 +670,12 @@ pub struct Options {
     /// (`BAREMETAL_DESCRIPTOR_AS_DATA=1` on the native host). Ported from bulbulogludemir's
     /// VIctory-Metal fork, first written in the ScarlettMac fork.
     pub descriptor_as_data: bool,
+    /// A scalar load of a constant buffer from a descriptor table or the heap reads its dwords
+    /// through the title memory page table, at the title address the view-address table gives for
+    /// its slot ("View addresses"), 0 past its record count as the console's load, instead of
+    /// through the slot's raw view: the host need not make the view (`BAREMETAL_CBV_FROM_MEMORY=1`
+    /// on the native host; 9 Dec, item 2). Other constant buffer reads keep the raw view.
+    pub cbv_from_memory: bool,
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -1232,6 +1238,7 @@ fn emit_fast(
         // Only the builder programs that read across groups (`lower::needs_coherence`).
         builder_coherent: options.builder_coherent && lower::needs_coherence(p),
         descriptor_as_data: options.descriptor_as_data,
+        cbv_from_memory: options.cbv_from_memory,
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options) {
@@ -2648,7 +2655,7 @@ mod tests {
         let io = io::raise(&p, &native).expect("io::raise");
         lower::lower(&lower::Parts {
             builder_coherent: false,
-            descriptor_as_data: false,
+            descriptor_as_data: false, cbv_from_memory: false,
             native: &native,
             p: &p,
             st: &st,

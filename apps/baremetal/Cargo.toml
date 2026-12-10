@@ -27,6 +27,8 @@ tracing.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
+# Feature `mimalloc` (LOCAL, 7 Dec): Rust's global allocator over mimalloc (see main.rs).
+mimalloc = { version = "0.1", optional = true }
 
 # The arm64 host runs the title recompiled, through the runtime.
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
@@ -36,6 +38,10 @@ baremetal-rt.workspace = true
 cc = "1"
 
 [features]
+# mimalloc on by default (7 Dec: host thread -18% per frame traced, same memory; build with
+# --no-default-features to measure the system allocator).
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

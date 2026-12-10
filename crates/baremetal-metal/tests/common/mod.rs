@@ -63,10 +63,16 @@ impl Arena {
 
 /// Submit dispatches on a fresh queue and wait for them.
 pub fn run(m: &Metal, work: &[Dispatch<'_, Metal>]) {
-    let q = m.create_queue().unwrap();
+    run_on(m, &m.create_queue().unwrap(), work);
+}
+
+/// Submit dispatches on `q` and wait for them: for work whose heap addresses were taken for that
+/// queue (`HEAP_COPIES`: each queue reads its own copy of a heap).
+#[allow(dead_code)]
+pub fn run_on(m: &Metal, q: &<Metal as ComputeBackend>::Queue, work: &[Dispatch<'_, Metal>]) {
     let f = m.create_fence(0).unwrap();
     m.submit(
-        &q,
+        q,
         &Submission {
             waits: &[],
             dispatches: work,

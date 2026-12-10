@@ -25,6 +25,35 @@ pub(crate) use baremetal_platform::thread::pool_size;
 /// are not translated yet are put off ([`FrameBudget`]): well under the title's 30 s watchdog.
 pub(crate) const FIRST_BIND_BUDGET: Duration = Duration::from_secs(10);
 
+/// `BAREMETAL_FRAME_COMPILE_BUDGET_MS` (8 Dec): the frame's budget for new pipelines, 100 ms unless set
+/// ([`FIRST_BIND_BUDGET`] under tests). At 10 s a burst of new pipelines (an area seen for the first
+/// time: 20-30 at 50-80 ms each) held the frame for 1-2 s; past the budget they compile on the
+/// `pipeline-compile` threads and their draws are put off until made (a first-visit pop-in).
+pub(crate) fn first_bind_budget() -> Duration {
+    if cfg!(test) {
+        return FIRST_BIND_BUDGET;
+    }
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| budget_ms(baremetal_core::switches::FRAME_COMPILE_BUDGET_MS.var().ok().as_deref())))
+}
+
+/// [`first_bind_budget`]'s value: 100 ms when unset, empty or not a number, at least 1 ms.
+fn budget_ms(var: Option<&str>) -> u64 {
+    match var {
+        None | Some("") => 100,
+        Some(v) => v.trim().parse::<u64>().unwrap_or(100).max(1),
+    }
+}
+
+#[test]
+fn the_frame_compile_budget_defaults_to_100_ms() {
+    assert_eq!(budget_ms(None), 100);
+    assert_eq!(budget_ms(Some("")), 100);
+    assert_eq!(budget_ms(Some("10000")), 10_000);
+    assert_eq!(budget_ms(Some("0")), 1);
+    assert_eq!(budget_ms(Some("soon")), 100);
+}
+
 /// When the current frame made its first new host pipeline. Wall time, not time spent making
 /// pipelines: the frame's thread also translates inline elsewhere (rectangle lists, extra
 /// parameters, thread counts), and the watchdog counts all of it.

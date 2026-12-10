@@ -365,7 +365,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_coherent: false,
-        descriptor_as_data: false,
+        descriptor_as_data: false, cbv_from_memory: false,
         shadow_occlusion: false,
         particle_local_waves: false,
         // Multi-wave lowerings are for a 32-lane host only.

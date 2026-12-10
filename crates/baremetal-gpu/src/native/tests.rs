@@ -178,6 +178,30 @@ fn fixture(name: &str) -> Vec<u8> {
 /// A pool of `pages` pages that the title sees at `alias`; GPU buffers wrap `primary`.
 struct Pool {
     mem: Alias,
+    /// The pool table the test registered the pool in, and the pool. Dropped, the pool is released
+    /// from it before its memory goes, as the runtime releases a pool before unmapping it: the
+    /// play configuration's texture scan thread (`BAREMETAL_TEXTURE_SCAN_MBPS`) reads the pools a
+    /// table holds, and read a finished test's freed memory (SIGSEGV, 9 Dec).
+    table: Option<(std::sync::Arc<super::memory::PoolTable>, PoolInfo)>,
+}
+
+impl Pool {
+    /// `mem`, registered in `table` as `info`.
+    fn registered(mem: Alias, table: std::sync::Arc<super::memory::PoolTable>, info: &PoolInfo) -> Pool {
+        Pool { mem, table: Some((table, info.clone())) }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // Not again for a pool the test released itself.
+        if let Some((table, info)) = self.table.take()
+            && table.knows_pool(info.id)
+        {
+            table.unmapped(self.mem.alias as usize, self.mem.len);
+            table.pool_released(&info);
+        }
+    }
 }
 
 /// Takes `id` for a test's pool in the title's pool table (`glue::pool_observer`), which the
@@ -203,7 +227,7 @@ impl Pool {
         };
         h.memory().pool_created(&info);
         h.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-        Pool { mem }
+        Pool::registered(mem, h.memory(), &info)
     }
 
     /// The title's address of byte `at`.
@@ -1980,7 +2004,7 @@ fn a_released_pool_leaves_the_residency_set() {
         };
         h.memory().pool_created(&info);
         h.memory().mapped(mem.alias as usize, mem.len, &info, 0);
-        Pool { mem }
+        Pool::registered(mem, h.memory(), &info)
     };
     second.write(0, &(0..64u32).collect::<Vec<_>>());
     dispatch(&second);

@@ -16,11 +16,12 @@ use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
 use super::memory::PoolTable;
 use crate::hold::{Held, HoldKind, Item, ValueWait, World};
-use std::collections::{HashMap, VecDeque};
+use baremetal_core::fast_hash::HashMap;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use baremetal_backend::resources::{Format, GraphicsBackend, PresentBackend};
+use baremetal_backend::resources::{Format, GraphicsBackend, PresentBackend, TextureDesc};
 #[cfg(target_os = "macos")]
 use baremetal_metal::frame_time::{Metric, Timer};
 
@@ -628,22 +629,30 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) trimmed: std::collections::HashSet<usize>,
     pub(super) trimmed_queue: Vec<usize>,
     pub(super) trimmed_pool_gen: u64,
+    /// When [`Self::trimmed`] was last checked whole (`TEXTURE_CHECKS_BY_RANGE`: every 2 s at most).
+    pub(super) trimmed_full_at: Option<std::time::Instant>,
     /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
     /// memory-only textures still shown by descriptor heap entries once idle and retired.
     pub(super) cold_heap_evict: bool,
-    /// Copies made smaller by a GPU copy of the levels they keep ([`Title::shrink_copies`]): the
-    /// queue and fence those copies run on and the fence's last value; and per copy waiting for its
-    /// GPU copy: key, the copy's serial then, the new texture, its leading levels left off, the
-    /// fence value that completes it, the old texture (kept until then).
+    /// Fix 2a (LOCAL DIAG): copies made smaller by a GPU copy of the levels they keep
+    /// ([`Title::shrink_copies`]): the queue and fence those copies run on and the fence's last
+    /// value; and per copy waiting for its GPU copy: key, the copy's serial then, the new texture,
+    /// its leading levels left off, the fence value that completes it, the old texture (kept until
+    /// then).
     pub(super) shrink_queue: Option<(B::Queue, Rc<B::Fence>, u64)>,
     #[allow(clippy::type_complexity)]
     pub(super) shrinking: Vec<(usize, u64, Rc<B::Texture>, usize, u64, Rc<B::Texture>)>,
+    /// Fix 1 (LOCAL DIAG): render targets made ahead in a shared block with the first of their
+    /// group ([`Title::target_group_texture`]), with the description they were made for, waiting
+    /// for their own [`Title::realize`].
+    pub(super) premade: HashMap<usize, (Rc<B::Texture>, TextureDesc)>,
     /// Monotonic GPU submission epoch advanced on each executed piece, and the highest epoch whose
     /// in-flight work has completed across all queues.
     pub(super) gpu_epoch: u64,
     pub(super) retired_epoch: u64,
     /// The shaders' read marks: when taken, each sync's time (`textures::read_marks`).
     pub(super) read_marks: super::textures::read_marks::State,
+    pub(super) windows_out: super::textures::windows_out::State,
     /// Copies without the levels no view samples (`BAREMETAL_TEXTURE_SAMPLED_LEVELS`).
     pub(super) sampled: super::textures::sampled_trim::State,
     pub(super) queue_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
@@ -664,6 +673,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) covered: HashMap<usize, usize>,
     /// The covered copies [`Self::give_up_covered`] has still to check in its current sweep.
     pub(super) covered_queue: Vec<usize>,
+    /// The frame whose first sync last swept [`Self::covered`] (`COVERED_ONCE_A_FRAME`).
+    pub(super) covered_frame: u64,
     /// Give up covered copies by clearing the entries that show them, unless
     /// `BAREMETAL_COVERED_CLEAR=0` (upstream's wait: a covered copy goes once no entry shows it).
     /// Neither is right: clearing nulls textures the title samples, and the wait's extra copies
@@ -683,6 +694,10 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Resource objects whose host texture placed views name too: each view's address, key and
     /// description.
     pub(super) shared: HashMap<usize, Vec<(u64, usize, super::textures::TextureInfo)>>,
+    /// [`Self::shared`] by view key: the first object (in `shared`'s own order, as a walk of it
+    /// finds) whose views name the key, and the view's place in its list. Made when first asked
+    /// after `shared` changed; every change of `shared` clears it.
+    pub(super) shared_index: std::cell::OnceCell<HashMap<usize, (usize, usize)>>,
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
     pub(super) held: Held<Rc<NativeList<B>>>,
@@ -763,10 +778,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         back.set_mode(&host, super::textures::BackMode::from_env());
         Title {
             host,
-            pipelines: HashMap::new(),
-            rect_pipes: HashMap::new(),
-            console_pipes: HashMap::new(),
-            thread_pipes: HashMap::new(),
+            pipelines: HashMap::default(),
+            rect_pipes: HashMap::default(),
+            console_pipes: HashMap::default(),
+            thread_pipes: HashMap::default(),
             flow_snaps: Vec::new(),
             shaders: Default::default(),
             compile_wait: std::time::Duration::MAX,
@@ -779,8 +794,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_mapped: std::collections::HashSet::new(),
             sync_serial: 0,
             census: Default::default(),
-            ensure_memo: std::collections::HashMap::new(),
-            held_scanned: std::collections::HashMap::new(),
+            ensure_memo: std::collections::HashMap::default(),
+            held_scanned: std::collections::HashMap::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
@@ -795,50 +810,55 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             texture_paths: Default::default(),
             probe_buf: Vec::new(),
             surface: None,
-            pending: HashMap::new(),
+            pending: HashMap::default(),
             placed: Default::default(),
-            shared: HashMap::new(),
+            shared: HashMap::default(),
+            shared_index: Default::default(),
             placed_reach: 0,
-            copies_of: HashMap::new(),
-            at_memory: HashMap::new(),
-            at_pool: HashMap::new(),
+            copies_of: HashMap::default(),
+            at_memory: HashMap::default(),
+            at_pool: HashMap::default(),
             range_index: Default::default(),
             pool_alias_gen: 0,
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
+            trimmed_full_at: None,
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
             shrink_queue: None,
             shrinking: Vec::new(),
+            premade: HashMap::default(),
             gpu_epoch: 0,
             retired_epoch: 0,
             read_marks: Default::default(),
+            windows_out: Default::default(),
             sampled: Default::default(),
-            queue_fences: HashMap::new(),
+            queue_fences: HashMap::default(),
             pending_epochs: VecDeque::new(),
             full: Default::default(),
-            heap_read: HashMap::new(),
-            alias_copies: HashMap::new(),
+            heap_read: HashMap::default(),
+            alias_copies: HashMap::default(),
             covered: Default::default(),
             covered_queue: Default::default(),
+            covered_frame: u64::MAX,
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
             covered_history: Default::default(),
             memory_logged: None,
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),
             stale: Default::default(),
-            queues: HashMap::new(),
-            fences: HashMap::new(),
-            requested: HashMap::new(),
-            waiting: HashMap::new(),
+            queues: HashMap::default(),
+            fences: HashMap::default(),
+            requested: HashMap::default(),
+            waiting: HashMap::default(),
             unmade: Unmade::default(),
-            ghosts: HashMap::new(),
+            ghosts: HashMap::default(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
-            value_slots: HashMap::new(),
+            value_slots: HashMap::default(),
             gpu_value_waits: Vec::new(),
             #[cfg(target_os = "macos")]
             timer_pump_handoff: Default::default(),
-            actions: HashMap::new(),
+            actions: HashMap::default(),
             next_action: 0,
             stats: Stats::default(),
         }
@@ -1332,7 +1352,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 },
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-            let track_epochs = *cold_heap_evict && budget.limit > 0;
+            let track_epochs = (*cold_heap_evict || budget.generations()) && budget.limit > 0;
             let executed_named = track_epochs.then(|| host.resources_named(refs.iter().copied()));
             let ours = back.next(host, queue);
             let epoch_sig = if track_epochs {
@@ -1652,11 +1672,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 /// process's own memory (which may fault-free fail: the read is checked by the kernel).
 fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
+    let mut v = [0u8; 8];
+    // Where a pool shows the address, out of the pool's own mapping without the kernel (as
+    // `safe_read` reads title addresses with `BAREMETAL_PLAIN_READS`). The resolved pointer below
+    // is no title address, so `safe_read` never found it in a pool and asked the kernel for every
+    // check (~0.6% of the host thread, SA5, 9 Dec).
+    #[cfg(target_os = "macos")]
+    if super::plain_reads() && memory.read_plain(address as usize, &mut v[..n]) {
+        return Some(u64::from_le_bytes(v));
+    }
     let at = match memory.resolve(address, n as u64) {
         Some((_, p)) => p,
         None => address as *const u8,
     };
-    let mut v = [0u8; 8];
     crate::native::safe_read(at, &mut v[..n]).then(|| u64::from_le_bytes(v))
 }
 

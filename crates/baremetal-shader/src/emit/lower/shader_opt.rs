@@ -20,6 +20,8 @@ use crate::emit::bitcode::{Attr, Bin, V};
 pub(super) const WIDE_LOADS: u32 = 64;
 /// The bit of the quad swaps.
 pub(super) const QUAD_SWAP: u32 = 128;
+/// The bit of the declared early depth ([`super::early_depth`]; upstream cc9941ec, 8 Dec port).
+pub(super) const EARLY_DEPTH: u32 = 512;
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {

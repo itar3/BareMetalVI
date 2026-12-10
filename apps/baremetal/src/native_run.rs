@@ -518,15 +518,18 @@ pub fn run(
             }
         });
     }
-    // Debugging aid: BAREMETAL_FRAME_VIDEO=<file.mp4>,<from s>,<to s>[,<fps>] records the presented
-    // frames between those times (fps default 10) as H.264 through ffmpeg's standard input
+    // Debugging aid: BAREMETAL_FRAME_VIDEO=<file.mp4>,<from s>,<to s>[,<fps>[,distinct]] records the
+    // presented frames between those times (fps default 10) as H.264 through ffmpeg's standard input
     // (BAREMETAL_FFMPEG, default /opt/homebrew/bin/ffmpeg): no frame files on disk. No sound.
+    // `distinct`: a sample equal to the last one written is skipped, so each video frame is one
+    // presented frame (sample faster than the game draws): for flicker that turns on and off per frame.
     if let Ok(spec) = std::env::var("BAREMETAL_FRAME_VIDEO") {
         let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
         let num = |i: usize, default: f64| parts.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(default);
         if let Some(&path) = parts.first().filter(|p| !p.is_empty()) {
             let (path, from, to, fps) = (path.to_owned(), num(1, 0.0), num(2, f64::MAX), num(3, 10.0).clamp(1.0, 60.0));
-            std::thread::spawn(move || record_video(&path, from, to, fps));
+            let distinct = parts.get(4) == Some(&"distinct");
+            std::thread::spawn(move || record_video(&path, from, to, fps, distinct));
         }
     }
     let engagement_menu = known
@@ -627,7 +630,7 @@ mod tests {
 /// `BAREMETAL_FRAME_VIDEO`: from `from` to `to` seconds after launch, `fps` times a second, the
 /// last presented frame goes to ffmpeg's standard input, which encodes `path` as H.264 at an input
 /// rate of `fps`, so it plays back in real time.
-fn record_video(path: &str, from: f64, to: f64, fps: f64) {
+fn record_video(path: &str, from: f64, to: f64, fps: f64, distinct: bool) {
     use std::io::Write;
     let start = std::time::Instant::now();
     let wait = |secs: f64| {
@@ -642,6 +645,7 @@ fn record_video(path: &str, from: f64, to: f64, fps: f64) {
     let step = 1.0 / fps;
     let mut n = 0u64;
     let mut written = 0u64;
+    let mut last: Vec<u8> = Vec::new();
     loop {
         let at = from + n as f64 * step;
         if at > to {
@@ -650,6 +654,12 @@ fn record_video(path: &str, from: f64, to: f64, fps: f64) {
         wait(at);
         n += 1;
         let Some((w, h, bgra)) = baremetal_gpu::native::last_frame() else { continue };
+        if distinct {
+            if bgra == last {
+                continue;
+            }
+            last.clone_from(&bgra);
+        }
         if child.is_none() {
             let spawned = std::process::Command::new(&ffmpeg)
                 .args(["-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{w}x{h}"), "-r", &format!("{fps}"), "-i", "-"])
